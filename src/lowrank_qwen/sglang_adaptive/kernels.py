@@ -16,13 +16,11 @@ from lowrank_qwen import adaptive
 
 @triton.jit
 def _step_kernel(
-    A_log,
+    mixed,
     a,
-    dt_bias,
-    q,
-    k,
-    v,
     b,
+    A_log,
+    dt_bias,
     out,
     states,
     slots,
@@ -43,9 +41,11 @@ def _step_kernel(
     slot = tl.load(slots + i_request).to(tl.int64)
     if slot >= 0:
         # Inputs of this request and head; keys and queries are normalised like in the dense kernel.
-        query = tl.load(q + (i_request * KEY_HEADS + i_key_head) * K + o_k).to(tl.float32)
-        key = tl.load(k + (i_request * KEY_HEADS + i_key_head) * K + o_k).to(tl.float32)
-        value = tl.load(v + (i_request * HEADS + i_head) * V + o_v).to(tl.float32)
+        # A row of `mixed` is [queries of all key heads | keys of all key heads | values of all heads].
+        row = mixed + i_request * (2 * KEY_HEADS * K + HEADS * V)
+        query = tl.load(row + i_key_head * K + o_k).to(tl.float32)
+        key = tl.load(row + (KEY_HEADS + i_key_head) * K + o_k).to(tl.float32)
+        value = tl.load(row + 2 * KEY_HEADS * K + i_head * V + o_v).to(tl.float32)
         query = query / tl.sqrt(tl.sum(query * query) + 1e-6) * scale
         key = key / tl.sqrt(tl.sum(key * key) + 1e-6)
 
@@ -110,41 +110,39 @@ def _step_kernel(
         tl.store(out + (i_request * HEADS + i_head) * V + o_v, tl.zeros([V], dtype=out.dtype.element_ty))
 
 
-def step(A_log, a, dt_bias, q, k, v, b, states, slots, scale: float, rule: str) -> torch.Tensor:
+# Threads per program, divided by 32. With the fewest the GPU holds the most programs at once, which
+# hides the time they spend waiting for memory: 15% faster than Triton's default of 4.
+STEP_WARPS = 1
+
+
+def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: str) -> None:
     """Advance the factored states of a batch of requests by one token, in place.
 
     Fuses the gating, the key/query normalisation (as SGLang's dense decode kernel does) and
-    `adaptive.step` with the `greedy` or `rotate` rule.
-
-    `q`, `k` `[requests, key_heads, key_dim]` and `v` `[requests, heads, value_dim]` are the
-    raw layer inputs, `a`, `b` `[requests, heads]` the raw gate inputs, `A_log`, `dt_bias`
-    `[heads]`. `states` is the float32 pool `[slots, heads, value_dim + key_dim, rank]` and
-    `slots` `[requests]` the slot of each request (negative: padding, left alone). Returns the
-    layer output `[requests, heads, value_dim]` in the dtype of `v`.
+    `adaptive.step` with the `greedy` or `rotate` rule. Inputs and `out` are those of
+    `sglang_states.StateStore.decode`; `states` is one layer's float32 pool
+    `[slots, heads, value_dim + key_dim, rank]`.
     """
     assert rule in ("greedy", "rotate"), f"no fused kernel for rule {rule!r}"
-    requests, key_heads, key_dim = k.shape
-    heads, value_dim = v.shape[1:]
-    rank = states.shape[-1]
+    requests, heads, value_dim = out.shape
+    rank, key_dim = states.shape[-1], states.shape[-2] - value_dim
     sizes = (key_dim, value_dim, rank)
     assert all(size & (size - 1) == 0 for size in sizes), f"sizes must be powers of two, got {sizes}"
-    assert states.dtype == torch.float32 and states.shape[1:] == (heads, value_dim + key_dim, rank)
+    assert states.dtype == torch.float32 and states.shape[1] == heads
+    # The kernel indexes its inputs as dense arrays.
+    assert mixed.shape == (requests, 2 * key_heads * key_dim + heads * value_dim)
+    assert mixed.is_contiguous() and a.is_contiguous() and b.is_contiguous() and states.is_contiguous()
 
-    # The kernel indexes its inputs as dense arrays; the backend hands over views into one packed tensor.
-    q, k, v, a, b = (x.contiguous() for x in (q, k, v, a, b))
-    out = torch.empty_like(v)
     _step_kernel[(requests * heads,)](
-        A_log,
+        mixed,
         a,
-        dt_bias,
-        q,
-        k,
-        v,
         b,
+        A_log,
+        dt_bias,
         out,
         states,
         slots,
-        scale,
+        key_dim**-0.5,
         adaptive.negligible(states) ** 0.5,
         KEY_HEADS=key_heads,
         HEADS=heads,
@@ -152,8 +150,8 @@ def step(A_log, a, dt_bias, q, k, v, b, states, slots, scale: float, rule: str) 
         V=value_dim,
         R=rank,
         ROTATE=rule == "rotate",
+        num_warps=STEP_WARPS,
     )
-    return out
 
 
 @triton.jit

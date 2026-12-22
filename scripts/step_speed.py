@@ -6,7 +6,8 @@ Compares SGLang's own dense kernel with the per-request factored update under ea
 (`lowrank_qwen.adaptive`, as separate PyTorch operations and as the fused kernels the server
 uses), on random inputs with Qwen3.5-4B's shapes. A second table times the one-off compression
 of dense states at the end of a prompt, layer by layer and with all layers in one call. This
-isolates what the decompositions cost; `scripts/throughput.py` measures the whole server.
+isolates what the decompositions cost; `scripts/format_speed.py` compares with other state formats
+and `scripts/throughput.py` measures the whole server.
 """
 
 import argparse
@@ -84,9 +85,11 @@ def time_updates(batch: int, rank: int) -> dict[str, float]:
 
     factored_pool = torch.cat([left, right], dim=-2)  # the plug-in's slot layout
 
+    mixed = torch.cat([q[0].flatten(1), k[0].flatten(1), v[0].flatten(1)], dim=1)
+    out = torch.empty_like(v[0])
+
     def fused(rule):
-        scale = KEY_DIM**-0.5
-        return lambda: kernels.step(A_log, a, dt_bias, q[0], k[0], v[0], b, factored_pool, slots, scale, rule)
+        return lambda: kernels.step(mixed, a, b, A_log, dt_bias, factored_pool, slots, out, KEY_HEADS, rule)
 
     timings = {"dense (SGLang kernel)": milliseconds(dense)}
     timings |= {
