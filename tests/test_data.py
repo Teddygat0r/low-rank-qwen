@@ -1,6 +1,14 @@
 import pytest
 
-from lowrank_qwen.data import Benchmark, extract_choice, extract_number, same_number, visible_reply
+from lowrank_qwen.data import (
+    Benchmark,
+    ChatTurn,
+    extract_choice,
+    extract_number,
+    memory_chats,
+    same_number,
+    visible_reply,
+)
 
 
 @pytest.mark.parametrize(
@@ -39,3 +47,23 @@ def test_an_unfinished_reasoning_block_is_graded_as_no_answer():
     benchmark = Benchmark(problems=[], thinking=True, max_tokens=8, extract=extract_number, same=same_number)
     assert benchmark.grade("the answer could be 6", "6") == (None, False)
     assert benchmark.grade("hmm 5\n</think>\nFinal answer: 6", "6") == ("6", True)
+
+
+def test_memory_chats_ask_only_about_listed_codes():
+    chats = memory_chats(count=3, rounds=5, facts=8)
+    assert len(chats) == 3 and chats == memory_chats(count=3, rounds=5, facts=8)
+    for turns in chats:
+        assert [turn.kind for turn in turns] == ["list"] + ["math", "recall"] * 5
+        recalls = [turn for turn in turns if turn.kind == "recall"]
+        assert len({turn.prompt for turn in recalls}) == 5
+        for turn in recalls:
+            name = turn.prompt.removeprefix("What is the locker code of ").split("?")[0]
+            assert f"\n{name}: {turn.answer}\n" in turns[0].prompt
+
+
+def test_chat_replies_are_graded_by_kind():
+    recall = ChatTurn("recall", "", "4821", 16)
+    assert recall.grade("4821") and recall.grade("**4821**.")
+    assert not recall.grade("48210") and not recall.grade("4812") and not recall.grade("")
+    math = ChatTurn("math", "", "18", 1536)
+    assert math.grade("3 * 6 = 18\nFinal answer: 18") and not math.grade("Final answer: 6")

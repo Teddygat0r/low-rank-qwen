@@ -7,6 +7,7 @@
 #   scripts/experiments.sh long        # GSM8K with reasoning and AIME, a few configurations
 #   scripts/experiments.sh throughput  # decode speed
 #   scripts/experiments.sh adaptive    # per-request low-rank factors; needs no statistics
+#   scripts/experiments.sh chat        # long multi-turn chats, state kept between turns or not
 #
 # Every job is a few minutes on one GPU; the time limits are kept short so that the jobs fit
 # into gaps of a busy queue.
@@ -19,6 +20,10 @@ basis() { # basis NAME STATS make_basis.py-arguments...
 
 bench() { # bench TIME CONFIG BENCHMARK:LIMIT...
     sbatch --parsable -p background --time="$1" slurm/bench.sbatch "${@:2}"
+}
+
+gpu() { # gpu TIME python-arguments...
+    sbatch --parsable -p background --time="$1" slurm/python.sbatch "${@:2}"
 }
 
 build_bases() {
@@ -86,7 +91,6 @@ variants)
     ;;
 adaptive)
     # A basis that follows each request (src/lowrank_qwen/adaptive.py) instead of one fixed basis.
-    gpu() { sbatch --parsable -p background --time="$1" slurm/python.sbatch "${@:2}"; }
     # Token-level drift from the dense model, including a dense state truncated every n tokens.
     gpu 00:20:00 scripts/fidelity.py --count 32 --batch-size 16 artifacts/bases/state_pca-r{16,32}.safetensors \
         adaptive-r{16,8,4}-{rotate,greedy} periodic-r16-n{256,64,16} adaptive-r{16,8}-svd
@@ -112,8 +116,20 @@ adaptive)
         sbatch --parsable -p background --time=00:10:00 slurm/check.sbatch "$config" --prompts 16 --max-new-tokens 96
     done
     ;;
+chat)
+    # 64 chats of 49 turns; a longer list of codes asks more of the memory.
+    for facts in 32 256; do
+        for config in dense adaptive-r{16,8,4}-rotate adaptive-r8-greedy state_pca-r16; do
+            sbatch --parsable -p background --time=00:30:00 slurm/chat.sbatch "$config" --facts "$facts"
+        done
+    done
+    # Do errors build up? Drift from the dense model along texts of 8192 tokens.
+    drift=(scripts/fidelity.py --sources longchat --count 16 --batch-size 16 --length 8192 --parts 8)
+    gpu 00:25:00 "${drift[@]}" artifacts/bases/state_pca-r16.safetensors adaptive-r{16,8}-rotate
+    gpu 00:25:00 "${drift[@]}" adaptive-r4-rotate adaptive-r{16,8}-greedy
+    ;;
 *)
-    echo "usage: $0 quick|variants|long|throughput|adaptive" >&2
+    echo "usage: $0 quick|variants|long|throughput|adaptive|chat" >&2
     exit 1
     ;;
 esac

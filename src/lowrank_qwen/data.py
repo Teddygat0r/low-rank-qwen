@@ -66,7 +66,15 @@ def _gsm8k_texts(tokenizer, split: str, rng: random.Random):
         yield tokenizer.apply_chat_template(messages, tokenize=False)
 
 
-TEXT_SOURCES = {"wiki": _wiki_texts, "chat": _chat_texts, "gsm8k": _gsm8k_texts}
+def _long_chat_texts(tokenizer, split: str, rng: random.Random):
+    """Twelve unrelated chats in a row, as one long conversation that keeps changing topic."""
+    chats = cached_split("HuggingFaceH4/ultrachat_200k", "default", f"{split}_sft")
+    while True:
+        messages = [m for index in rng.sample(range(len(chats)), 12) for m in chats[index]["messages"]]
+        yield tokenizer.apply_chat_template(messages, tokenize=False)
+
+
+TEXT_SOURCES = {"wiki": _wiki_texts, "chat": _chat_texts, "gsm8k": _gsm8k_texts, "longchat": _long_chat_texts}
 
 
 def text_sequences(tokenizer, sources: str, count: int, length: int, seed: int, split: str = "train") -> torch.Tensor:
@@ -212,3 +220,57 @@ BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
     # AIME 2022-2024, newest first; long reasoning chains.
     "aime": _aime,
 }
+
+
+# --- Long chats --------------------------------------------------------------------------------
+
+# fmt: off
+_FIRST_NAMES = ["Ada", "Boris", "Carla", "Dmitri", "Elena", "Farid", "Greta", "Hugo",
+                "Ines", "Jonas", "Keiko", "Liam", "Mona", "Nils", "Olga", "Pablo"]
+_LAST_NAMES = ["Abbott", "Baker", "Castro", "Dubois", "Evans", "Fischer", "Garcia", "Hansen",
+               "Ito", "Jensen", "Kumar", "Lopez", "Meyer", "Novak", "Owens", "Park"]
+# fmt: on
+
+
+@dataclass(frozen=True)
+class ChatTurn:
+    """One user message of a chat, and what a correct reply must contain."""
+
+    kind: str
+    """`list` (the opening message), `math` or `recall`."""
+    prompt: str
+    answer: str
+    max_tokens: int
+
+    def grade(self, reply: str) -> bool:
+        if self.kind == "math":
+            extracted = extract_number(reply)
+            return extracted is not None and same_number(extracted, self.answer)
+        return self.answer in re.findall(r"\w+", reply)
+
+
+def memory_chats(count: int, rounds: int, facts: int, seed: int = 0) -> list[list[ChatTurn]]:
+    """Chats that need both reasoning and memory over many turns.
+
+    The first message lists `facts` people with a random four-digit locker code each. Every
+    following round is a GSM8K problem and then a question about one person's code. No person
+    is asked about twice (so `rounds <= facts`), and an answer can only come from the opening
+    message, which moves further away with every round.
+    """
+    rows = cached_split("openai/gsm8k", "main", "test")
+    names = [f"{first} {last}" for first in _FIRST_NAMES for last in _LAST_NAMES]
+    chats = []
+    for index in range(count):
+        rng = random.Random(f"{seed}/{index}")
+        codes = {name: str(rng.randrange(1000, 10000)) for name in rng.sample(names, facts)}
+        listing = "\n".join(f"{name}: {code}" for name, code in codes.items())
+        opening = f"Remember these locker codes, I will ask about them later.\n\n{listing}\n\nReply with OK only."
+        turns = [ChatTurn("list", opening, "OK", 16)]
+        asked = rng.sample(list(codes), rounds)
+        for row, name in zip(rng.sample(range(len(rows)), rounds), asked):
+            solution = rows[row]["answer"].split("####")[-1].strip()
+            turns.append(ChatTurn("math", gsm8k_prompt(rows[row]["question"]), solution, 1536))
+            question = f"What is the locker code of {name}? Reply with the code only."
+            turns.append(ChatTurn("recall", question, codes[name], 16))
+        chats.append(turns)
+    return chats
