@@ -14,8 +14,8 @@ things for Qwen3.5 (the model weights and everything else stay stock):
   factors of `lowrank_qwen.adaptive`, stacked as `[heads, value_dim + key_dim, rank]`.
 * Decoding updates the factors directly (`adaptive.step`), one token per request and step;
   the `greedy` and `rotate` rules run as one fused kernel (`kernels.step`). A prompt is
-  processed by the stock kernel on a dense state that exists only during that call; its
-  result is compressed once (`adaptive.factor`).
+  processed by the stock kernel on dense states that exist only during that forward pass; the
+  results are compressed once, many layers in one call (`PromptStates`).
 
 No calibration and no basis file are needed. Not supported: speculative decoding, and
 prefix caching of recurrent states (hence `--disable-radix-cache`). The `svd` rule calls a
@@ -62,11 +62,50 @@ def join(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     return torch.cat([left, right], dim=-2)
 
 
+class PromptStates:
+    """Dense states of the prompts in one forward pass, expanded and compressed in groups of layers.
+
+    Compressing one layer of one prompt is so little work that starting the GPU operations
+    takes most of the time. Stacking the layers makes it one batch: 24 layers of one prompt
+    take 0.3 ms instead of 7 ms (`scripts/step_speed.py`). The price is holding the dense
+    states of a whole group at once, so groups shrink when many prompts run together.
+    """
+
+    MAX_GROUP_BYTES = 768 * 2**20  # all 24 layers for up to 16 prompts of Qwen3.5-4B
+
+    def __init__(self, pool: torch.Tensor, slots: torch.Tensor, value_dim: int):
+        """`pool` `[layers, slots, heads, value_dim + key_dim, rank]`, `slots` `[requests]`."""
+        self.pool, self.slots, self.value_dim = pool, slots.long(), value_dim
+        heads, key_dim = pool.shape[2], pool.shape[3] - value_dim
+        layer_bytes = len(slots) * heads * value_dim * key_dim * 4
+        self.group_size = max(1, min(len(pool), self.MAX_GROUP_BYTES // layer_bytes))
+        self.first, self.dense = 0, None
+
+    def layer(self, index: int) -> torch.Tensor:
+        """The dense states `[requests, heads, value_dim, key_dim]` of a layer, to be updated in place."""
+        if self.dense is None:
+            self.first = index
+            factors = self.pool[index : index + self.group_size, self.slots]  # all zero for a new request
+            self.dense = adaptive.expand(*split(factors, self.value_dim)).contiguous()
+        return self.dense[index - self.first]
+
+    def finish_layer(self, index: int) -> None:
+        """Compress the group into the pool once its last layer is done."""
+        if index - self.first + 1 == len(self.dense):
+            factors = join(*adaptive.factor(self.dense, self.pool.shape[-1], orthonormal=kernels.gram_schmidt))
+            self.pool[self.first : index + 1, self.slots] = factors
+            self.dense = None
+
+
 class FactoredGDNKernel(TritonGDNKernel):
     """Gated DeltaNet kernels for a state pool that holds per-request factors."""
 
     # The packed decode kernel updates a dense state in place.
     supports_packed_decode = False
+
+    # Set by `_forward_extend` around every layer of a prompt's forward pass.
+    prompt_states: PromptStates | None = None
+    layer_index: int = 0
 
     def decode(self, q, k, v, a, b, *, A_log, dt_bias, ssm_states, cache_indices, query_start_loc, **kwargs):
         """`q`, `k` `[1, requests, key_heads, key_dim]`, `v` `[1, requests, heads, value_dim]`, `a`, `b` `[requests, heads]`."""
@@ -93,9 +132,7 @@ class FactoredGDNKernel(TritonGDNKernel):
         return output[None].to(v.dtype)
 
     def extend(self, q, k, v, g, beta, *, ssm_states, cache_indices, query_start_loc, **kwargs):
-        slots = cache_indices.long()
-        # Dense states of the sequences in this call only; a new request's factors are zero.
-        states = adaptive.expand(*split(ssm_states[slots], v.shape[-1])).contiguous()
+        states = self.prompt_states.layer(self.layer_index)
         output, _, _ = chunk_gated_delta_rule(
             q=q,
             k=k,
@@ -103,12 +140,12 @@ class FactoredGDNKernel(TritonGDNKernel):
             g=g,
             beta=beta,
             initial_state=states,  # overwritten with the final states
-            initial_state_indices=torch.arange(len(slots), device=slots.device, dtype=cache_indices.dtype),
+            initial_state_indices=torch.arange(len(states), device=states.device, dtype=cache_indices.dtype),
             cu_seqlens=query_start_loc,
             head_first=False,
             use_qk_l2norm_in_kernel=True,
         )
-        ssm_states[slots] = join(*adaptive.factor(states, CONFIG.rank, orthonormal=kernels.gram_schmidt))
+        self.prompt_states.finish_layer(self.layer_index)
         # No per-chunk states are returned: there is nothing the backend could cache from them.
         return output, None, None
 
@@ -128,13 +165,20 @@ class FactoredGDNKernelDispatcher(gdn_backend.GDNKernelDispatcher):
         logger.info("Gated DeltaNet per-request low-rank state active: %s", CONFIG.name)
 
 
-def _without_prefix_caching(forward_extend):
-    """Refuse to run where SGLang would snapshot recurrent states for its prefix cache."""
+def _with_prompt_states(forward_extend):
+    """Tell the kernel which layer of which prompts `GDNAttnBackend.forward_extend` is about to run."""
 
     @functools.wraps(forward_extend)
     def wrapped(self, layer, forward_batch, *args, **kwargs):
         if forward_batch.mamba_track_mask is not None:
+            # SGLang would snapshot recurrent states for its prefix cache.
             raise NotImplementedError("factored states cannot be prefix-cached; start with --disable-radix-cache")
+        kernel, pool = self.kernel_dispatcher.extend_kernel, self.req_to_token_pool
+        kernel.layer_index = pool.mamba_map[layer.layer_id]
+        if kernel.layer_index == 0:
+            kernel.prompt_states = PromptStates(
+                pool.mamba_pool.mamba_cache.temporal, self.forward_metadata.mamba_cache_indices, layer.head_v_dim
+            )
         return forward_extend(self, layer, forward_batch, *args, **kwargs)
 
     return wrapped
@@ -152,5 +196,5 @@ def _factored_cache_params(config: Qwen3_5TextConfig):
 
 
 gdn_backend.GDNKernelDispatcher = FactoredGDNKernelDispatcher
-gdn_backend.GDNAttnBackend.forward_extend = _without_prefix_caching(gdn_backend.GDNAttnBackend.forward_extend)
+gdn_backend.GDNAttnBackend.forward_extend = _with_prompt_states(gdn_backend.GDNAttnBackend.forward_extend)
 Qwen3_5TextConfig.mamba2_cache_params = property(_factored_cache_params)

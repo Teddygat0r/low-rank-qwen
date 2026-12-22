@@ -4,9 +4,9 @@
 
 Compares SGLang's own dense kernel with the per-request factored update under each rule
 (`lowrank_qwen.adaptive`, as separate PyTorch operations and as the fused kernels the server
-uses), on random inputs with Qwen3.5-4B's shapes. It also times the
-one-off compression of dense states at the end of a prompt. This isolates what the
-decompositions cost; `scripts/throughput.py` measures the whole server.
+uses), on random inputs with Qwen3.5-4B's shapes. A second table times the one-off compression
+of dense states at the end of a prompt, layer by layer and with all layers in one call. This
+isolates what the decompositions cost; `scripts/throughput.py` measures the whole server.
 """
 
 import argparse
@@ -95,19 +95,31 @@ def time_updates(batch: int, rank: int) -> dict[str, float]:
     timings |= {
         f"rank {rank} per request, {rule}, PyTorch ops": milliseconds(factored(rule)) for rule in adaptive.RULES
     }
-    timings[f"compress dense states to rank {rank} (once per prompt), fused Gram-Schmidt"] = milliseconds(
-        lambda: adaptive.factor(dense_pool, rank, orthonormal=kernels.gram_schmidt)
-    )
-    timings[f"compress dense states to rank {rank} (once per prompt), PyTorch ops"] = milliseconds(
-        lambda: adaptive.factor(dense_pool, rank), repeats=5
-    )
     return timings
+
+
+def time_compression(prompts: int, rank: int) -> dict[str, float]:
+    """Milliseconds to compress the final states of all layers for `prompts` prompts."""
+    states = torch.randn(LAYERS, prompts, HEADS, VALUE_DIM, KEY_DIM, device="cuda")
+
+    def layer_by_layer(**options):
+        for layer in states:
+            adaptive.factor(layer, rank, **options)
+
+    return {
+        "layer by layer, PyTorch ops": milliseconds(layer_by_layer, repeats=2),
+        "layer by layer, fused Gram-Schmidt": milliseconds(lambda: layer_by_layer(orthonormal=kernels.gram_schmidt)),
+        "all layers in one call, fused Gram-Schmidt": milliseconds(
+            lambda: adaptive.factor(states, rank, orthonormal=kernels.gram_schmidt)
+        ),
+    }
 
 
 @torch.no_grad()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[32, 256])
+    parser.add_argument("--prompts", type=int, nargs="+", default=[1, 4, 16], help="prompts compressed together")
     parser.add_argument("--rank", type=int, default=16)
     args = parser.parse_args()
 
@@ -116,6 +128,12 @@ def main() -> None:
     for batch in args.batch_sizes:
         for name, ms in time_updates(batch, args.rank).items():
             print(f"| {batch} | {name} | {ms:.2f} | {ms * LAYERS:.1f} |", flush=True)
+
+    print(f"\n| prompts | compression to rank {args.rank} after a prompt | ms for {LAYERS} layers | ms per prompt |")
+    print("|---:|---|---:|---:|")
+    for prompts in args.prompts:
+        for name, ms in time_compression(prompts, args.rank).items():
+            print(f"| {prompts} | {name} | {ms:.2f} | {ms / prompts:.2f} |", flush=True)
 
 
 if __name__ == "__main__":

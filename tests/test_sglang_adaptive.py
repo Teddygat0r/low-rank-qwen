@@ -64,6 +64,7 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule,
 
     # --- SGLang: one batched prefill call, then batched decode steps.
     g, beta = fused_gdn_gating(A_log, a[prefill], b[prefill], dt_bias)
+    kernel.prompt_states = plugin.PromptStates(pool[None], slots, VALUE_DIM)  # a model with one such layer
     prefill_out, _, _ = kernel.extend(
         q[None, prefill],
         k[None, prefill],
@@ -131,6 +132,34 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule,
 
     untouched = [slot for slot in range(pool.shape[0]) if slot not in SLOTS]
     assert pool[untouched].abs().max() == 0
+
+
+@pytest.mark.parametrize("group_size", [1, 2, 5])
+def test_layers_compressed_in_groups_match_layers_compressed_alone(plugin, group_size, monkeypatch):
+    layers, heads, value_dim, key_dim = 5, 4, 32, 32
+    layer_bytes = len(SLOTS) * heads * value_dim * key_dim * 4
+    monkeypatch.setattr(plugin.PromptStates, "MAX_GROUP_BYTES", group_size * layer_bytes)
+    generator = torch.Generator().manual_seed(4)
+    old = torch.randn(layers, 8, heads, value_dim + key_dim, 8, generator=generator).cuda()
+    written = torch.randn(layers, len(SLOTS), heads, value_dim, key_dim, generator=generator).cuda()
+
+    pool = old.clone()
+    prompt_states = plugin.PromptStates(pool, torch.tensor(SLOTS, device="cuda", dtype=torch.int32), value_dim)
+    assert prompt_states.group_size == group_size
+    for index in range(layers):
+        states = prompt_states.layer(index)
+        assert relative_error(states, adaptive.expand(*plugin.split(old[index, list(SLOTS)], value_dim))) < 1e-5
+        states += written[index]  # stands in for the prompt
+        prompt_states.finish_layer(index)
+
+        left, right = adaptive.factor(
+            adaptive.expand(*plugin.split(old[index, list(SLOTS)], value_dim)) + written[index], rank=8
+        )
+        if index % group_size == group_size - 1 or index == layers - 1:
+            stored = adaptive.expand(*plugin.split(pool[index, list(SLOTS)], value_dim))
+            assert relative_error(stored, adaptive.expand(left, right)) < 1e-2
+    untouched = [slot for slot in range(pool.shape[1]) if slot not in SLOTS]
+    assert torch.equal(pool[:, untouched], old[:, untouched])
 
 
 @pytest.mark.parametrize("rule", ["greedy", "rotate"])

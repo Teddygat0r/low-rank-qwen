@@ -50,7 +50,7 @@ Per-request state (our follow-up):
   dense if the server re-reads the chat every turn, and loses about 1 point if the compressed
   state itself is kept between turns. A fixed rank-16 basis loses 30 points on the math.
 - **One compression per prompt remains**, at the end of prefill. It is a short Gram-Schmidt
-  iteration, also fused, and takes 7 ms for a single prompt.
+  iteration over all layers in one call and takes 0.3 ms for a single prompt.
 
 Fixed basis (the SPARE reproduction):
 
@@ -260,8 +260,8 @@ a fixed basis. So the basis is kept per request (`src/lowrank_qwen/adaptive.py`)
     SVD method, spread over tokens: after 15 tokens every column has met every other). The
     columns keep turning towards the state's strongest directions. Still no decomposition.
 - A prompt is processed by SGLang's stock kernel on a dense state that exists only during
-  that call. The result is compressed once, by two rounds of subspace iteration with
-  Gram-Schmidt.
+  that forward pass. The result is compressed once, by two rounds of subspace iteration with
+  Gram-Schmidt, for all layers together.
 - In SGLang the token step (`greedy`, `rotate`) and the Gram-Schmidt pass are single fused
   Triton kernels (`src/lowrank_qwen/sglang_adaptive/kernels.py`). Nothing is calibrated.
 
@@ -319,11 +319,28 @@ for every per-request row.
 | per-request rank 16, `greedy`, fused kernel | 0.05 ms | 0.08 ms |
 | per-request rank 16, `rotate`, fused kernel | 0.05 ms | 0.12 ms |
 | per-request rank 16, `svd` (PyTorch + GPU solver) | 1.39 ms | 5.94 ms |
-| compress dense states at the end of a prompt, fused | 0.39 ms | 2.61 ms |
 
-Compressing a single prompt takes 0.28 ms per layer, 7 ms for all 24. The same rules written
-as separate PyTorch operations are roughly 10 to 20 times slower than the fused kernels, and
-slower than the dense kernel.
+The same rules written as separate PyTorch operations are roughly 10 to 20 times slower than
+the fused kernels, and slower than the dense kernel.
+
+**Compressing after a prompt.** The arithmetic for one prompt is small: about 3 GFLOP and a few
+passes over 48 MiB, which is 0.1 to 0.2 ms at this GPU's measured limits (49 TFLOP/s, 4.3 TB/s).
+Going layer by layer took 7 ms, nearly all of it spent on starting some 200 tiny GPU operations.
+Ways to do it, on real states at rank 16 (one-off benchmark; "energy lost" is the share of the
+state's energy the result misses, 0.30% at best on a quarter of these states):
+
+| method | energy lost | 1 prompt | 64 prompts together |
+|---|---:|---:|---:|
+| layer by layer, 2 rounds (before) | 0.290% | 7.29 ms | 17.8 ms |
+| **all layers in one call, 2 rounds (used)** | 0.290% | 0.32 ms | 15.1 ms |
+| the same, 1 round | 0.325% | 0.21 ms | 10.1 ms |
+| the same, 1 round, starting from the previous turn's basis | 0.375% | 0.15 ms | 6.7 ms |
+| the same, 2 rounds, float64 Cholesky-QR instead of Gram-Schmidt | 0.290% | 2.81 ms | 40.8 ms |
+| everything in a single Triton kernel, 2 rounds | 0.290% | 3.13 ms | 194 ms |
+
+Waiting to compress several chats together gains little on top: 0.24 ms per prompt instead of
+0.32 ms. In the server, the time to the first token of a short prompt went from 69 ms to 52 ms
+(dense: 51 ms). `scripts/step_speed.py` reproduces the first two rows on random states.
 
 Decode throughput of the whole server, measured as in the fixed-basis table above:
 
@@ -401,10 +418,12 @@ about where it began.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
   the price of the extra prompt work.
-- Many short turns eat up the speed gain. With the state carried, the chat runs took 235 to
-  254 s with per-request states and 197 to 207 s with dense ones, probably because each of the
-  3136 small prompts pays for one compression. (One run each, on a busy node.)
-- During prefill a request still has a dense 48 MiB state, for the length of that call.
+- Chats with many short turns are as fast as dense, not faster: with the state carried, the
+  32-code chats took 199 s at rank 16 and 208 s at rank 8, and 209 s with dense states (one run
+  each, side by side). Before the layers were compressed together it was 239 s.
+- During prefill a request still has a dense 48 MiB state, for the length of that call. When
+  many prompts run together, fewer layers are held at once, to keep this under 768 MiB for up
+  to 384 prompts (`PromptStates`).
 - Not supported: SGLang's prefix cache for recurrent states (the server runs with
   `--disable-radix-cache`) and speculative decoding. The fused kernels need a power-of-two
   rank. The `svd` rule cannot be recorded into a CUDA graph.
@@ -452,7 +471,7 @@ Things that differ from the paper and may explain part of the gap:
 
 ## How it is checked
 
-- `tests/` (61 CPU tests, 8 GPU tests).
+- `tests/` (61 CPU tests, 11 GPU tests).
   - Fixed basis: the compact recurrence equals the dense recurrence fed with projected keys;
     chunked and token-by-token kernels agree; a full-rank basis reproduces the dense model;
     SGLang's kernels on compact states match the PyTorch reference for batched prefill and
