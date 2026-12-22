@@ -70,6 +70,31 @@ def throughput_table(throughput_dir: Path, bases_dir: Path) -> str:
     return "\n".join(lines)
 
 
+def chat_table(chat_dir: Path, bases_dir: Path) -> str:
+    """Accuracy in long chats, overall and by third of the chat (early / middle / late rounds)."""
+    lines = [
+        "| configuration | state MiB | mode | math | math by third | recall | recall by third | tokens per chat |",
+        "|---|---:|---|---:|---:|---:|---:|---:|",
+    ]
+    runs = [json.loads(path.read_text()) for path in chat_dir.glob("*.json")]
+    for run in sorted(runs, key=lambda run: (-state_mib(run["label"], bases_dir), run["label"], run["mode"])):
+        cells = []
+        for kind in ("math", "recall"):
+            turns = [turn for chat in run["chats"] for turn in chat if turn["kind"] == kind]
+            thirds = [[], [], []]
+            for turn in turns:
+                thirds[(turn["round"] - 1) * 3 // run["rounds"]].append(turn["correct"])
+            cells.append(f"{sum(turn['correct'] for turn in turns) / len(turns):.1%}")
+            cells.append(" / ".join(f"{sum(third) / len(third):.1%}" for third in thirds))
+        length = sum(chat[-1]["context_tokens"] for chat in run["chats"]) / len(run["chats"])
+        lines.append(
+            f"| {run['label']} | {state_mib(run['label'], bases_dir):.1f} | {run['mode']} | "
+            + " | ".join(cells)
+            + f" | {length:.0f} |"
+        )
+    return "\n".join(lines)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("benchmarks", nargs="*", help="default: every benchmark with results")
@@ -77,9 +102,9 @@ def main() -> None:
     parser.add_argument("--bases-dir", type=Path, default=Path("artifacts/bases"))
     args = parser.parse_args()
 
-    names = args.benchmarks or sorted(p.name for p in args.results_dir.iterdir() if p.is_dir())
+    names = args.benchmarks or sorted(p.name for p in args.results_dir.iterdir() if any(p.glob("*.json")))
     for name in names:
-        make_table = throughput_table if name == "throughput" else table
+        make_table = throughput_table if name == "throughput" else chat_table if name.startswith("chat-") else table
         print(f"### {name}\n\n{make_table(args.results_dir / name, args.bases_dir)}\n")
 
 

@@ -46,6 +46,9 @@ Per-request state (our follow-up):
   the dense state update. Two cheap rules replace it: overwrite the weakest stored direction
   (`greedy`), optionally after one round of pairwise rotations (`rotate`). Both run as one
   fused kernel that is 2.7 to 4 times faster than SGLang's dense kernel at batch 256.
+- **It holds up in long chats.** Over 49 turns and 10,000 to 14,000 tokens, rank 16 matches
+  dense if the server re-reads the chat every turn, and loses about 1 point if the compressed
+  state itself is kept between turns. A fixed rank-16 basis loses 30 points on the math.
 - **One compression per prompt remains**, at the end of prefill. It is a short Gram-Schmidt
   iteration, also fused, and takes 7 ms for a single prompt.
 
@@ -96,6 +99,7 @@ scripts/experiments.sh quick        # every configuration on GSM8K + MMLU
 scripts/experiments.sh variants     # follow-ups
 scripts/experiments.sh long         # reasoning-mode GSM8K, AIME
 scripts/experiments.sh throughput
+scripts/experiments.sh chat         # long multi-turn chats, all kinds of state
 
 # 3. Tables.
 python scripts/report.py
@@ -334,14 +338,83 @@ Decode throughput of the whole server, measured as in the fixed-basis table abov
 Unlike the fixed basis, this is faster than dense at batch 32 too. With the `svd` rule the
 GSM8K run generated 718 tokens per second, against about 6500 for dense and the cheap rules.
 
+**Long chats.** 64 chats of 49 turns each (`scripts/chat.py`). The first message lists locker
+codes of 32 or 256 people; then a GSM8K problem and a question about one person's code
+alternate, 24 times. Chats end at 10,000 to 14,000 tokens on average. Two ways to serve it:
+
+- *Resend*: every turn sends the whole chat and the server reads it again. The state is
+  rebuilt from a dense one each time, so errors cannot add up across turns.
+- *Carry*: the server keeps the state between turns (an SGLang streaming session) and reads
+  only the new message. Only the compressed state carries the recurrent memory.
+
+| state | per request | math, resend | math, carry | recall, resend | recall, carry |
+|---|---:|---:|---:|---:|---:|
+| **32 codes** | | | | | |
+| dense | 48 MiB | 94.0% | 94.2% | 99.4% | 99.4% |
+| per-request rank 16, `rotate` | 12 MiB | 93.8% | 92.6% | 99.5% | 98.6% |
+| per-request rank 8, `rotate` | 6 MiB | 93.4% | 92.0% | 99.5% | 98.0% |
+| per-request rank 8, `greedy` | 6 MiB | 91.1% | 90.5% | 99.4% | 98.2% |
+| per-request rank 4, `rotate` | 3 MiB | 90.2% | 89.7% | 99.5% | 97.9% |
+| fixed basis, rank 16 | 6 MiB | 64.6% | 64.5% | 89.5% | 89.6% |
+| **256 codes** | | | | | |
+| dense | 48 MiB | 93.4% | 93.4% | 98.8% | 98.8% |
+| per-request rank 16, `rotate` | 12 MiB | 93.6% | 92.4% | 98.7% | 98.2% |
+| per-request rank 8, `rotate` | 6 MiB | 91.9% | 91.3% | 98.8% | 96.6% |
+| per-request rank 8, `greedy` | 6 MiB | 91.5% | 90.4% | 98.9% | 96.0% |
+| per-request rank 4, `rotate` | 3 MiB | 90.7% | 87.4% | 99.0% | 93.7% |
+| fixed basis, rank 16 | 6 MiB | 63.2% | 63.2% | 34.1% | 35.6% |
+
+Each cell is 1536 answers. Difference from dense in points, both lists pooled, ± one standard
+error over chats:
+
+| state | math, resend | math, carry | recall, resend | recall, carry |
+|---|---:|---:|---:|---:|
+| per-request rank 16, `rotate` | 0.0 ± 0.4 | -1.3 ± 0.4 | 0.0 ± 0.1 | -0.7 ± 0.2 |
+| per-request rank 8, `rotate` | -1.0 ± 0.4 | -2.2 ± 0.4 | +0.1 ± 0.1 | -1.8 ± 0.3 |
+| per-request rank 4, `rotate` | -3.3 ± 0.5 | -5.2 ± 0.6 | +0.1 ± 0.1 | -3.3 ± 0.4 |
+
+- Dense scores the same both ways, so the losses in *carry* come from the compression.
+- **The loss is there from the start and does not grow at rank 16 and 8.** The gap to dense in
+  the last third of a chat is no larger than in the first third, within noise. Rank 4 is
+  different: with 256 codes its recall gap grows from 3 to 7 points.
+- A wrong code is almost never garbled: every wrong answer of the per-request states is the
+  code of another person on the list. The model picks the wrong entry.
+- The attention layers keep their full key-value cache in all of these runs and probably help
+  with recall. The test does not separate the two kinds of memory.
+
+Drift along a text shows the same: KL divergence from dense on 16 sequences of 8192 tokens,
+each made of twelve unrelated chats, low-rank from the first token on, by eighth of the text
+(`scripts/fidelity.py --sources longchat --parts 8`):
+
+| state | mean | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| fixed basis, rank 16 | 0.352 | 0.349 | 0.314 | 0.319 | 0.358 | 0.435 | 0.414 | 0.304 | 0.319 |
+| per-request rank 16, `rotate` | 0.108 | 0.058 | 0.091 | 0.087 | 0.115 | 0.191 | 0.189 | 0.061 | 0.067 |
+| per-request rank 8, `rotate` | 0.166 | 0.116 | 0.154 | 0.145 | 0.173 | 0.256 | 0.257 | 0.111 | 0.114 |
+| per-request rank 4, `rotate` | 0.272 | 0.211 | 0.271 | 0.241 | 0.286 | 0.402 | 0.373 | 0.204 | 0.189 |
+
+The drift goes up and down with the text (every state has its peak in the same place) and ends
+about where it began.
+
 **Limits**
 
+- Carrying the compressed state across turns costs a little accuracy (table above). Reading
+  the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
+  the price of the extra prompt work.
+- Many short turns eat up the speed gain. With the state carried, the chat runs took 235 to
+  254 s with per-request states and 197 to 207 s with dense ones, probably because each of the
+  3136 small prompts pays for one compression. (One run each, on a busy node.)
 - During prefill a request still has a dense 48 MiB state, for the length of that call.
 - Not supported: SGLang's prefix cache for recurrent states (the server runs with
   `--disable-radix-cache`) and speculative decoding. The fused kernels need a power-of-two
   rank. The `svd` rule cannot be recorded into a CUDA graph.
-- Tested on GSM8K only, up to 4096 generated tokens. Long multi-turn chats, where an old
-  compressed state has to carry a conversation, are untested.
+- Tested on one model, with math problems and code lookups, up to 14,000 tokens of context.
+  Long documents, programming and other languages are untested.
+- The compressed model is close to dense but not the same: see the KL divergence above, and
+  the unexplained gain in reasoning mode.
+- Keeping the state between turns needs care in SGLang 0.5.10: by our reading of its
+  code, a streaming session of a hybrid model can end up with a wrong state under default
+  settings. `slurm/chat.sbatch` names the two causes and the flags that avoid them.
 - PyTorch's batched GPU eigensolver (`torch.linalg.eigh`) fails to converge on some real
   states. That is why the prompt-end compression uses Gram-Schmidt and the `svd` rule uses
   `torch.linalg.svd`, which falls back to a slower solver by itself.
@@ -379,7 +452,7 @@ Things that differ from the paper and may explain part of the gap:
 
 ## How it is checked
 
-- `tests/` (59 CPU tests, 8 GPU tests).
+- `tests/` (61 CPU tests, 8 GPU tests).
   - Fixed basis: the compact recurrence equals the dense recurrence fed with projected keys;
     chunked and token-by-token kernels agree; a full-rank basis reproduces the dense model;
     SGLang's kernels on compact states match the PyTorch reference for batched prefill and
@@ -398,6 +471,8 @@ Things that differ from the paper and may explain part of the gap:
   | per-request rank 16, `greedy` | 98.8%, 0.013 | 97.5%, 0.035 |
 
   The last column also shows how close each server stays to the dense model.
+- Long chats: the client checks on every turn that the server saw exactly the expected tokens
+  and re-read only what the mode says, and dense scores the same in both modes.
 - Serving a rank-128 fixed basis (a pure rotation) through the plug-in gives dense accuracy.
 
 ## Code map
@@ -409,8 +484,8 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/sglang_ext/gdn_subspace.py` | SGLang plug-in, fixed basis: compact state pool and projecting GDN kernels |
 | `src/lowrank_qwen/adaptive.py` | per-request factors in plain PyTorch: the token step, the three rules, prompt-end compression |
 | `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode) and `kernels.py` (fused Triton kernels) |
-| `src/lowrank_qwen/data.py` | calibration text, benchmarks, answer grading |
-| `scripts/` | `calibrate`, `make_basis`, `bench`, `throughput`, `step_speed`, `check_against_reference`, `fidelity`, reports, `experiments.sh` |
+| `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |
+| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `check_against_reference`, `fidelity`, reports, `experiments.sh` |
 | `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
 
 `artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.
