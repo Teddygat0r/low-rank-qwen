@@ -1,0 +1,119 @@
+#!/bin/bash
+# Build every basis of the study and submit its benchmark jobs.
+# Run from the repository root once artifacts/stats/{general,gsm8k}.pt exist (see README).
+#
+#   scripts/experiments.sh quick       # GSM8K (1000 problems) + MMLU (500 questions), every configuration
+#   scripts/experiments.sh variants    # follow-ups at rank 16/32; also needs artifacts/stats/mixed.pt
+#   scripts/experiments.sh long        # GSM8K with reasoning and AIME, a few configurations
+#   scripts/experiments.sh throughput  # decode speed
+#   scripts/experiments.sh adaptive    # per-request low-rank factors; needs no statistics
+#
+# Every job is a few minutes on one GPU; the time limits are kept short so that the jobs fit
+# into gaps of a busy queue.
+set -euo pipefail
+source slurm/env.sh
+
+basis() { # basis NAME STATS make_basis.py-arguments...
+    python scripts/make_basis.py --out "artifacts/bases/$1.safetensors" --stats "artifacts/stats/$2.pt" "${@:3}"
+}
+
+bench() { # bench TIME CONFIG BENCHMARK:LIMIT...
+    sbatch --parsable -p background --time="$1" slurm/bench.sbatch "${@:2}"
+}
+
+build_bases() {
+    # Full rank: only rotates the state, so it must behave like the dense model.
+    basis state_pca-r128 general --method state_pca --rank 128
+    # The plain recipe at every rank: state PCA, the same rank for every head ("SPARE-U").
+    for rank in 64 32 24 16 12 8 4; do
+        basis "state_pca-r$rank" general --method state_pca --rank "$rank"
+    done
+    # At the paper's 4x budget (rank 32) and at 8x (rank 16): the paper's extra machinery
+    # and the simpler alternatives.
+    for rank in 32 16; do
+        # Heterogeneous ranks ("SPARE-H"); the bounds are ours, the paper does not give its own.
+        basis "state_pca-r$rank-greedy" general --method state_pca --rank "$rank" --allocation greedy \
+            --min-rank $((rank / 4)) --max-rank $((rank * 4))
+        basis "input_pca-r$rank" general --method input_pca --rank "$rank"
+        basis "prune-r$rank" general --method prune --rank "$rank"
+        basis "random-r$rank" general --method random --rank "$rank"
+    done
+    # Calibrated on GSM8K training problems instead of general text.
+    basis state_pca-r16-gsm8kcal gsm8k --method state_pca --rank 16
+}
+
+case "${1:-}" in
+quick)
+    build_bases
+    for config in dense state_pca-r128 state_pca-r{64,32,24,16,12,8,4} \
+        {state_pca-r32-greedy,input_pca-r32,prune-r32,random-r32} \
+        {state_pca-r16-greedy,input_pca-r16,prune-r16,random-r16} state_pca-r16-gsm8kcal; do
+        bench 00:10:00 "$config" gsm8k:1000 mmlu:500
+    done
+    LABEL=dense-rerun bench 00:10:00 dense gsm8k:1000 mmlu:500
+    ;;
+long)
+    for config in dense state_pca-r64 state_pca-r32 state_pca-r16 state_pca-r16-gsm8kcal; do
+        bench 00:10:00 "$config" gsm8k-think:1000
+    done
+    for config in dense state_pca-r16; do
+        bench 00:10:00 "$config" aime:90
+    done
+    ;;
+throughput)
+    for config in dense state_pca-r32 state_pca-r16; do
+        sbatch --parsable -p background --time=00:06:00 slurm/throughput.sbatch "$config"
+    done
+    ;;
+variants)
+    # Unit-length keys and queries after the projection.
+    basis state_pca-r16-renorm general --method state_pca --rank 16 --renormalize
+    basis state_pca-r32-renorm general --method state_pca --rank 32 --renormalize
+    # Calibrated on general text plus GSM8K training problems.
+    basis state_pca-r16-mixedcal mixed --method state_pca --rank 16
+    # Which depth is sensitive: compress one third of the 24 linear-attention layers only.
+    basis state_pca-r16-early general --method state_pca --rank 16 --layers 0:8
+    basis state_pca-r16-middle general --method state_pca --rank 16 --layers 8:16
+    basis state_pca-r16-late general --method state_pca --rank 16 --layers 16:24
+    # Heterogeneous ranks again, but spending the budget where a fixed basis loses the most.
+    for rank in 32 16; do
+        basis "state_pca-r$rank-pooled" general --method state_pca --rank "$rank" --allocation pooled-greedy \
+            --min-rank $((rank / 4)) --max-rank $((rank * 4))
+    done
+    for config in state_pca-r{16,32}-renorm state_pca-r16-{mixedcal,early,middle,late} state_pca-r{16,32}-pooled; do
+        bench 00:10:00 "$config" gsm8k:1000 mmlu:500
+    done
+    ;;
+adaptive)
+    # A basis that follows each request (src/lowrank_qwen/adaptive.py) instead of one fixed basis.
+    gpu() { sbatch --parsable -p background --time="$1" slurm/python.sbatch "${@:2}"; }
+    # Token-level drift from the dense model, including a dense state truncated every n tokens.
+    gpu 00:20:00 scripts/fidelity.py --count 32 --batch-size 16 artifacts/bases/state_pca-r{16,32}.safetensors \
+        adaptive-r{16,8,4}-{rotate,greedy} periodic-r16-n{256,64,16} adaptive-r{16,8}-svd
+    # What each kind of state update costs per decode step.
+    gpu 00:05:00 scripts/step_speed.py --batch-sizes 1 32 256
+    for config in adaptive-r{16,8,4}-{rotate,greedy}; do
+        bench 00:10:00 "$config" gsm8k:1000 mmlu:500
+    done
+    # The exact rule, for reference; it decodes about ten times slower.
+    bench 00:15:00 adaptive-r16-svd gsm8k:1000 mmlu:500
+    # Reasoning mode samples its tokens, so everything runs twice to show the noise
+    # (the first dense run is part of `long`).
+    for config in adaptive-r{16,8}-{rotate,greedy}; do
+        bench 00:10:00 "$config" gsm8k-think:1000
+    done
+    for config in dense adaptive-r{16,8}-{rotate,greedy}; do
+        LABEL="$config-rerun" bench 00:10:00 "$config" gsm8k-think:1000
+    done
+    for config in dense state_pca-r{16,32} adaptive-r{16,8}-{rotate,greedy}; do
+        sbatch --parsable -p background --time=00:06:00 slurm/throughput.sbatch "$config"
+    done
+    for config in adaptive-r16-{rotate,greedy}; do
+        sbatch --parsable -p background --time=00:10:00 slurm/check.sbatch "$config" --prompts 16 --max-new-tokens 96
+    done
+    ;;
+*)
+    echo "usage: $0 quick|variants|long|throughput|adaptive" >&2
+    exit 1
+    ;;
+esac

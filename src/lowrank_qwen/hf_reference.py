@@ -1,0 +1,284 @@
+"""Reference implementation on top of Hugging Face transformers.
+
+It serves two purposes. Calibration: `StatsRecorder` runs the dense model and records the
+recurrent states and keys that `subspace.build_basis` needs. Ground truth: `set_state_basis`
+(one fixed basis) and `set_adaptive_state` (per-request factors) make the plain-PyTorch model
+keep its recurrent state low-rank, which is what the SGLang plug-ins (`sglang_ext`,
+`sglang_adaptive`) are checked against.
+
+All of it works by swapping the two gated-delta-rule kernels that each `Qwen3_5GatedDeltaNet`
+layer holds as attributes, so no model code is copied.
+"""
+
+from __future__ import annotations
+
+import re
+
+import torch
+from transformers import AutoTokenizer
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5ForCausalLM,
+    Qwen3_5GatedDeltaNet,
+    l2norm,
+    torch_chunk_gated_delta_rule,
+    torch_recurrent_gated_delta_rule,
+)
+
+from lowrank_qwen import adaptive
+from lowrank_qwen.adaptive import AdaptiveState
+from lowrank_qwen.subspace import Basis, StateStats
+
+MODEL_NAME = "Qwen/Qwen3.5-4B"
+
+
+def load_model(name: str = MODEL_NAME, device: str = "cuda"):
+    """Load the text-only model (the checkpoint's vision tower is not needed) and its tokenizer."""
+    tokenizer = AutoTokenizer.from_pretrained(name)
+    model, info = Qwen3_5ForCausalLM.from_pretrained(name, dtype=torch.bfloat16, output_loading_info=True)
+    if info["missing_keys"]:
+        raise RuntimeError(f"checkpoint is missing weights: {sorted(info['missing_keys'])[:5]}")
+    model = model.to(device).eval()
+    set_state_basis(model, None)
+    return model, tokenizer
+
+
+def linear_attention_layers(model: torch.nn.Module) -> dict[int, Qwen3_5GatedDeltaNet]:
+    """The Gated DeltaNet layers of `model`, keyed by their index in the layer stack."""
+    return {m.layer_idx: m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)}
+
+
+def to_state_space(query: torch.Tensor, key: torch.Tensor, basis: torch.Tensor, renormalize: bool = False):
+    """Normalise queries and keys and express them in each head's state basis (Eq. 10).
+
+    `query` and `key` are `[batch, seq, heads, key_dim]`, `basis` is `[heads, key_dim, rank]`;
+    the results are `[batch, seq, heads, rank]` in float32. With `renormalize` they are
+    rescaled to unit length after the projection (see `Basis.renormalize`).
+
+    The kernels scale queries by `1 / sqrt(last dimension)`. The model was trained with
+    `1 / sqrt(key_dim)`, so the projected query is rescaled to keep that factor.
+    """
+    key_dim, rank = basis.shape[-2:]
+    query = torch.einsum("bthk,hkr->bthr", l2norm(query.float()), basis)
+    key = torch.einsum("bthk,hkr->bthr", l2norm(key.float()), basis)
+    if renormalize:
+        query, key = l2norm(query), l2norm(key)
+    return query * (rank / key_dim) ** 0.5, key
+
+
+def _in_state_space(rule, basis: torch.Tensor, renormalize: bool):
+    """Wrap a gated-delta-rule kernel so that its recurrent state lives in `basis` (Eq. 11)."""
+
+    def projected_rule(query, key, value, *, use_qk_l2norm_in_kernel, **kwargs):
+        compact_query, compact_key = to_state_space(query, key, basis, renormalize)
+        output, state = rule(compact_query, compact_key, value, use_qk_l2norm_in_kernel=False, **kwargs)
+        return output.to(query.dtype), state
+
+    return projected_rule
+
+
+def set_state_basis(model: torch.nn.Module, basis: Basis | None) -> None:
+    """Keep every Gated DeltaNet state of `model` in `basis`; `None` restores the dense model."""
+    for layer_id, layer in linear_attention_layers(model).items():
+        if basis is None:
+            layer.chunk_gated_delta_rule = torch_chunk_gated_delta_rule
+            layer.recurrent_gated_delta_rule = torch_recurrent_gated_delta_rule
+        else:
+            vectors = basis.for_layer(layer_id).to(layer.A_log.device, torch.float32)
+            layer.chunk_gated_delta_rule = _in_state_space(torch_chunk_gated_delta_rule, vectors, basis.renormalize)
+            layer.recurrent_gated_delta_rule = _in_state_space(
+                torch_recurrent_gated_delta_rule, vectors, basis.renormalize
+            )
+
+
+def _factored_rule(config: AdaptiveState):
+    """A gated-delta-rule kernel whose state is a pair of per-request factors (`adaptive.step`)."""
+
+    def rule(query, key, value, *, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel):
+        output_dtype, key_dim = query.dtype, key.shape[-1]
+        query, key = l2norm(query.float()) * key_dim**-0.5, l2norm(key.float())
+        value, decay, beta = value.float(), g.float().exp(), beta.float()
+        if initial_state is None:
+            batch, _, heads, value_dim = value.shape
+            initial_state = adaptive.empty((batch, heads), value_dim, key_dim, config.rank, value.device)
+        left, right = initial_state
+        outputs = []
+        for t in range(query.shape[1]):
+            output, left, right = adaptive.step(
+                left, right, query[:, t], key[:, t], value[:, t], decay[:, t], beta[:, t], config.rule
+            )
+            outputs.append(output)
+        return torch.stack(outputs, dim=1).to(output_dtype), (left, right) if output_final_state else None
+
+    return rule
+
+
+def set_adaptive_state(model: torch.nn.Module, config: AdaptiveState) -> None:
+    """Keep every Gated DeltaNet state as per-request low-rank factors, cut back after every token.
+
+    A full forward pass starts from an empty state, so the state never exceeds `config.rank`
+    directions. Cached decoding continues from whatever factors the cache holds (see
+    `compress_cached_states`). `set_state_basis(model, None)` restores the dense model.
+    """
+    for layer in linear_attention_layers(model).values():
+        layer.chunk_gated_delta_rule = layer.recurrent_gated_delta_rule = _factored_rule(config)
+
+
+def compress_cached_states(cache, rank: int) -> None:
+    """Replace the dense recurrent states of a generation cache by their best rank-`rank` factors.
+
+    This is what the SGLang plug-in does at the end of a prompt: the prompt is processed with
+    dense states, and only the result is compressed.
+    """
+    for layer_id, state in enumerate(cache.recurrent_states):
+        if state is not None:
+            cache.recurrent_states[layer_id] = adaptive.factor(state.mT, rank)  # cached as [key, value]
+
+
+def set_periodic_truncation(model: torch.nn.Module, rank: int, period: int) -> None:
+    """Simulate a dense state that is replaced by its best rank-`rank` approximation every `period` tokens.
+
+    Between two truncations the state is free to grow, so this saves no memory; it shows how
+    much the model minds being truncated at a given rate. Full forward passes only.
+    """
+
+    def rule(query, key, value, *, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel):
+        outputs, state = [], initial_state
+        for start in range(0, query.shape[1], period):
+            segment = slice(start, start + period)
+            output, state = torch_chunk_gated_delta_rule(
+                query[:, segment],
+                key[:, segment],
+                value[:, segment],
+                g=g[:, segment],
+                beta=beta[:, segment],
+                initial_state=state,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+            state = adaptive.expand(*adaptive.factor(state.mT, rank)).mT
+            outputs.append(output)
+        return torch.cat(outputs, dim=1), state if output_final_state else None
+
+    for layer in linear_attention_layers(model).values():
+        layer.chunk_gated_delta_rule = rule
+        layer.recurrent_gated_delta_rule = torch_recurrent_gated_delta_rule
+
+
+def configure(model: torch.nn.Module, configuration: str) -> None:
+    """Put the reference model into a configuration given by name.
+
+    `dense` is the stock model, `adaptive-r<rank>-<rule>` is `set_adaptive_state`,
+    `periodic-r<rank>-n<period>` is `set_periodic_truncation`, and anything else is the path
+    of a basis file for `set_state_basis`.
+    """
+    if configuration == "dense":
+        set_state_basis(model, None)
+    elif adaptive_state := AdaptiveState.parse(configuration):
+        set_adaptive_state(model, adaptive_state)
+    elif periodic := re.fullmatch(r"periodic-r(\d+)-n(\d+)", configuration):
+        set_periodic_truncation(model, rank=int(periodic[1]), period=int(periodic[2]))
+    else:
+        set_state_basis(model, Basis.load(configuration))
+
+
+def energy_spectrum(gram: torch.Tensor) -> torch.Tensor:
+    """Share of a state's energy in each singular direction, largest first.
+
+    `gram` is the state's key-side Gram matrix `[..., K, K]`, whose eigenvalues are the squared
+    singular values of the state.
+    """
+    squared = torch.linalg.eigvalsh(gram.double()).flip(-1).clamp_min(0)
+    return squared / squared.sum(-1, keepdim=True).clamp_min(1e-30)
+
+
+def effective_rank(spectrum: torch.Tensor, energy: float = 0.95) -> torch.Tensor:
+    """Smallest number of leading directions holding at least `energy` of the total (Eq. 3)."""
+    return (spectrum.cumsum(-1) < energy).sum(-1) + 1
+
+
+class StatsRecorder:
+    """Records `StateStats` of the dense model while it runs over calibration sequences.
+
+    While attached, every Gated DeltaNet layer processes its input in segments of `stride`
+    tokens, and the recurrent state after each segment is one calibration sample. Sequences
+    must not contain padding. Spectra need an eigendecomposition per state, so they are only
+    computed for the first `spectrum_states` samples of each layer.
+    """
+
+    def __init__(self, model: torch.nn.Module, stride: int = 64, spectrum_states: int = 128):
+        self.model = model
+        self.stride = stride
+        self.spectrum_states = spectrum_states
+        self.layers = linear_attention_layers(model)
+        self.state_moment = dict.fromkeys(self.layers, 0.0)
+        self.unit_state_moment = dict.fromkeys(self.layers, 0.0)
+        self.key_moment = dict.fromkeys(self.layers, 0.0)
+        self.spectrum = dict.fromkeys(self.layers, 0.0)
+        self.r95: dict[int, list[torch.Tensor]] = {layer_id: [] for layer_id in self.layers}
+        self.num_states = dict.fromkeys(self.layers, 0)
+        self.num_keys = dict.fromkeys(self.layers, 0)
+        self.num_spectra = dict.fromkeys(self.layers, 0)
+
+    def __enter__(self) -> StatsRecorder:
+        for layer_id, layer in self.layers.items():
+            layer.chunk_gated_delta_rule = self._recording_rule(layer_id)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        set_state_basis(self.model, None)
+
+    def _recording_rule(self, layer_id: int):
+        def rule(query, key, value, *, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel):
+            output_dtype = query.dtype
+            query, key = l2norm(query.float()), l2norm(key.float())
+            self.key_moment[layer_id] += torch.einsum("bthk,bthj->hkj", key, key).double()
+            self.num_keys[layer_id] += key.shape[0] * key.shape[1]
+
+            outputs, state = [], initial_state
+            for start in range(0, query.shape[1], self.stride):
+                segment = slice(start, start + self.stride)
+                output, state = torch_chunk_gated_delta_rule(
+                    query[:, segment],
+                    key[:, segment],
+                    value[:, segment],
+                    g=g[:, segment],
+                    beta=beta[:, segment],
+                    initial_state=state,
+                    output_final_state=True,
+                    use_qk_l2norm_in_kernel=False,
+                )
+                outputs.append(output)
+                self._add_states(layer_id, state)
+            return torch.cat(outputs, dim=1).to(output_dtype), state if output_final_state else None
+
+        return rule
+
+    def _add_states(self, layer_id: int, state: torch.Tensor) -> None:
+        """`state` is `[batch, heads, key_dim, value_dim]`."""
+        gram = (state @ state.transpose(-1, -2)).double()
+        energy = gram.diagonal(dim1=-2, dim2=-1).sum(-1).clamp_min(1e-30)
+        self.state_moment[layer_id] += gram.sum(0)
+        self.unit_state_moment[layer_id] += (gram / energy[..., None, None]).sum(0)
+        self.num_states[layer_id] += state.shape[0]
+        if self.num_spectra[layer_id] < self.spectrum_states:
+            spectrum = energy_spectrum(gram)
+            self.spectrum[layer_id] += spectrum.sum(0)
+            self.r95[layer_id].append(effective_rank(spectrum).cpu())
+            self.num_spectra[layer_id] += state.shape[0]
+
+    def stats(self, meta: dict | None = None) -> StateStats:
+        layer_ids = sorted(self.layers)
+        return StateStats(
+            layer_ids=layer_ids,
+            state_moment=torch.stack([self.state_moment[i] / self.num_states[i] for i in layer_ids]).cpu(),
+            unit_state_moment=torch.stack([self.unit_state_moment[i] / self.num_states[i] for i in layer_ids]).cpu(),
+            key_moment=torch.stack([self.key_moment[i] / self.num_keys[i] for i in layer_ids]).cpu(),
+            spectrum=torch.stack([self.spectrum[i] / self.num_spectra[i] for i in layer_ids]).cpu(),
+            r95=torch.stack([torch.cat(self.r95[i]) for i in layer_ids], dim=1),
+            meta={
+                **(meta or {}),
+                "stride": self.stride,
+                "num_states": self.num_states[layer_ids[0]],
+                "num_spectra": self.num_spectra[layer_ids[0]],
+            },
+        )
