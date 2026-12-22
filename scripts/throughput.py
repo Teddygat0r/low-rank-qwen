@@ -4,13 +4,14 @@
 
 For each batch size, that many requests with 128-token prompts are decoded at once for a fixed
 number of tokens (end-of-sequence is ignored). Each batch is timed for a short and for a long
-generation; the extra tokens divided by the extra time is the decode throughput, free of
-prompt processing and request overhead. Results land in `<out-dir>/throughput/<label>.json`.
+generation, several times each; the extra tokens divided by the extra time (between the medians)
+is the decode throughput, free of prompt processing and request overhead. Results land in `<out-dir>/throughput/<label>.json`.
 """
 
 import argparse
 import asyncio
 import json
+import statistics
 import time
 from pathlib import Path
 
@@ -21,7 +22,7 @@ from lowrank_qwen.data import BENCHMARKS
 from lowrank_qwen.hf_reference import MODEL_NAME
 
 PROMPT_TOKENS = 128
-SHORT, LONG = 32, 288  # new tokens of the two timed generations
+SHORT, LONG = 32, 544  # new tokens of the two timed generations
 
 
 def prompts(count: int) -> list[list[int]]:
@@ -53,7 +54,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--label", required=True)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[32, 128, 256])
-    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--out-dir", default="results")
     args = parser.parse_args()
 
@@ -63,13 +64,14 @@ def main() -> None:
     for batch_size in args.batch_sizes:
         batch = all_prompts[:batch_size]
         asyncio.run(seconds_to_decode(url, batch, SHORT))  # warm-up
-        rates = []
+        seconds = {SHORT: [], LONG: []}
         for _ in range(args.repeats):
-            short = asyncio.run(seconds_to_decode(url, batch, SHORT))
-            long = asyncio.run(seconds_to_decode(url, batch, LONG))
-            rates.append(batch_size * (LONG - SHORT) / (long - short))
-        results[batch_size] = sorted(rates)[len(rates) // 2]
-        print(f"[{args.label}] batch {batch_size}: {results[batch_size]:.0f} tokens/s (median of {rates})", flush=True)
+            for new_tokens, timings in seconds.items():
+                timings.append(asyncio.run(seconds_to_decode(url, batch, new_tokens)))
+        extra_seconds = statistics.median(seconds[LONG]) - statistics.median(seconds[SHORT])
+        results[batch_size] = batch_size * (LONG - SHORT) / extra_seconds
+        spread = {tokens: f"{min(timings):.2f}-{max(timings):.2f} s" for tokens, timings in seconds.items()}
+        print(f"[{args.label}] batch {batch_size}: {results[batch_size]:.0f} tokens/s ({spread})", flush=True)
 
     path = Path(args.out_dir) / "throughput" / f"{args.label}.json"
     path.parent.mkdir(parents=True, exist_ok=True)

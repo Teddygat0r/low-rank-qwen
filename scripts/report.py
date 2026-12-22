@@ -2,6 +2,7 @@
 
     python scripts/report.py                 # everything under results/
     python scripts/report.py gsm8k mmlu      # only these benchmarks
+    python scripts/report.py --results-dir results/compare/Qwen3.5-27B --spectra artifacts/spectra/Qwen3.5-27B.pt
 
 Each configuration is compared with the `dense` run on the same problems: "lost" are problems
 dense solved and the configuration did not, "gained" the reverse. `dense-rerun` is the same
@@ -14,15 +15,22 @@ import json
 from pathlib import Path
 
 from lowrank_qwen.adaptive import AdaptiveState
+from lowrank_qwen.formats import formats
+from lowrank_qwen.spectra import Spectra
 from lowrank_qwen.subspace import Basis
 
 LAYERS, HEADS, VALUE_DIM, KEY_DIM = 24, 32, 128, 128  # Qwen3.5-4B's Gated DeltaNet states, float32
 DENSE_STATE_MIB = LAYERS * HEADS * VALUE_DIM * KEY_DIM * 4 / 2**20
 
 
+KNOWN_SIZES: dict[str, float] = {}  # MiB by label, from --spectra
+
+
 def state_mib(label: str, bases_dir: Path) -> float:
     """Recurrent state per request of the configuration a run is labelled with."""
     label = label.removesuffix("-rerun")  # a second run of the same configuration
+    if label in KNOWN_SIZES:
+        return KNOWN_SIZES[label]
     path = bases_dir / f"{label}.safetensors"
     if path.exists():
         return Basis.load(path).state_bytes(value_dim=VALUE_DIM) / 2**20
@@ -100,7 +108,13 @@ def main() -> None:
     parser.add_argument("benchmarks", nargs="*", help="default: every benchmark with results")
     parser.add_argument("--results-dir", type=Path, default=Path("results"))
     parser.add_argument("--bases-dir", type=Path, default=Path("artifacts/bases"))
+    parser.add_argument("--spectra", type=Path, help="for models other than Qwen3.5-4B and for the published methods")
     args = parser.parse_args()
+
+    if args.spectra:
+        spectra = Spectra.load(args.spectra)
+        states = spectra.singular_values[0, ..., 0].numel()
+        KNOWN_SIZES.update({label: states * cost.kept / 2**20 for label, cost in formats(spectra).items()})
 
     names = args.benchmarks or sorted(p.name for p in args.results_dir.iterdir() if any(p.glob("*.json")))
     for name in names:
