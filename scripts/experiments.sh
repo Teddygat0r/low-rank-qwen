@@ -8,6 +8,9 @@
 #   scripts/experiments.sh throughput  # decode speed
 #   scripts/experiments.sh adaptive    # per-request low-rank factors; needs no statistics
 #   scripts/experiments.sh chat        # long multi-turn chats, state kept between turns or not
+#   scripts/experiments.sh spectra     # ranks the states of three model sizes need
+#   scripts/experiments.sh compare     # published methods on three model sizes; needs `spectra` and
+#                                      # scripts/setup_leapquant.sh
 #
 # Every job is a few minutes on one GPU; the time limits are kept short so that the jobs fit
 # into gaps of a busy queue.
@@ -128,8 +131,27 @@ chat)
     gpu 00:25:00 "${drift[@]}" artifacts/bases/state_pca-r16.safetensors adaptive-r{16,8}-rotate
     gpu 00:25:00 "${drift[@]}" adaptive-r4-rotate adaptive-r{16,8}-greedy
     ;;
+spectra)
+    for model in Qwen3.5-4B Qwen3.5-27B Qwen3.5-35B-A3B; do
+        MEM_FRACTION=0.8 sbatch --parsable -p background --time=00:20:00 slurm/spectra.sbatch "Qwen/$model"
+    done
+    ;;
+compare)
+    formats=(dense sinkstate fastrebase leapquant adaptive-r{16,8}-rotate)
+    for config in "${formats[@]}"; do
+        sbatch --parsable -p background --time=00:12:00 slurm/compare.sbatch Qwen/Qwen3.5-4B "$config"
+        bench 00:15:00 "$config" gsm8k-think:1000 --out-dir results/compare/Qwen3.5-4B
+        for model in Qwen3.5-27B Qwen3.5-35B-A3B; do  # reading the weights takes most of the time
+            MEM_FRACTION=0.78 sbatch --parsable -p background --time=00:25:00 slurm/compare.sbatch "Qwen/$model" "$config"
+        done
+    done
+    # The state work alone, with the kernels of every method in one process.
+    for model in Qwen3.5-4B Qwen3.5-27B Qwen3.5-35B-A3B; do
+        VENV=.venv-leapquant gpu 00:08:00 scripts/format_speed.py "artifacts/spectra/$model.pt"
+    done
+    ;;
 *)
-    echo "usage: $0 quick|variants|long|throughput|adaptive|chat" >&2
+    echo "usage: $0 quick|variants|long|throughput|adaptive|chat|spectra|compare" >&2
     exit 1
     ;;
 esac

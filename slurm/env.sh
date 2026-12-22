@@ -5,12 +5,13 @@ CLUSTER_ENV="slurm/local.sh"
 if [ -f "$CLUSTER_ENV" ]; then source "$CLUSTER_ENV"; fi
 
 export HF_HUB_OFFLINE=1             # the model and datasets are already in the shared cache
-export PATH="$PWD/.venv/bin:$PATH"  # SGLang compiles a few kernels at startup with the venv's ninja
+export PATH="$PWD/${VENV:-.venv}/bin:$PATH"  # SGLang compiles a few kernels at startup with the venv's ninja
 
-# start_server CONFIG: serve Qwen3.5-4B with SGLang on this job's GPU and wait until it answers.
-# CONFIG is `dense` (stock SGLang), `adaptive-r<rank>-<rule>` (per-request low-rank factors),
-# or the name of a basis in artifacts/bases/ (one fixed basis). Extra server flags go in
-# $SGLANG_ARGS. Sets $PORT and stops the server when the job script exits. Fails if a
+# start_server CONFIG: serve $MODEL (default Qwen3.5-4B) with SGLang on this job's GPU and wait
+# until it answers. CONFIG is `dense` (stock SGLang), `adaptive-r<rank>-<rule>` (per-request
+# low-rank factors), a published method (`record-spectra` only records dense states; see
+# sglang_baselines/plugin.py), or the name of a basis in artifacts/bases/ (one fixed basis).
+# Extra server flags go in $SGLANG_ARGS. Sets $PORT and stops the server when the job script exits. Fails if a
 # low-rank state was requested but not loaded.
 start_server() {
     local config=$1
@@ -22,6 +23,13 @@ start_server() {
         # The svd rule calls a solver, which cannot be recorded into a CUDA graph.
         if [[ "$config" == *-svd ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --disable-cuda-graph"; fi
         ;;
+    record-spectra | sinkstate | fastrebase | leapquant)
+        export SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_baselines
+        export LOWRANK_QWEN_BASELINE="$config"
+        # Written by record-spectra, read by fastrebase.
+        export LOWRANK_QWEN_SPECTRA="$PWD/artifacts/spectra/$(basename "${MODEL:-Qwen3.5-4B}").pt"
+        if [ "$config" = leapquant ]; then export PATH="$PWD/.venv-leapquant/bin:$PATH"; fi
+        ;;
     *)
         export SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_ext
         export LOWRANK_QWEN_BASIS="$PWD/artifacts/bases/$config.safetensors"
@@ -31,8 +39,8 @@ start_server() {
 
     PORT=$((20000 + SLURM_JOB_ID % 10000))
     local log="$TMPDIR/sglang-$SLURM_JOB_ID.log"
-    python -m sglang.launch_server --model-path Qwen/Qwen3.5-4B --host 127.0.0.1 --port "$PORT" \
-        --disable-radix-cache --max-running-requests 256 --cuda-graph-max-bs 256 --mem-fraction-static 0.5 \
+    python -m sglang.launch_server --model-path "${MODEL:=Qwen/Qwen3.5-4B}" --host 127.0.0.1 --port "$PORT" \
+        --disable-radix-cache --max-running-requests 256 --cuda-graph-max-bs 256 --mem-fraction-static "${MEM_FRACTION:-0.5}" \
         ${SGLANG_ARGS:-} \
         > >(tee "$log") 2>&1 &
     local server=$!

@@ -31,8 +31,8 @@ and it needs no SVD while decoding.**
 | dense | 48 MiB | 92.2% | 81.7% | 1.00x |
 | fixed basis, rank 32 | 12 MiB | 84.2% | 56.8% | 1.32x |
 | fixed basis, rank 16 | 6 MiB | 73.6% | 23.4% | 1.45x |
-| per-request, rank 16 | 12 MiB | 92.9% | 85.7% | 1.34x |
-| per-request, rank 8 | 6 MiB | 91.6% | 84.8% | 1.51x |
+| per-request, rank 16 | 12 MiB | 92.9% | 85.7% | 1.43x |
+| per-request, rank 8 | 6 MiB | 91.6% | 84.8% | 1.67x |
 
 (Per-request rows use the `rotate` rule. Reasoning mode samples its tokens; these are the
 first of two runs each, see [Per-request low-rank state](#per-request-low-rank-state).)
@@ -45,10 +45,13 @@ Per-request state (our follow-up):
 - **No SVD per token.** An exact SVD after every token works (92.5%) but costs about 19 times
   the dense state update. Two cheap rules replace it: overwrite the weakest stored direction
   (`greedy`), optionally after one round of pairwise rotations (`rotate`). Both run as one
-  fused kernel that is 2.7 to 4 times faster than SGLang's dense kernel at batch 256.
+  fused kernel that is 3 to 8 times faster than SGLang's dense kernel at batch 256.
 - **It holds up in long chats.** Over 49 turns and 10,000 to 14,000 tokens, rank 16 matches
   dense if the server re-reads the chat every turn, and loses about 1 point if the compressed
   state itself is kept between turns. A fixed rank-16 basis loses 30 points on the math.
+- **In the same server, on Qwen3.5-4B, 27B and 35B-A3B, rank 16 is as fast as LeapQuant and
+  rank 8 is faster**, with a smaller state. Both beat our rebuilds of SinkState and FastRebase,
+  which released no code: [comparison](#compared-with-sinkstate-fastrebase-and-leapquant).
 - **One compression per prompt remains**, at the end of prefill. It is a short Gram-Schmidt
   iteration over all layers in one call and takes 0.3 ms for a single prompt.
 
@@ -316,8 +319,8 @@ for every per-request row.
 | update | batch 32 | batch 256 |
 |---|---:|---:|
 | dense, SGLang's kernel | 0.07 ms | 0.32 ms |
-| per-request rank 16, `greedy`, fused kernel | 0.05 ms | 0.08 ms |
-| per-request rank 16, `rotate`, fused kernel | 0.05 ms | 0.12 ms |
+| per-request rank 16, `greedy`, fused kernel | 0.03 ms | 0.08 ms |
+| per-request rank 16, `rotate`, fused kernel | 0.03 ms | 0.10 ms |
 | per-request rank 16, `svd` (PyTorch + GPU solver) | 1.39 ms | 5.94 ms |
 
 The same rules written as separate PyTorch operations are roughly 10 to 20 times slower than
@@ -342,15 +345,16 @@ Waiting to compress several chats together gains little on top: 0.24 ms per prom
 0.32 ms. In the server, the time to the first token of a short prompt went from 69 ms to 52 ms
 (dense: 51 ms). `scripts/step_speed.py` reproduces the first two rows on random states.
 
-Decode throughput of the whole server, measured as in the fixed-basis table above:
+Decode throughput of the whole server (544 instead of 288 new tokens per request, which is less
+noisy than the fixed-basis table above; dense moves by less than 3% between the two):
 
 | configuration | state per request | batch 32 | batch 128 | batch 256 |
 |---|---:|---:|---:|---:|
-| dense | 48 MiB | 6710 | 15810 | 19636 |
-| per-request rank 16, `rotate` | 12 MiB | 7147 (1.07x) | 19677 (1.24x) | 26321 (1.34x) |
-| per-request rank 16, `greedy` | 12 MiB | 7288 (1.09x) | 21087 (1.33x) | 29123 (1.48x) |
-| per-request rank 8, `rotate` | 6 MiB | 7464 (1.11x) | 21293 (1.35x) | 29650 (1.51x) |
-| per-request rank 8, `greedy` | 6 MiB | 7601 (1.13x) | 22718 (1.44x) | 31813 (1.62x) |
+| dense | 48 MiB | 6650 | 15485 | 19654 |
+| per-request rank 16, `rotate` | 12 MiB | 7689 (1.16x) | 20548 (1.33x) | 28140 (1.43x) |
+| per-request rank 16, `greedy` | 12 MiB | 7740 (1.16x) | 21454 (1.39x) | 29606 (1.51x) |
+| per-request rank 8, `rotate` | 6 MiB | 7917 (1.19x) | 23128 (1.49x) | 32919 (1.67x) |
+| per-request rank 8, `greedy` | 6 MiB | 8126 (1.22x) | 23464 (1.52x) | 33579 (1.71x) |
 
 Unlike the fixed basis, this is faster than dense at batch 32 too. With the `svd` rule the
 GSM8K run generated 718 tokens per second, against about 6500 for dense and the cheap rules.
@@ -438,6 +442,78 @@ about where it began.
   states. That is why the prompt-end compression uses Gram-Schmidt and the `svd` rule uses
   `torch.linalg.svd`, which falls back to a slower solver by itself.
 
+## Compared with SinkState, FastRebase and LeapQuant
+
+Three recent papers shrink the same states. All run here in the same SGLang server through the
+same wiring (`src/lowrank_qwen/sglang_states.py`), so only the state format differs:
+
+- **SinkState** ([arXiv 2611.14246](https://arxiv.org/abs/2611.14246)): low rank per request, with
+  a rank that moves on its own. New tokens wait in a buffer; every 8 tokens an SVD folds them in.
+- **FastRebase** ([arXiv 2612.28739](https://arxiv.org/abs/2612.28739)): low rank per request, with
+  one rank per head set beforehand. Every 16 tokens a cheaper update folds the buffer in.
+- **LeapQuant** ([arXiv 2609.38166](https://arxiv.org/abs/2609.38166)): not low rank but 8-bit
+  numbers, requantised every 16 tokens.
+
+**LeapQuant runs its authors' kernels. SinkState and FastRebase released no code: those two are
+our rebuilds from the papers**, checked against the papers' equations but not tuned by their
+authors. Read their speed as a lower bound (see below).
+
+Decode tokens per second at batch 256 on one H200, and GSM8K (1,000 problems, about ±0.7 points):
+
+| | Qwen3.5-4B | | | Qwen3.5-27B | | | Qwen3.5-35B-A3B | | |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **state** | **MiB** | **tokens/s** | **GSM8K** | **MiB** | **tokens/s** | **GSM8K** | **MiB** | **tokens/s** | **GSM8K** |
+| dense | 48 | 19654 | 92.3% | 144 | 5530 | 95.4% | 60 | 9032 | 96.0% |
+| SinkState (rebuilt) | 25 | 22514 (1.15x) | 92.5% | 93 | 6016 (1.09x) | 95.7% | 22 | 10182 (1.13x) | 95.5% |
+| FastRebase (rebuilt) | 29 | 22507 (1.15x) | 92.5% | 100 | 6110 (1.10x) | 95.6% | 29 | 9985 (1.11x) | 95.6% |
+| LeapQuant | 20 | 27519 (1.40x) | 92.3% | 61 | 7243 (1.31x) | 96.1% | 25 | 10988 (1.22x) | 96.6% |
+| ours, rank 16 `rotate` | 12 | 28140 (1.43x) | 92.8% | 36 | 7258 (1.31x) | 94.9% | 15 | 11135 (1.23x) | 95.5% |
+| ours, rank 8 `rotate` | 6 | 32919 (1.67x) | 92.1% | 18 | 7991 (1.45x) | 95.9% | 7.5 | 11680 (1.29x) | 95.3% |
+
+(MiB per request counts buffers and assumes storage without gaps, at the ranks states have at the
+end of a prompt.) With reasoning mode on, about 2,100 tokens per answer, Qwen3.5-4B scores 80.8%
+dense, 83.3% SinkState, 83.1% FastRebase, 80.9% LeapQuant, 85.6% rank 16 and 84.3% rank 8 (one
+run each, ±1.2 points, 13 to 19% of the answers cut off by the token limit).
+
+- **Accuracy does not separate the methods** on these tests; none is measurably worse than dense.
+- **Rank 16 and LeapQuant tie on speed; rank 8 is 5 to 20% faster than both** and has the
+  smallest state. LeapQuant has the more cautious format: it keeps every direction.
+- **Larger models gain less**, although their states are larger: the rest of the model grows
+  even more. State work is about half of a 4B step, 40% on the 27B and 30% on the 35B-A3B.
+
+The state work alone, per decode step at batch 256 (`scripts/format_speed.py`), next to the
+memory traffic it cannot go below (`scripts/roofline.py`):
+
+| | 4B | bound | 27B | bound | 35B-A3B | bound |
+|---|---:|---:|---:|---:|---:|---:|
+| dense | 6.5 ms | 6.0 | 19.2 ms | 18.1 | 8.1 ms | 7.5 |
+| SinkState (rebuilt) | 4.1 ms | 1.8 | 12.2 ms | 6.6 | 4.6 ms | 1.5 |
+| - of which clean-up | 2.2 ms | 0.4 | 5.9 ms | 1.3 | 2.8 ms | 0.3 |
+| FastRebase (rebuilt) | 4.9 ms | 1.6 | 13.3 ms | 5.9 | 5.1 ms | 1.5 |
+| - of which clean-up | 2.9 ms | 0.2 | 7.1 ms | 0.6 | 3.3 ms | 0.2 |
+| LeapQuant | 2.2 ms | 1.2 | 6.2 ms | 3.7 | 2.7 ms | 1.5 |
+| ours, rank 16 | 2.3 ms | 1.5 | 6.6 ms | 4.5 | 2.8 ms | 1.9 |
+| ours, rank 8 | 1.2 ms | 0.8 | 3.2 ms | 2.3 | 1.5 ms | 0.9 |
+
+**How fair is this to the two rebuilds?**
+
+- Their clean-up (folding in the buffer) is half or more of their time and is where better kernels
+  would help. If it cost *nothing*, the server would reach about 1.43x / 1.26x / 1.27x (SinkState, on
+  4B / 27B / 35B-A3B) and 1.54x / 1.33x / 1.27x (FastRebase): level with or a little ahead of
+  our rank 16, and behind our rank 8 on every model.
+- SinkState's state work is 1.6x to 1.8x faster than dense here; its paper reports 1.03x to 1.95x
+  on Qwen3.5-9B. FastRebase is 1.3x to 1.6x faster here, while its paper reports at least 2.4x
+  (other models, on an H100): our rebuild is clearly slower than the original.
+- SinkState's helper that removes redundant directions on the CPU is missing. In the 4B server the
+  mean rank was 33, with a quarter of the states at the cap of 64; the states at the end of our
+  calibration texts need 26. So its real state is larger than the table says.
+- FastRebase's ranks were calibrated on 128 texts of our own (Wikipedia and chats), not WikiText-2.
+- Compressing a prompt takes our code about 12 ms for these two (64 directions, computed more
+  carefully), against 0.3 ms for rank 16. It is not part of the decode numbers.
+
+To repeat it: `scripts/setup_leapquant.sh`, then `scripts/experiments.sh spectra` (records the ranks
+that states need) and, when those jobs are done, `scripts/experiments.sh compare`.
+
 ## How this compares with the paper
 
 Reproduced on Qwen3.5-4B:
@@ -471,7 +547,7 @@ Things that differ from the paper and may explain part of the gap:
 
 ## How it is checked
 
-- `tests/` (61 CPU tests, 11 GPU tests).
+- `tests/` (65 CPU tests, 21 GPU tests; the LeapQuant one needs `.venv-leapquant`).
   - Fixed basis: the compact recurrence equals the dense recurrence fed with projected keys;
     chunked and token-by-token kernels agree; a full-rank basis reproduces the dense model;
     SGLang's kernels on compact states match the PyTorch reference for batched prefill and
@@ -481,6 +557,9 @@ Things that differ from the paper and may explain part of the gap:
     unchanged and converge to its SVD; the compression converges to the exact truncated SVD;
     the fused kernels match the PyTorch rules column for column at every step, and the
     plug-in matches the reference for batched prefill and decode.
+  - Published methods: every format follows a dense state through 66 decode steps, including a
+    request that joins halfway; buffered tokens are exact until the first clean-up; FastRebase's
+    clean-up equals its Algorithm 1 and SinkState's equals an exact SVD, in float64.
 - `slurm/check.sbatch`, server against PyTorch reference on the tokens the server generated:
 
   | server | reference in the same configuration | dense reference |
@@ -503,8 +582,11 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/sglang_ext/gdn_subspace.py` | SGLang plug-in, fixed basis: compact state pool and projecting GDN kernels |
 | `src/lowrank_qwen/adaptive.py` | per-request factors in plain PyTorch: the token step, the three rules, prompt-end compression |
 | `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode) and `kernels.py` (fused Triton kernels) |
+| `src/lowrank_qwen/sglang_states.py` | what all per-request plug-ins share: the hooks into SGLang and the `StateStore` interface of a state format |
+| `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |
+| `src/lowrank_qwen/spectra.py`, `formats.py` | recorded singular values, the ranks that follow; size and memory traffic of every format |
 | `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |
-| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `check_against_reference`, `fidelity`, reports, `experiments.sh` |
+| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `record_spectra`, `check_against_reference`, `fidelity`, reports, `experiments.sh` |
 | `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
 
 `artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.
