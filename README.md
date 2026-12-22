@@ -1,1 +1,416 @@
 # low-rank-qwen
+
+Low-rank compression of the recurrent state of **Qwen3.5-4B**, served with SGLang, done two
+ways:
+
+1. **One fixed basis**, following SPARE ([arXiv 2611.07552](https://arxiv.org/abs/2611.07552)):
+   a reproduction of the paper on this model.
+2. **Per-request factors**: a low-rank state whose basis follows each request, with no
+   calibration and no SVD while decoding. This is our follow-up, and it is the one that works.
+
+Qwen3.5-4B is a hybrid model: 24 of its 32 layers are Gated DeltaNet (GDN) layers, a kind of
+linear attention that keeps a fixed-size memory instead of a growing key-value cache. Each
+GDN layer has 32 heads, and each head keeps a 128 x 128 state matrix, so one request carries
+24 x 32 x 128 x 128 float32 values = **48 MiB** of recurrent state. SPARE shrinks the key
+side of every state from 128 to a small rank `r` by projecting keys and queries onto a basis
+that is computed once, offline, by PCA of recorded states.
+
+The question behind the repository: how far can the rank go, in particular does rank 16
+work without the paper's extra machinery?
+
+## Short answer
+
+All numbers are from 2026-12-21 and 2026-12-22: GSM8K = first 1000 test problems, MMLU = 500
+random test questions, one H200 per run.
+
+**A fixed basis does not get this model to rank 16. A basis that follows each request does,
+and it needs no SVD while decoding.**
+
+| state | per request | GSM8K | GSM8K, reasoning mode | decode speed at batch 256 |
+|---|---:|---:|---:|---:|
+| dense | 48 MiB | 92.2% | 81.7% | 1.00x |
+| fixed basis, rank 32 | 12 MiB | 84.2% | 56.8% | 1.32x |
+| fixed basis, rank 16 | 6 MiB | 73.6% | 23.4% | 1.45x |
+| per-request, rank 16 | 12 MiB | 92.9% | 85.7% | 1.34x |
+| per-request, rank 8 | 6 MiB | 91.6% | 84.8% | 1.51x |
+
+(Per-request rows use the `rotate` rule. Reasoning mode samples its tokens; these are the
+first of two runs each, see [Per-request low-rank state](#per-request-low-rank-state).)
+
+Per-request state (our follow-up):
+
+- **It keeps dense accuracy at 4x and at 8x smaller state.** Rank 8 per request uses the same
+  6 MiB as a fixed rank-16 basis and scores 91.6% instead of 73.6% on GSM8K, and 84.8%
+  instead of 23.4% in reasoning mode.
+- **No SVD per token.** An exact SVD after every token works (92.5%) but costs about 19 times
+  the dense state update. Two cheap rules replace it: overwrite the weakest stored direction
+  (`greedy`), optionally after one round of pairwise rotations (`rotate`). Both run as one
+  fused kernel that is 2.7 to 4 times faster than SGLang's dense kernel at batch 256.
+- **One compression per prompt remains**, at the end of prefill. It is a short Gram-Schmidt
+  iteration, also fused, and takes 7 ms for a single prompt.
+
+Fixed basis (the SPARE reproduction):
+
+- **Rank 16 does not work out of the box.** GSM8K falls from 92.2% (dense) to 73.6%, MMLU from
+  71.6% to 54.8%. With the model's reasoning mode on, GSM8K falls from 81.7% to 23.4%.
+- **The paper's "4x smaller state at no cost" does not carry over to this model.** At 4x
+  (rank 32) GSM8K loses 8 points and MMLU 8 points. Only 2x (rank 64) is close to dense on
+  short answers (91.4% / 69.8%), and even that loses 9 points in reasoning mode.
+- **The paper's tricks are not what is missing.** Its heterogeneous rank allocation (SPARE-H)
+  is slightly *worse* than giving every head the same rank, and state PCA is only modestly
+  better than the simpler input PCA.
+- **Why:** each state is very low-rank on its own (a typical head needs 3 of its 128
+  dimensions for 95% of its energy; its own best rank-16 approximation keeps 99.3%), but the
+  subspace it occupies changes with the text. One fixed rank-16 basis keeps only 85.5% on
+  held-out text.
+- **What does help a fixed basis:** calibrating on in-domain text (73.6% -> 82.2% on GSM8K at
+  rank 16), and a different rank allocation that spends rank where the fixed basis loses the
+  most (rank 32: 84.2% -> 88.1%; rank 16: 73.6% -> 78.7%). The last third of the layers can be
+  cut to rank 16 for free; the damage comes from the first two thirds.
+- **The efficiency side does reproduce:** state memory shrinks exactly by 128 / rank, and
+  decode throughput at batch 256 goes up 1.32x (rank 32) and 1.45x (rank 16).
+
+## Setup
+
+```bash
+uv sync                 # Python 3.12, SGLang 0.5.10.post1, torch 2.9.1 (CUDA 12.8), transformers 5.3.0
+uv run pytest           # on a GPU this also checks the SGLang kernels against the reference
+```
+
+The versions are pinned to what the node's NVIDIA driver (570.x, CUDA 12.8) can run; newer
+SGLang releases need CUDA 13. The batch scripts in `slurm/` assume our cluster
+(log directory, shared Hugging Face cache) and source `slurm/env.sh`.
+
+## How to run
+
+```bash
+# 1. Record states of the dense model on calibration text (one GPU, about 4 minutes each).
+sbatch -p background --time=00:20:00 slurm/calibrate.sbatch --sources wiki+chat --out artifacts/stats/general.pt
+sbatch -p background --time=00:20:00 slurm/calibrate.sbatch --sources gsm8k --out artifacts/stats/gsm8k.pt
+sbatch -p background --time=00:20:00 slurm/calibrate.sbatch --sources wiki+chat+gsm8k --count 258 --out artifacts/stats/mixed.pt
+sbatch -p background --time=00:15:00 slurm/calibrate.sbatch --sources wiki+chat --split test --count 64 --seed 1 \
+    --out artifacts/stats/general-heldout.pt
+
+# 2. Build the bases and submit the benchmark jobs (each: SGLang server + client, a few minutes).
+scripts/experiments.sh quick        # every configuration on GSM8K + MMLU
+scripts/experiments.sh variants     # follow-ups
+scripts/experiments.sh long         # reasoning-mode GSM8K, AIME
+scripts/experiments.sh throughput
+
+# 3. Tables.
+python scripts/report.py
+python scripts/state_report.py --calibration artifacts/stats/general.pt --heldout artifacts/stats/general-heldout.pt
+```
+
+One configuration by hand:
+
+```bash
+python scripts/make_basis.py --stats artifacts/stats/general.pt --method state_pca --rank 16 \
+    --out artifacts/bases/state_pca-r16.safetensors
+sbatch -p background --time=00:10:00 slurm/bench.sbatch state_pca-r16 gsm8k:1000 mmlu:500
+sbatch -p background --time=00:15:00 slurm/check.sbatch state_pca-r16    # SGLang vs. PyTorch reference
+```
+
+Outside Slurm, the plug-in is switched on with two environment variables:
+
+```bash
+SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_ext LOWRANK_QWEN_BASIS=/path/to/basis.safetensors \
+    python -m sglang.launch_server --model-path Qwen/Qwen3.5-4B --disable-radix-cache
+```
+
+The per-request state needs no statistics and no basis file; the configuration name carries
+the rank and the rule (`greedy`, `rotate` or `svd`, see below):
+
+```bash
+scripts/experiments.sh adaptive     # everything in the per-request section below
+sbatch -p background --time=00:10:00 slurm/bench.sbatch adaptive-r16-rotate gsm8k:1000
+sbatch -p background --time=00:10:00 slurm/check.sbatch adaptive-r16-rotate
+
+SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_adaptive LOWRANK_QWEN_ADAPTIVE=adaptive-r16-rotate \
+    python -m sglang.launch_server --model-path Qwen/Qwen3.5-4B --disable-radix-cache
+```
+
+SGLang only prints a warning if a plug-in fails to import and then serves the stock model,
+so check its log for `Gated DeltaNet ... active` (the batch scripts do).
+
+## Results with a fixed basis
+
+Decoding is greedy unless noted. "±" below is one standard error; two dense runs differ on 5 of
+1000 GSM8K problems (92.2% and 92.3%), so differences under about 2 points are noise.
+
+### Rank sweep with the plain recipe
+
+State PCA, the same rank for every head (the paper's SPARE-U), calibrated on 256 sequences of
+2048 tokens of Wikipedia and chat text.
+
+| rank | state per request | GSM8K | MMLU | GSM8K, reasoning mode | state energy kept (held-out) |
+|---:|---:|---:|---:|---:|---:|
+| dense | 48 MiB | 92.2% | 71.6% | 81.7% | 100% |
+| 128 (rotation only) | 48 MiB | 92.6% | 71.0% | | 100% |
+| 64 | 24 MiB | 91.4% | 69.8% | 72.6% | 96.5% |
+| 32 | 12 MiB | 84.2% | 63.6% | 56.8% | 91.4% |
+| 24 | 9 MiB | 78.2% | 60.0% | | 89.0% |
+| 16 | 6 MiB | 73.6% | 54.8% | 23.4% | 85.5% |
+| 12 | 4.5 MiB | 61.3% | 54.0% | | 82.9% |
+| 8 | 3 MiB | 47.0% | 47.8% | | 79.2% |
+| 4 | 1.5 MiB | 21.6% | 39.4% | | 72.7% |
+
+Standard errors: about ±0.8 to ±1.6 points on GSM8K, ±2.2 on MMLU.
+
+Reasoning mode uses the sampling settings of the Qwen3.5 model card and a 4096-token limit.
+Greedy decoding is not usable there: even the dense model then loops on a fifth of the
+problems. Compression mostly fails by not finishing: 174 of 1000 dense answers hit the token
+limit, 269 at rank 64, 430 at rank 32, 760 at rank 16.
+
+### What changes the outcome at 4x and 8x
+
+| variant | GSM8K, rank 32 | MMLU, rank 32 | GSM8K, rank 16 | MMLU, rank 16 |
+|---|---:|---:|---:|---:|
+| state PCA, uniform rank (SPARE-U) | 84.2% | 63.6% | 73.6% | 54.8% |
+| heterogeneous ranks, paper's rule (SPARE-H) | 82.3% | 61.6% | 69.7% | 56.4% |
+| heterogeneous ranks, pooled-spectrum rule | **88.1%** | **69.0%** | 78.7% | **60.0%** |
+| input PCA instead of state PCA | 83.0% | 64.6% | 64.1% | 51.6% |
+| keep a subset of key coordinates (pivoted QR) | 33.9% | 40.0% | 1.5% | 20.4% |
+| random subspace | 0.1% | 10.0% | 1.4% | 8.2% |
+| rescale projected keys and queries to unit length | 1.4% | 1.4% | 0.0% | 2.0% |
+| calibrate on GSM8K training problems | | | **82.2%** | 57.6% |
+| calibrate on general text + GSM8K training problems | | | 77.2% | 56.2% |
+
+- **Paper's rule** (Eq. 8): give more rank to heads whose *individual* states have flatter
+  spectra. Here that starves the early layers (layer 0 gets rank 4 at a mean of 16), which
+  are the ones a fixed basis serves worst.
+- **Pooled-spectrum rule** (`--allocation pooled-greedy`): the same greedy procedure, but
+  driven by how much of the *average* state each extra basis vector captures. It moves rank
+  to the early layers. This is our addition, not part of the paper.
+- **Unit-length keys** collapse the model in the PyTorch reference too (perplexity 5985
+  instead of 7.6). A key that lies mostly outside the subspace has a short projection, which
+  normally makes its write weak; rescaling turns it into a full-strength write of noise.
+- In reasoning mode the in-domain calibration also helps but does not rescue rank 16:
+  39.0% instead of 23.4% (dense 81.7%).
+
+### Which layers are sensitive
+
+Only one third of the 24 GDN layers is cut to rank 16; the rest keep full rank.
+
+| compressed layers | GSM8K | MMLU |
+|---|---:|---:|
+| first third | 87.5% | 63.2% |
+| middle third | 86.8% | 61.4% |
+| last third | 92.5% | 71.4% |
+
+### Decode throughput
+
+Tokens per second on one H200, 128-token prompts (`scripts/throughput.py`). Other jobs were
+running on the node, so treat these as rough. (Re-measured on 2026-12-22 together with the
+per-request configurations below.)
+
+| configuration | state per request | batch 32 | batch 128 | batch 256 |
+|---|---:|---:|---:|---:|
+| dense | 48 MiB | 6710 | 15810 | 19636 |
+| rank 32 | 12 MiB | 5902 (0.88x) | 18136 (1.15x) | 25968 (1.32x) |
+| rank 16 | 6 MiB | 6162 (0.92x) | 18746 (1.19x) | 28420 (1.45x) |
+
+At small batches the projection costs more than the smaller state saves. The server's state
+pool for 256 requests shrinks from 12 GB to 1.5 GB at rank 16.
+
+### State statistics
+
+`scripts/state_report.py`, held-out Wikipedia and chat text, 768 heads:
+
+- Effective rank (dimensions needed for 95% of a state's energy): median 3, 90% of heads at
+  most 9, maximum 40, out of 128.
+- Share of state energy kept at rank 16: 99.3% if every state gets its own best basis, 85.5%
+  with one fixed state-PCA basis, 79.3% with input PCA, 57.1% with coordinate pruning, 12.4%
+  with a random subspace.
+
+Perplexity hides the damage: on held-out text it moves from 7.55 (dense) to only 7.82 at
+rank 16, while the next-token distribution is 0.32 nats (KL divergence) away from the dense
+one and the benchmarks drop sharply (`scripts/fidelity.py`).
+
+### AIME
+
+73 problems (2022-2024), reasoning mode, 16384-token limit: dense solves 9, rank 16 solves 0.
+The dense model itself hits the token limit on 64 of the 73, so this says little beyond
+"rank 16 is not better".
+
+## Per-request low-rank state
+
+Each state is low-rank on its own, but its subspace moves with the text; that is what defeats
+a fixed basis. So the basis is kept per request (`src/lowrank_qwen/adaptive.py`).
+
+**How it works**
+
+- A state `S` (128 x 128) is stored as two thin factors, `S = L R^T`, with `L` and `R` both
+  128 x `r` and the columns of `R` orthonormal. Each pair of columns is one direction the
+  state holds. One request carries 24 x 32 x 256 x `r` float32 values: 12 MiB at `r` = 16
+  (4x smaller than dense), 6 MiB at `r` = 8 (8x).
+- A token reads the state and adds one rank-one write. Both are exact on the factors. The
+  write can add one new direction (the part of the key outside the basis), so afterwards the
+  state is cut back to `r` directions by one of three rules:
+  - `svd`: drop the weakest direction exactly. This is the best rank-`r` approximation and
+    needs a small decomposition per head and token.
+  - `greedy`: overwrite the weakest stored column if the new direction is stronger. No
+    decomposition. Its weakness: the stored columns are old key directions, not the state's
+    strongest directions, so "weakest column" overestimates what can be dropped for free.
+  - `rotate`: `greedy`, after one round of rotations between 8 pairs of columns (the Jacobi
+    SVD method, spread over tokens: after 15 tokens every column has met every other). The
+    columns keep turning towards the state's strongest directions. Still no decomposition.
+- A prompt is processed by SGLang's stock kernel on a dense state that exists only during
+  that call. The result is compressed once, by two rounds of subspace iteration with
+  Gram-Schmidt.
+- In SGLang the token step (`greedy`, `rotate`) and the Gram-Schmidt pass are single fused
+  Triton kernels (`src/lowrank_qwen/sglang_adaptive/kernels.py`). Nothing is calibrated.
+
+**Accuracy**
+
+| state | per request | GSM8K | GSM8K, reasoning mode (two runs) |
+|---|---:|---:|---:|
+| dense | 48 MiB | 92.2% | 81.7%, 80.2% |
+| fixed basis, rank 32 | 12 MiB | 84.2% | 56.8% |
+| per-request rank 16, `rotate` | 12 MiB | 92.9% | 85.7%, 85.6% |
+| per-request rank 16, `greedy` | 12 MiB | 91.9% | 83.9%, 83.0% |
+| per-request rank 16, `svd` | 12 MiB | 92.5% | |
+| fixed basis, rank 16 | 6 MiB | 73.6% | 23.4% |
+| per-request rank 8, `rotate` | 6 MiB | 91.6% | 84.8%, 84.2% |
+| per-request rank 8, `greedy` | 6 MiB | 90.5% | 76.6%, 76.9% |
+| per-request rank 4, `rotate` | 3 MiB | 90.5% | |
+| per-request rank 4, `greedy` | 3 MiB | 87.6% | |
+
+- Standard errors are about 0.9 points on GSM8K. Reasoning mode samples its tokens; two runs
+  of the same configuration differ by up to 1.5 points.
+- `rotate` matters at small ranks: at rank 8 it is worth 8 points in reasoning mode.
+- In reasoning mode the rank-16 and rank-8 `rotate` runs score 3 to 5 points *above* dense,
+  in both runs. They hit the 4096-token limit less often (129 to 151 of 1000 answers; dense
+  174 and 189). We have not looked into why, and it is one benchmark.
+- **MMLU says nothing about this scheme.** Its answer is a single token, and the first
+  generated token still comes from the dense prompt pass, before the state is compressed.
+  Every per-request configuration matches dense on all 500 questions.
+
+**Token-level drift.** KL divergence of the next-token distribution from the dense model's,
+on 32 held-out sequences of 1024 tokens (`scripts/fidelity.py`). Here the state is low-rank
+from the first token on, which is harsher than serving. "Dense, truncated every n" is a
+dense state replaced by its best rank-16 approximation every n tokens (a simulation; it
+saves no memory).
+
+| state | per request | KL from dense (nats) |
+|---|---:|---:|
+| fixed basis, rank 16 | 6 MiB | 0.324 |
+| fixed basis, rank 32 | 12 MiB | 0.195 |
+| per-request rank 16, `greedy` / `rotate` / `svd` | 12 MiB | 0.118 / 0.081 / 0.058 |
+| per-request rank 8, `greedy` / `rotate` / `svd` | 6 MiB | 0.211 / 0.128 / 0.092 |
+| per-request rank 4, `greedy` / `rotate` | 3 MiB | 0.338 / 0.215 |
+| dense, truncated to rank 16 every 256 / 64 / 16 tokens | 48 MiB | 0.029 / 0.044 / 0.055 |
+
+How often an exact truncation happens matters little (0.029 to 0.058). The cheap rules sit
+between that and the fixed basis; `rotate` closes 60 to 70% of the gap between `greedy` and
+`svd`. Perplexity is not a usable signal here: it is 7.55 for dense and between 7.1 and 7.6
+for every per-request row.
+
+**Speed.** One decode step of the state update, per layer, on random inputs
+(`scripts/step_speed.py`):
+
+| update | batch 32 | batch 256 |
+|---|---:|---:|
+| dense, SGLang's kernel | 0.07 ms | 0.32 ms |
+| per-request rank 16, `greedy`, fused kernel | 0.05 ms | 0.08 ms |
+| per-request rank 16, `rotate`, fused kernel | 0.05 ms | 0.12 ms |
+| per-request rank 16, `svd` (PyTorch + GPU solver) | 1.39 ms | 5.94 ms |
+| compress dense states at the end of a prompt, fused | 0.39 ms | 2.61 ms |
+
+Compressing a single prompt takes 0.28 ms per layer, 7 ms for all 24. The same rules written
+as separate PyTorch operations are roughly 10 to 20 times slower than the fused kernels, and
+slower than the dense kernel.
+
+Decode throughput of the whole server, measured as in the fixed-basis table above:
+
+| configuration | state per request | batch 32 | batch 128 | batch 256 |
+|---|---:|---:|---:|---:|
+| dense | 48 MiB | 6710 | 15810 | 19636 |
+| per-request rank 16, `rotate` | 12 MiB | 7147 (1.07x) | 19677 (1.24x) | 26321 (1.34x) |
+| per-request rank 16, `greedy` | 12 MiB | 7288 (1.09x) | 21087 (1.33x) | 29123 (1.48x) |
+| per-request rank 8, `rotate` | 6 MiB | 7464 (1.11x) | 21293 (1.35x) | 29650 (1.51x) |
+| per-request rank 8, `greedy` | 6 MiB | 7601 (1.13x) | 22718 (1.44x) | 31813 (1.62x) |
+
+Unlike the fixed basis, this is faster than dense at batch 32 too. With the `svd` rule the
+GSM8K run generated 718 tokens per second, against about 6500 for dense and the cheap rules.
+
+**Limits**
+
+- During prefill a request still has a dense 48 MiB state, for the length of that call.
+- Not supported: SGLang's prefix cache for recurrent states (the server runs with
+  `--disable-radix-cache`) and speculative decoding. The fused kernels need a power-of-two
+  rank. The `svd` rule cannot be recorded into a CUDA graph.
+- Tested on GSM8K only, up to 4096 generated tokens. Long multi-turn chats, where an old
+  compressed state has to carry a conversation, are untested.
+- PyTorch's batched GPU eigensolver (`torch.linalg.eigh`) fails to converge on some real
+  states. That is why the prompt-end compression uses Gram-Schmidt and the `svd` rule uses
+  `torch.linalg.svd`, which falls back to a slower solver by itself.
+
+## How this compares with the paper
+
+Reproduced on Qwen3.5-4B:
+
+- States are strongly low-rank (their Fig. 1a), and a fixed PCA basis keeps a similar share of
+  state energy as they report (85.5% at rank 16 and 96.5% at rank 64 here; 81-87% and 97-98%
+  for their two settings).
+- A PCA basis is far better than pruning key coordinates, and state PCA is at least as good as
+  input PCA (their Tables 1 and 3).
+- The memory saving and a decode speed-up of the reported size (1.3x to 1.5x).
+
+Not reproduced:
+
+- No loss at 4x compression. Here 4x costs about 8 points on both benchmarks.
+- Heterogeneous ranks beating uniform ranks.
+
+Things that differ from the paper and may explain part of the gap:
+
+- The model and the tasks. The paper uses OLMo Hybrid 7B and Granite 4.0 H-Small on six
+  short-answer tasks (at most 48 generated tokens). Qwen3.5-4B is smaller, three quarters of
+  its layers are GDN layers, and GSM8K needs a few hundred generated tokens.
+- Calibration data. The paper does not say what it calibrated on; the choice matters a lot
+  here.
+- The rank bounds of SPARE-H are not given in the paper; we use a quarter and four times the
+  mean rank.
+- Our pruning baseline is a stand-in for the paper's DRRQR baseline, not its implementation.
+- Heterogeneous ranks are stored zero-padded to the widest head, so they give the quality but
+  not the memory saving of a packed layout. The "state per request" column counts the packed
+  size.
+- No custom kernels: SGLang's stock Triton kernels run on the smaller state.
+
+## How it is checked
+
+- `tests/` (59 CPU tests, 8 GPU tests).
+  - Fixed basis: the compact recurrence equals the dense recurrence fed with projected keys;
+    chunked and token-by-token kernels agree; a full-rank basis reproduces the dense model;
+    SGLang's kernels on compact states match the PyTorch reference for batched prefill and
+    decode.
+  - Per-request state: with enough rank every rule reproduces the dense rule; the `svd` rule
+    equals a dense state cut by an exact SVD after every token; rotations leave the state
+    unchanged and converge to its SVD; the compression converges to the exact truncated SVD;
+    the fused kernels match the PyTorch rules column for column at every step, and the
+    plug-in matches the reference for batched prefill and decode.
+- `slurm/check.sbatch`, server against PyTorch reference on the tokens the server generated:
+
+  | server | reference in the same configuration | dense reference |
+  |---|---:|---:|
+  | fixed basis, rank 16 | same token 99.5%, log-prob gap 0.006 | 88.1%, 0.35 |
+  | per-request rank 16, `rotate` | 99.4%, 0.014 | 98.2%, 0.025 |
+  | per-request rank 16, `greedy` | 98.8%, 0.013 | 97.5%, 0.035 |
+
+  The last column also shows how close each server stays to the dense model.
+- Serving a rank-128 fixed basis (a pure rotation) through the plug-in gives dense accuracy.
+
+## Code map
+
+| path | what it is |
+|---|---|
+| `src/lowrank_qwen/subspace.py` | calibration statistics, rank allocation, basis construction |
+| `src/lowrank_qwen/hf_reference.py` | PyTorch reference of both kinds of low-rank state; state recorder for calibration |
+| `src/lowrank_qwen/sglang_ext/gdn_subspace.py` | SGLang plug-in, fixed basis: compact state pool and projecting GDN kernels |
+| `src/lowrank_qwen/adaptive.py` | per-request factors in plain PyTorch: the token step, the three rules, prompt-end compression |
+| `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode) and `kernels.py` (fused Triton kernels) |
+| `src/lowrank_qwen/data.py` | calibration text, benchmarks, answer grading |
+| `scripts/` | `calibrate`, `make_basis`, `bench`, `throughput`, `step_speed`, `check_against_reference`, `fidelity`, reports, `experiments.sh` |
+| `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
+
+`artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.

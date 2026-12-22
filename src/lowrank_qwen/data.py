@@ -1,0 +1,214 @@
+"""Calibration text and benchmark problems.
+
+Everything is read from the Hugging Face datasets cache. On the cluster that cache is shared
+and read-only for us, and `load_dataset` insists on taking a lock file inside it, so splits
+that are already cached are opened straight from their Arrow files instead.
+"""
+
+from __future__ import annotations
+
+import os
+import random
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+from datasets import Dataset, concatenate_datasets, load_dataset
+
+
+def _datasets_cache() -> Path:
+    return Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "datasets"
+
+
+def cached_split(repo: str, config: str, split: str) -> Dataset:
+    """Open one split of a dataset, from the local cache if it is there."""
+    # The cache folder is named after the repository, but with its own letter case.
+    name = repo.replace("/", "___").lower()
+    folders = [f for f in _datasets_cache().glob("*") if f.name.lower() == name]
+    shard = re.compile(rf".*-{re.escape(split)}(-\d+-of-\d+)?\.arrow")
+    files = sorted(f for folder in folders for f in folder.glob(f"{config}/*/*/*.arrow") if shard.fullmatch(f.name))
+    if not files:
+        return load_dataset(repo, config, split=split)
+    return concatenate_datasets([Dataset.from_file(str(f)) for f in files])
+
+
+# --- Text for calibration and for held-out fidelity measurements ---------------------------
+
+
+def _wiki_texts(tokenizer, split: str, rng: random.Random):
+    articles = cached_split("wikimedia/wikipedia", "20231101.en", "train")
+    # Wikipedia ships a single split; the last 1% of articles is our held-out part.
+    boundary = len(articles) * 99 // 100
+    indices = range(boundary) if split == "train" else range(boundary, len(articles))
+    while True:
+        yield articles[rng.choice(indices)]["text"][:20_000]
+
+
+def _chat_texts(tokenizer, split: str, rng: random.Random):
+    chats = cached_split("HuggingFaceH4/ultrachat_200k", "default", f"{split}_sft")
+    while True:
+        yield tokenizer.apply_chat_template(chats[rng.randrange(len(chats))]["messages"], tokenize=False)
+
+
+def _gsm8k_texts(tokenizer, split: str, rng: random.Random):
+    """Multi-turn chats of GSM8K problems with their worked reference solutions."""
+    problems = cached_split("openai/gsm8k", "main", split)
+    while True:
+        messages = []
+        for index in rng.sample(range(len(problems)), 12):
+            solution = re.sub(r"<<.*?>>", "", problems[index]["answer"]).replace("####", "Final answer:")
+            messages += [
+                {"role": "user", "content": gsm8k_prompt(problems[index]["question"])},
+                {"role": "assistant", "content": solution},
+            ]
+        yield tokenizer.apply_chat_template(messages, tokenize=False)
+
+
+TEXT_SOURCES = {"wiki": _wiki_texts, "chat": _chat_texts, "gsm8k": _gsm8k_texts}
+
+
+def text_sequences(tokenizer, sources: str, count: int, length: int, seed: int, split: str = "train") -> torch.Tensor:
+    """`[count, length]` token ids: equal shares of each `+`-separated source, shuffled.
+
+    Every sequence is exactly `length` tokens (shorter texts are skipped), so batches need no
+    padding. `split` is "train" for calibration and "test" for held-out measurements.
+    """
+    rng = random.Random(seed)
+    names = sources.split("+")
+    sequences = []
+    for position, name in enumerate(names):
+        share = count // len(names) + (position < count % len(names))
+        texts = TEXT_SOURCES[name](tokenizer, split, rng)
+        while share > 0:
+            ids = tokenizer(next(texts), add_special_tokens=False).input_ids
+            if len(ids) >= length:
+                sequences.append(ids[:length])
+                share -= 1
+    rng.shuffle(sequences)
+    return torch.tensor(sequences)
+
+
+# --- Benchmarks ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Problem:
+    id: str
+    prompt: str
+    answer: str
+
+
+GREEDY = {"temperature": 0}
+# What the Qwen3.5 model card recommends for its reasoning mode. Greedy decoding is not an
+# option there: even the dense model then second-guesses itself in a loop on a fifth of GSM8K.
+REASONING_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}
+
+
+@dataclass(frozen=True)
+class Benchmark:
+    problems: list[Problem]
+    thinking: bool
+    """Whether the model reasons in a <think> block before answering."""
+    max_tokens: int
+    extract: Callable[[str], str | None]
+    """Pulls the model's final answer out of its visible reply."""
+    same: Callable[[str, str], bool]
+    """Whether an extracted answer equals the reference answer."""
+
+    @property
+    def sampling(self) -> dict:
+        """Decoding parameters for the server."""
+        return REASONING_SAMPLING if self.thinking else GREEDY
+
+    def grade(self, response: str, answer: str) -> tuple[str | None, bool]:
+        """The answer extracted from a raw completion, and whether it is correct."""
+        extracted = self.extract(visible_reply(response, self.thinking))
+        return extracted, extracted is not None and self.same(extracted, answer)
+
+
+def visible_reply(response: str, thinking: bool) -> str:
+    """The part of a raw completion after the reasoning block.
+
+    In thinking mode the completion starts inside the <think> block; if the block never closes
+    the model ran out of tokens while reasoning and there is no reply.
+    """
+    if not thinking:
+        return response
+    _, closed, reply = response.rpartition("</think>")
+    return reply if closed else ""
+
+
+_NUMBER = r"-?\d[\d,]*(?:\.\d+)?|-?\.\d+"
+
+
+def extract_number(reply: str) -> str | None:
+    """The number after the last "Final answer:", else in the last \\boxed{}, else the last number."""
+    for pattern in (rf"Final answer:\**\s*\$?\s*({_NUMBER})", rf"\\boxed\{{\s*\$?({_NUMBER})", rf"({_NUMBER})"):
+        found = re.findall(pattern, reply, flags=re.IGNORECASE)
+        if found:
+            return found[-1].replace(",", "").rstrip(".")
+    return None
+
+
+def same_number(extracted: str, answer: str) -> bool:
+    try:
+        return abs(float(extracted) - float(answer.replace(",", ""))) < 1e-6
+    except ValueError:
+        return False
+
+
+def extract_choice(reply: str) -> str | None:
+    found = re.search(r"\b([ABCD])\b", reply)
+    return found.group(1) if found else None
+
+
+def gsm8k_prompt(question: str) -> str:
+    return f'{question}\n\nSolve the problem step by step. Finish with a line of the form "Final answer: <number>".'
+
+
+def _gsm8k(limit: int, thinking: bool) -> Benchmark:
+    rows = cached_split("openai/gsm8k", "main", "test").select(range(limit))
+    problems = [
+        Problem(str(i), gsm8k_prompt(row["question"]), row["answer"].split("####")[-1].strip())
+        for i, row in enumerate(rows)
+    ]
+    return Benchmark(problems, thinking, 4096 if thinking else 1536, extract_number, same_number)
+
+
+def _mmlu(limit: int, seed: int = 0) -> Benchmark:
+    rows = cached_split("cais/mmlu", "all", "test")
+    problems = []
+    for index in random.Random(seed).sample(range(len(rows)), limit):
+        row = rows[index]
+        options = "\n".join(f"{letter}. {choice}" for letter, choice in zip("ABCD", row["choices"]))
+        prompt = f"{row['question']}\n\n{options}\n\nAnswer with a single letter (A, B, C or D) and nothing else."
+        problems.append(Problem(f"{row['subject']}/{index}", prompt, "ABCD"[row["answer"]]))
+    return Benchmark(problems, False, 8, extract_choice, str.__eq__)
+
+
+def _aime(limit: int) -> Benchmark:
+    rows = cached_split("di-zhang-fdu/AIME_1983_2024", "default", "train")
+    recent = sorted((row for row in rows if int(row["Year"]) >= 2022), key=lambda row: row["ID"], reverse=True)
+    problems = [
+        Problem(
+            row["ID"],
+            f'{row["Question"]}\n\nFinish with a line of the form "Final answer: <integer>".',
+            str(row["Answer"]),
+        )
+        for row in recent[:limit]
+    ]
+    return Benchmark(problems, True, 16384, extract_number, same_number)
+
+
+BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
+    # 1319 test problems; the reply itself contains the step-by-step solution.
+    "gsm8k": lambda limit: _gsm8k(limit, thinking=False),
+    # Same problems, with the model's reasoning block switched on (much longer generations).
+    "gsm8k-think": lambda limit: _gsm8k(limit, thinking=True),
+    # A seeded sample of the 14k-question test set, answered with one letter (prompt reading only).
+    "mmlu": _mmlu,
+    # AIME 2022-2024, newest first; long reasoning chains.
+    "aime": _aime,
+}
