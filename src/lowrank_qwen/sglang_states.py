@@ -1,0 +1,243 @@
+"""What every SGLang plug-in with its own recurrent-state format has in common.
+
+A plug-in describes its format as a `StateStore` and calls `install`. From then on, for every
+Gated DeltaNet model (Qwen3.5 and relatives):
+
+* decoding goes through `StateStore.decode`, one token per request and layer;
+* prompts run through SGLang's stock kernel on dense states that exist only during that
+  forward pass (`PromptStates`), read with `StateStore.expand` and written back with
+  `StateStore.compress`;
+* `StateStore.before_decode` / `after_decode` run around every decode step, outside the
+  recorded CUDA graph, for formats that tidy up their states every few tokens.
+
+So two formats differ in nothing but the store, which is what makes them comparable. Importing
+this module changes nothing. Not supported: speculative decoding, and prefix caching of
+recurrent states (start the server with `--disable-radix-cache`).
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+from collections.abc import Callable
+
+import torch
+from sglang.srt.layers.attention.fla.chunk import chunk_gated_delta_rule
+from sglang.srt.layers.attention.fla.fused_recurrent import fused_recurrent_gated_delta_rule_packed_decode
+from sglang.srt.layers.attention.linear import gdn_backend
+from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.model_executor.model_runner import ModelRunner
+from transformers import PretrainedConfig
+
+logger = logging.getLogger(__name__)
+
+
+class StateStore:
+    """The recurrent states of all requests and layers, in some compact format.
+
+    `pool` is SGLang's own state pool `[layers, slots, ...]`; SGLang hands each request one
+    slot. `slots` arguments are `[requests]` indices into it.
+    """
+
+    def __init__(self, pool: torch.Tensor, key_heads: int):
+        self.pool, self.key_heads = pool, key_heads
+
+    def decode(self, layer: int, mixed, a, b, A_log, dt_bias, slots, out) -> None:
+        """Run one token per request through layer `layer`, updating its states.
+
+        `mixed` `[requests, (2 * key_heads * key_dim + heads * value_dim)]` holds queries, keys
+        and values side by side; `a`, `b` `[requests, heads]` are the raw gate inputs, `A_log`,
+        `dt_bias` `[heads]` the layer's parameters. A negative slot marks a padding request.
+        The layer output goes to `out` `[requests, heads, value_dim]`.
+        """
+        raise NotImplementedError
+
+    def expand(self, layers: slice, slots: torch.Tensor) -> torch.Tensor:
+        """The dense float32 states `[layers, requests, heads, value_dim, key_dim]`."""
+        raise NotImplementedError
+
+    def compress(self, layers: slice, slots: torch.Tensor, dense: torch.Tensor) -> None:
+        """Store the given dense states."""
+        raise NotImplementedError
+
+    def reset(self, slots: torch.Tensor) -> None:
+        """New requests got these slots. SGLang has zeroed `pool`; anything kept elsewhere is stale."""
+
+    def saw_prompt(self, layer: int, log_decay: torch.Tensor) -> None:
+        """Called with the log forget gate `[1, tokens, heads]` of every prompt; for calibration."""
+
+    def before_decode(self) -> None:
+        """Called before every decode step of the whole model."""
+
+    def after_decode(self, slots: torch.Tensor) -> None:
+        """Called after every decode step, with the slots that took part."""
+
+
+class DenseStore(StateStore):
+    """SGLang's stock format and decode kernel."""
+
+    def decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out):
+        # The kernel wants `[requests, 1, heads, value_dim]`; this is what `TritonGDNKernel.packed_decode` calls.
+        fused_recurrent_gated_delta_rule_packed_decode(
+            mixed_qkv=mixed,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=self.pool.shape[-1] ** -0.5,
+            initial_state=self.pool[layer],
+            out=out[:, None],
+            ssm_state_indices=slots,
+            use_qk_l2norm_in_kernel=True,
+        )
+
+    def expand(self, layers, slots):
+        return self.pool[layers, slots]
+
+    def compress(self, layers, slots, dense):
+        self.pool[layers, slots] = dense
+
+
+class PromptStates:
+    """Dense states of the prompts in one forward pass, expanded and compressed in groups of layers.
+
+    Compressing one layer of one prompt is so little work that starting the GPU operations
+    takes most of the time. Stacking the layers makes it one batch: 24 layers of one prompt
+    take 0.3 ms instead of 7 ms (`scripts/step_speed.py`). The price is holding the dense
+    states of a whole group at once, so groups shrink when many prompts run together.
+    """
+
+    MAX_GROUP_BYTES = 768 * 2**20  # all 24 layers for up to 16 prompts of Qwen3.5-4B
+
+    def __init__(self, store: StateStore, slots: torch.Tensor, state_bytes: int):
+        """`state_bytes`: size of one layer's dense state for one request."""
+        self.store, self.slots, self.layers = store, slots.long(), len(store.pool)
+        self.group_size = max(1, min(self.layers, self.MAX_GROUP_BYTES // (len(slots) * state_bytes)))
+        self.group, self.dense = slice(0, 0), None
+
+    def layer(self, index: int) -> torch.Tensor:
+        """The dense states `[requests, heads, value_dim, key_dim]` of a layer, to be updated in place."""
+        if self.dense is None:
+            self.group = slice(index, min(index + self.group_size, self.layers))
+            self.dense = self.store.expand(self.group, self.slots).contiguous()
+        return self.dense[index - self.group.start]
+
+    def finish_layer(self, index: int) -> None:
+        """Compress the group once its last layer is done."""
+        if index + 1 == self.group.stop:
+            self.store.compress(self.group, self.slots, self.dense)
+            self.dense = None
+
+
+class StoreGDNKernel(TritonGDNKernel):
+    """SGLang's Gated DeltaNet kernel interface on top of a `StateStore`."""
+
+    supports_packed_decode = True
+
+    store: StateStore
+    prompt_states: PromptStates | None = None
+    layer_index: int = 0  # set before every layer
+
+    def packed_decode(self, mixed_qkv, a, b, *, A_log, dt_bias, cache_indices, num_v_heads, head_v_dim, **kwargs):
+        out = mixed_qkv.new_empty(1, len(mixed_qkv), num_v_heads, head_v_dim)
+        self.store.decode(
+            self.layer_index,
+            mixed_qkv.contiguous(),
+            a.contiguous(),
+            b.contiguous(),
+            A_log,
+            dt_bias,
+            cache_indices,
+            out[0],
+        )
+        return out
+
+    def decode(self, *args, **kwargs):
+        raise NotImplementedError("decoding always takes the packed path")
+
+    def extend(self, q, k, v, g, beta, *, ssm_states, cache_indices, query_start_loc, **kwargs):
+        self.store.saw_prompt(self.layer_index, g)
+        states = self.prompt_states.layer(self.layer_index)
+        output, _, _ = chunk_gated_delta_rule(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=states,  # overwritten with the final states
+            initial_state_indices=torch.arange(len(states), device=states.device, dtype=cache_indices.dtype),
+            cu_seqlens=query_start_loc,
+            head_first=False,
+            use_qk_l2norm_in_kernel=True,
+        )
+        self.prompt_states.finish_layer(self.layer_index)
+        # No per-chunk states are returned: there is nothing the backend could cache from them.
+        return output, None, None
+
+    def target_verify(self, *args, **kwargs):
+        raise NotImplementedError("speculative decoding is not supported with a custom state format")
+
+
+def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], StateStore]) -> None:
+    """Keep all Gated DeltaNet states of the model SGLang is about to load in `make_store(pool, config)`.
+
+    `config` is the text model's configuration (`linear_num_key_heads` and so on).
+    """
+
+    class Dispatcher(gdn_backend.GDNKernelDispatcher):
+        def __init__(self, decode_backend, prefill_backend):
+            super().__init__(decode_backend, prefill_backend)
+            self.decode_kernel = self.extend_kernel = self.verify_kernel = StoreGDNKernel()
+            self.supports_packed_decode = True
+
+    backend = gdn_backend.GDNAttnBackend
+    init, decode_layer, extend_layer = backend.__init__, backend.forward_decode, backend.forward_extend
+    forward, alloc = ModelRunner._forward_raw, MambaPool.alloc
+
+    @functools.wraps(init)
+    def backend_init(self, model_runner):
+        init(self, model_runner)
+        mamba_pool = self.req_to_token_pool.mamba_pool
+        store = make_store(mamba_pool.mamba_cache.temporal, model_runner.model_config.hf_text_config)
+        self.kernel_dispatcher.decode_kernel.store = mamba_pool.state_store = model_runner.state_store = store
+        # SGLang only warns when an external model package fails to import and then serves the
+        # stock model, so the launch script looks for this line before benchmarking.
+        logger.info("Gated DeltaNet state format active: %s", name)
+
+    @functools.wraps(decode_layer)
+    def forward_decode(self, layer, forward_batch, *args, **kwargs):
+        self.kernel_dispatcher.decode_kernel.layer_index = self.req_to_token_pool.mamba_map[layer.layer_id]
+        return decode_layer(self, layer, forward_batch, *args, **kwargs)
+
+    @functools.wraps(extend_layer)
+    def forward_extend(self, layer, forward_batch, *args, **kwargs):
+        if forward_batch.mamba_track_mask is not None:
+            # SGLang would snapshot recurrent states for its prefix cache.
+            raise NotImplementedError("custom state formats cannot be prefix-cached; start with --disable-radix-cache")
+        kernel = self.kernel_dispatcher.extend_kernel
+        kernel.layer_index = self.req_to_token_pool.mamba_map[layer.layer_id]
+        if kernel.layer_index == 0:
+            state_bytes = layer.num_v_heads * layer.head_v_dim * layer.head_k_dim * 4
+            kernel.prompt_states = PromptStates(kernel.store, self.forward_metadata.mamba_cache_indices, state_bytes)
+        return extend_layer(self, layer, forward_batch, *args, **kwargs)
+
+    @functools.wraps(forward)
+    def forward_raw(self, forward_batch, *args, **kwargs):
+        if not forward_batch.forward_mode.is_decode():
+            return forward(self, forward_batch, *args, **kwargs)
+        self.state_store.before_decode()
+        output = forward(self, forward_batch, *args, **kwargs)
+        self.state_store.after_decode(self.req_to_token_pool.get_mamba_indices(forward_batch.req_pool_indices))
+        return output
+
+    @functools.wraps(alloc)
+    def alloc_and_reset(self, need_size):
+        slots = alloc(self, need_size)
+        if slots is not None and hasattr(self, "state_store"):
+            self.state_store.reset(slots)
+        return slots
+
+    gdn_backend.GDNKernelDispatcher = Dispatcher
+    backend.__init__, backend.forward_decode, backend.forward_extend = backend_init, forward_decode, forward_extend
+    ModelRunner._forward_raw, MambaPool.alloc = forward_raw, alloc_and_reset

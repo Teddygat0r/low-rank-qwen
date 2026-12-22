@@ -5,7 +5,6 @@ import torch
 import torch.nn.functional as F
 
 from lowrank_qwen import adaptive
-from lowrank_qwen.adaptive import AdaptiveState
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="SGLang's GDN kernels need a GPU")
 
@@ -15,8 +14,16 @@ SLOTS = (3, 5)  # their recurrent-state slots in the pool
 DECODE_STEPS = 12  # batched decode steps after the prompts, one token per request each
 
 
+def packed(q, k, v) -> torch.Tensor:
+    """Queries, keys and values side by side, `[requests, ...]`, as SGLang passes them when decoding."""
+    return torch.cat([q.flatten(1), k.flatten(1), v.flatten(1)], dim=1)
+
+
 def relative_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return ((actual.float() - expected).norm() / expected.norm()).item()
+
+
+sglang_states = pytest.importorskip("lowrank_qwen.sglang_states")
 
 
 @pytest.fixture(scope="module")
@@ -30,12 +37,10 @@ def plugin():
 
 
 @pytest.mark.parametrize("rule", sorted(adaptive.RULES))
-def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule, monkeypatch):
+def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule):
     from sglang.srt.layers.attention.fla.fused_gdn_gating import fused_gdn_gating
     from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm, torch_chunk_gated_delta_rule
 
-    monkeypatch.setattr(plugin, "CONFIG", AdaptiveState(RANK, rule))
-    kernel = plugin.FactoredGDNKernel()
     generator = torch.Generator().manual_seed(1)
     prompt_tokens = sum(LENGTHS)
     tokens = prompt_tokens + DECODE_STEPS * len(LENGTHS)
@@ -54,6 +59,8 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule,
     A_log, dt_bias = torch.randn(HEADS, generator=generator).cuda(), torch.randn(HEADS, generator=generator).cuda()
     pool = torch.zeros(8, HEADS, VALUE_DIM + KEY_DIM, RANK, device="cuda")
     slots = torch.tensor(SLOTS, device="cuda", dtype=torch.int32)
+    kernel = sglang_states.StoreGDNKernel()
+    kernel.store = plugin.AdaptiveStore(pool[None], KEY_HEADS, VALUE_DIM, rule)  # a model with one such layer
     prefill = slice(0, prompt_tokens)
 
     def decode_positions(step):  # the tokens of both requests at one decode step
@@ -64,7 +71,7 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule,
 
     # --- SGLang: one batched prefill call, then batched decode steps.
     g, beta = fused_gdn_gating(A_log, a[prefill], b[prefill], dt_bias)
-    kernel.prompt_states = plugin.PromptStates(pool[None], slots, VALUE_DIM)  # a model with one such layer
+    kernel.prompt_states = sglang_states.PromptStates(kernel.store, slots, HEADS * VALUE_DIM * KEY_DIM * 4)
     prefill_out, _, _ = kernel.extend(
         q[None, prefill],
         k[None, prefill],
@@ -77,17 +84,15 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule,
     )
     prefill_states = stored_states()
     decode_out = [
-        kernel.decode(
-            q[None, decode_positions(step)],
-            k[None, decode_positions(step)],
-            v[None, decode_positions(step)],
+        kernel.packed_decode(
+            packed(q[decode_positions(step)], k[decode_positions(step)], v[decode_positions(step)]),
             a[decode_positions(step)],
             b[decode_positions(step)],
             A_log=A_log,
             dt_bias=dt_bias,
-            ssm_states=pool,
             cache_indices=slots,
-            query_start_loc=torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32),
+            num_v_heads=HEADS,
+            head_v_dim=VALUE_DIM,
         )
         for step in range(DECODE_STEPS)
     ]
@@ -137,14 +142,16 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule,
 @pytest.mark.parametrize("group_size", [1, 2, 5])
 def test_layers_compressed_in_groups_match_layers_compressed_alone(plugin, group_size, monkeypatch):
     layers, heads, value_dim, key_dim = 5, 4, 32, 32
-    layer_bytes = len(SLOTS) * heads * value_dim * key_dim * 4
-    monkeypatch.setattr(plugin.PromptStates, "MAX_GROUP_BYTES", group_size * layer_bytes)
+    state_bytes = heads * value_dim * key_dim * 4
+    monkeypatch.setattr(sglang_states.PromptStates, "MAX_GROUP_BYTES", group_size * len(SLOTS) * state_bytes)
     generator = torch.Generator().manual_seed(4)
     old = torch.randn(layers, 8, heads, value_dim + key_dim, 8, generator=generator).cuda()
     written = torch.randn(layers, len(SLOTS), heads, value_dim, key_dim, generator=generator).cuda()
 
     pool = old.clone()
-    prompt_states = plugin.PromptStates(pool, torch.tensor(SLOTS, device="cuda", dtype=torch.int32), value_dim)
+    store = plugin.AdaptiveStore(pool, key_heads=heads, value_dim=value_dim, rule="rotate")
+    slots = torch.tensor(SLOTS, device="cuda", dtype=torch.int32)
+    prompt_states = sglang_states.PromptStates(store, slots, state_bytes)
     assert prompt_states.group_size == group_size
     for index in range(layers):
         states = prompt_states.layer(index)
@@ -189,7 +196,8 @@ def test_fused_step_kernel_matches_the_reference_step(plugin, rule):
         # would drift apart even though the states agree: where two columns are almost equally
         # strong, the rotation between them amplifies rounding differences.
         left, right = plugin.split(pool[live_slots].clone(), VALUE_DIM)
-        output = kernels.step(A_log, a, dt_bias, q, k, v, b, pool, slots, scale=KEY_DIM**-0.5, rule=rule)
+        output = torch.empty(len(slots), HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
+        kernels.step(packed(q, k, v), a, b, A_log, dt_bias, pool, slots, output, KEY_HEADS, rule)
 
         query = l2norm(q[live].float().repeat_interleave(HEADS // KEY_HEADS, dim=1)) * KEY_DIM**-0.5
         key = l2norm(k[live].float().repeat_interleave(HEADS // KEY_HEADS, dim=1))
