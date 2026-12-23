@@ -16,6 +16,8 @@ the ways to do that:
 * `rotate`: `greedy` after one round of pairwise rotations (`_rotate_pairs`). Over a few
   tokens the rounds add up to an SVD of the state, so the weakest column approaches the
   weakest direction, still without calling a solver.
+* `rebasis`: the rule of ReBasis (arXiv 2612.27979). Like `svd`, but the weakest direction is
+  found approximately, by a few steps of inverse iteration.
 
 Invariant: the columns of `right` are orthonormal, or zero where a slot is empty (then the
 matching `left` column is zero too). That makes the energy of the state the sum of the
@@ -59,8 +61,8 @@ class AdaptiveState:
     def __post_init__(self):
         if self.rule not in RULES:
             raise ValueError(f"unknown rule {self.rule!r}, expected one of {sorted(RULES)}")
-        if self.rule == "svd" and self.dtype != torch.float32:
-            raise ValueError("the svd rule never repairs its basis, which bfloat16 rounding would wear out")
+        if self.rule in ("svd", "rebasis") and self.dtype != torch.float32:
+            raise ValueError(f"the {self.rule} rule never repairs its basis, which bfloat16 rounding would wear out")
 
     @classmethod
     def parse(cls, name: str) -> AdaptiveState | None:
@@ -254,7 +256,58 @@ def _rotate_then_replace(left, right, new_left, new_right):
     return left[..., source], right[..., source]
 
 
-RULES = {"svd": _drop_weakest_direction, "greedy": _replace_weakest_column, "rotate": _rotate_then_replace}
+def _weakest_direction(gram: torch.Tensor) -> torch.Tensor:
+    """Approximately the eigenvector `[..., n]` of the smallest eigenvalue of `gram` `[..., n, n]`.
+
+    Three inverse iterations. The small multiple of the identity keeps the inverse finite when a
+    column is empty; directions weaker than that hold nothing measurable.
+
+    The start is the column with the largest entry on the inverse's diagonal: the one that is
+    weakest once the others are accounted for. (The ReBasis paper does not name its start. A
+    fixed one, such as all ones, now and then is nearly at right angles to the answer, and three
+    rounds then end somewhere else. An empty column is found exactly this way.)
+    """
+    size = gram.shape[-1]
+    # Relative to the whole state's energy, or the inverse of a tiny state would overflow.
+    gram = gram / gram.diagonal(dim1=-2, dim2=-1).sum(-1).clamp_min(1e-30)[..., None, None]
+    inverse = torch.linalg.inv(gram + negligible(gram.dtype) * torch.eye(size, device=gram.device, dtype=gram.dtype))
+    start = inverse.diagonal(dim1=-2, dim2=-1).argmax(dim=-1)
+    direction = torch.nn.functional.one_hot(start, size).to(gram.dtype)
+    for _ in range(3):
+        direction = (inverse @ direction[..., None])[..., 0]
+        direction = direction / direction.norm(dim=-1, keepdim=True)
+    return direction
+
+
+def _reflect_weakest_out(left, right, new_left, new_right):
+    """The drop rule of ReBasis (arXiv 2612.27979, appendix C), rebuilt from the paper's description.
+
+    The new direction becomes one more column, a reflection turns the weakest direction of all
+    columns into its place, and that column is dropped. Reflections keep the state and the space
+    that `right` spans, so only the weakest direction is lost.
+
+    The paper stores the extra column too and counts it in the memory but not in the rank: its
+    r15 takes the memory of our rank 16 and holds one direction less.
+    """
+    left = torch.cat([left, new_left[..., None]], dim=-1)
+    right = torch.cat([right, new_right[..., None]], dim=-1)
+    normal = _weakest_direction(left.mT @ left)
+    last = torch.arange(left.shape[-1], device=left.device) == left.shape[-1] - 1
+    normal = normal + last * torch.where(normal[..., -1:] >= 0, 1.0, -1.0)  # of the mirror between the two
+    normal = normal / normal.norm(dim=-1, keepdim=True)
+
+    def reflect_and_drop(x):
+        return (x - 2 * (x @ normal[..., None]) * normal[..., None, :])[..., :-1]
+
+    return reflect_and_drop(left), reflect_and_drop(right)
+
+
+RULES = {
+    "svd": _drop_weakest_direction,
+    "greedy": _replace_weakest_column,
+    "rotate": _rotate_then_replace,
+    "rebasis": _reflect_weakest_out,
+}
 
 
 def step(left, right, query, key, value, decay, beta, rule: str):

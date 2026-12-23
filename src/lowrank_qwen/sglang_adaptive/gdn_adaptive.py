@@ -15,7 +15,7 @@ does the wiring):
   factors of `lowrank_qwen.adaptive`, stacked as `[heads, value_dim + key_dim, rank]`, in
   float32 or (configurations named `...-bf16`) bfloat16.
 * Decoding updates the factors directly (`adaptive.step`), one token per request and step;
-  the `greedy` and `rotate` rules run as one fused kernel (`kernels.step`). A prompt is
+  every rule but `svd` runs as one fused kernel (`kernels.step`). A prompt is
   processed by the stock kernel on dense states that exist only during that forward pass; the
   results are compressed once, many layers in one call.
 

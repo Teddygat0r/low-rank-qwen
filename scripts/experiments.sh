@@ -11,8 +11,10 @@
 #   scripts/experiments.sh spectra     # ranks the states of three model sizes need
 #   scripts/experiments.sh compare     # published methods on three model sizes; needs `spectra` and
 #                                      # scripts/setup_leapquant.sh
+#   scripts/experiments.sh hmmt        # answers of up to 81,920 tokens, 40 to 60 minutes per job; needs the
+#                                      # file named in `_hmmt` (src/lowrank_qwen/data.py)
 #
-# Every job is a few minutes on one GPU; the time limits are kept short so that the jobs fit
+# Every other job is a few minutes on one GPU; the time limits are kept short so that the jobs fit
 # into gaps of a busy queue.
 set -euo pipefail
 source slurm/env.sh
@@ -151,8 +153,17 @@ compare)
         VENV=.venv-leapquant gpu 00:08:00 scripts/format_speed.py "artifacts/spectra/$model.pt"
     done
     ;;
+hmmt)
+    # All 132 answers at once. Results are saved only at the end, so the limits are generous.
+    for model in Qwen3.5-4B Qwen3.5-9B; do
+        for config in dense adaptive-r{16,8}-rebasis adaptive-r{16,8}-rotate{,-bf16}; do
+            MODEL="Qwen/$model" MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
+                bench 01:45:00 "$config" hmmt:33 --out-dir "results/compare/$model"
+        done
+    done
+    ;;
 *)
-    echo "usage: $0 quick|variants|long|throughput|adaptive|chat|spectra|compare" >&2
+    echo "usage: $0 quick|variants|long|throughput|adaptive|chat|spectra|compare|hmmt" >&2
     exit 1
     ;;
 esac

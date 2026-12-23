@@ -24,7 +24,8 @@ All numbers are from 2026-12-21 to 2026-12-23: GSM8K = first 1000 test problems,
 random test questions, one H200 per run.
 
 **A fixed basis does not get this model to rank 16. A basis that follows each request does,
-and it needs no SVD while decoding.**
+and it needs no SVD while decoding. For very long answers it has to drop the weakest direction
+almost exactly, as ReBasis does; our own cheaper rule fails there.**
 
 | state | per request | GSM8K | GSM8K, reasoning mode | decode speed at batch 256 |
 |---|---:|---:|---:|---:|
@@ -43,9 +44,13 @@ samples its tokens; these are the first of two runs each, and single runs for bf
 
 Per-request state (our follow-up):
 
-- **It keeps dense accuracy at 4x and at 8x smaller state.** Rank 8 per request uses the same
-  6 MiB as a fixed rank-16 basis and scores 91.6% instead of 73.6% on GSM8K, and 84.8%
-  instead of 23.4% in reasoning mode.
+- **On answers of up to 4,096 tokens it keeps dense accuracy at 4x and at 8x smaller state.**
+  Rank 8 per request uses the same 6 MiB as a fixed rank-16 basis and scores 91.6% instead of
+  73.6% on GSM8K, and 84.8% instead of 23.4% in reasoning mode.
+- **On answers of up to 81,920 tokens our `rotate` rule fails and ReBasis's rule holds.** On HMMT
+  2026, `rotate` loses 11 to 12 points at rank 16 and far more at rank 8, because many answers never
+  end. Our rebuild of ReBasis's rule in the same server is 1 point above to 8 points below dense:
+  [details](#very-long-answers-hmmt-february-2026). **Use `rebasis` for long reasoning.**
 - **No SVD per token.** An exact SVD after every token works (92.5%) but costs about 19 times
   the dense state update. Two cheap rules replace it: overwrite the weakest stored direction
   (`greedy`), optionally after one round of pairwise rotations (`rotate`). Both run as one
@@ -54,7 +59,7 @@ Per-request state (our follow-up):
   dense if the server re-reads the chat every turn, and loses about 1 point if the compressed
   state itself is kept between turns. A fixed rank-16 basis loses 30 points on the math.
 - **The factors can be stored in bfloat16**, which halves the state again (16x at rank 8) without
-  a measurable loss. It needs a repair step, or the state can break down on long texts:
+  a measurable loss next to float32 (tested with `rotate`; `rebasis` is float32 only). It needs a repair step, or the state can break down on long texts:
   [details](#storing-the-factors-in-bfloat16).
 - **In the same server, on Qwen3.5-4B, 27B and 35B-A3B, the bf16 states are faster than LeapQuant**
   (rank 16 by 3 to 10%, rank 8 by 8 to 20%) and smaller. Both beat our rebuilds of SinkState and
@@ -262,7 +267,7 @@ a fixed basis. So the basis is kept per request (`src/lowrank_qwen/adaptive.py`)
   (4x smaller than dense), 6 MiB at `r` = 8 (8x).
 - A token reads the state and adds one rank-one write. Both are exact on the factors. The
   write can add one new direction (the part of the key outside the basis), so afterwards the
-  state is cut back to `r` directions by one of three rules:
+  state is cut back to `r` directions by one of four rules:
   - `svd`: drop the weakest direction exactly. This is the best rank-`r` approximation and
     needs a small decomposition per head and token.
   - `greedy`: overwrite the weakest stored column if the new direction is stronger. No
@@ -271,10 +276,13 @@ a fixed basis. So the basis is kept per request (`src/lowrank_qwen/adaptive.py`)
   - `rotate`: `greedy`, after one round of rotations between 8 pairs of columns (the Jacobi
     SVD method, spread over tokens: after 15 tokens every column has met every other). The
     columns keep turning towards the state's strongest directions. Still no decomposition.
+  - `rebasis`: the rule of ReBasis (arXiv 2612.27979), rebuilt from the paper's text. Three inverse
+    iterations find the weakest direction almost exactly, and a reflection moves it into a column
+    of its own, which is dropped. Needs a small matrix inverse per head and token.
 - A prompt is processed by SGLang's stock kernel on a dense state that exists only during
   that forward pass. The result is compressed once, by two rounds of subspace iteration with
   Gram-Schmidt, for all layers together.
-- In SGLang the token step (`greedy`, `rotate`) and the Gram-Schmidt pass are single fused
+- In SGLang the token step (`greedy`, `rotate`, `rebasis`) and the Gram-Schmidt pass are single fused
   Triton kernels (`src/lowrank_qwen/sglang_adaptive/kernels.py`). Nothing is calibrated.
 
 **Accuracy**
@@ -312,8 +320,8 @@ saves no memory).
 |---|---:|---:|
 | fixed basis, rank 16 | 6 MiB | 0.324 |
 | fixed basis, rank 32 | 12 MiB | 0.195 |
-| per-request rank 16, `greedy` / `rotate` / `svd` | 12 MiB | 0.118 / 0.081 / 0.058 |
-| per-request rank 8, `greedy` / `rotate` / `svd` | 6 MiB | 0.211 / 0.128 / 0.092 |
+| per-request rank 16, `greedy` / `rotate` / `rebasis` / `svd` | 12 MiB | 0.118 / 0.081 / 0.058 / 0.058 |
+| per-request rank 8, `greedy` / `rotate` / `rebasis` / `svd` | 6 MiB | 0.211 / 0.128 / 0.094 / 0.092 |
 | per-request rank 4, `greedy` / `rotate` | 3 MiB | 0.338 / 0.215 |
 | dense, truncated to rank 16 every 256 / 64 / 16 tokens | 48 MiB | 0.029 / 0.044 / 0.055 |
 
@@ -479,8 +487,58 @@ were measured before it and agree within noise.)
 - The acceptance rule costs the rank-8 bf16 kernel 11% (2.69 to 2.99 ms on the 27B, about 1% of a
   whole step) and the other kernels nothing measurable. We did not find out why.
 
+### Very long answers: HMMT February 2026
+
+The test of the ReBasis paper: 33 competition problems, 4 answers each, reasoning mode, up to 81,920
+tokens per answer, same sampling settings. The difference from dense is paired by problem, with a
+95% interval. "Cut off" counts answers that reached the token limit.
+
+| state | per request | 4B score | against dense | cut off | 9B score | against dense | cut off |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| dense | 48 MiB | 61.4% | | 22 | 72.0% | | 13 |
+| rank 16, `rebasis` | 12 MiB | 62.1% | +0.8 ± 5.6 | 28 | 65.2% | -6.8 ± 7.8 | 22 |
+| rank 8, `rebasis` | 6 MiB | 60.6% | -0.8 ± 6.1 | 21 | 63.6% | -8.3 ± 6.9 | 26 |
+| rank 16, `rotate` | 12 MiB | | | | 59.8% | -12.1 ± 6.7 | 45 |
+| rank 16, `rotate`, bf16 | 6 MiB | 50.0% | -11.4 ± 8.0 | 57 | 61.4% | -10.6 ± 6.7 | 38 |
+| rank 8, `rotate` | 6 MiB | | | | 37.1%* | -34.8 ± 12.7 | 75 |
+| rank 8, `rotate`, bf16 | 3 MiB | 28.0%* | -33.3 ± 12.9 | 90 | 25.0%* | -47.0 ± 14.3 | 99 |
+
+\* Lower bounds: these runs were stopped early, with 34, 40 and 99 answers still going (in the order
+of the table: 9B float32, 4B bf16, 9B bf16). They count as cut off and wrong.
+
+- **What fails with `rotate` is stopping, not arithmetic.** The text stays coherent, but it keeps
+  checking itself and never ends. Of the answers that do end, 85 to 100% are right (dense: 74 and 80%).
+- **bfloat16 is not the cause.** At rank 16 on the 9B it scores the same as float32. At rank 8 its run
+  was stopped too early to compare scores; within 24,000 tokens, which every answer of both runs
+  reached, 12 answers had ended in bf16 and 10 in float32.
+- **The drop rule is.** On the 9B at rank 8 `rebasis` scores 26.5 ± 11.5 points more than `rotate`, and
+  within 48,000 tokens, which every answer of both runs reached, it has 75 right answers against 34. At
+  rank 16 the gap in the score, 5.3 ± 7.3, is within the noise, but half as many answers are cut off.
+- **On the 9B `rebasis` may still lose something**: 5 to 8 points in three runs, where the paper reports
+  no loss at rank 15 (71.2% for both). 33 problems cannot settle a difference of that size. The paper's
+  scores are 62.9% on the 4B at rank 15 (dense 63.6%), and 71.2% / 53.8% on the 9B at rank 15 / 7.
+- `rebasis` here is a rebuild. The paper counts its workspace column in the memory but not in the rank,
+  so its r15 has the size of our rank 16 and one direction less. It does not say where its inverse
+  iteration starts or how it accepts a new direction; we start from the column that is weakest given
+  the others, and accept as in the section above.
+- The 4B run at rank 16 used an earlier version of the kernel, with larger rounding errors. On the 9B
+  the earlier version scored 66.7% and the final one 65.2%.
+
+**Three traps in the `rebasis` kernel**, all found by tests or by reading the answers:
+
+- `tl.dot` multiplies float32 matrices in TF32 by default, with about three digits. The rule needs
+  `input_precision="ieee"`.
+- Eliminating the new column after the others, from their finished inverse, has rounding errors of many
+  times the ridge that keeps the inverse finite. On real states this gave NaN within three tokens at
+  rank 8, while random test data passed. All columns now take part in one elimination.
+- The inverse of a very small state overflows. The Gram matrix is scaled by the state's energy first.
+
+The final kernel had no broken state in 4.4 billion updates of made-up states chosen to be difficult.
+
 ### Limits
 
+- `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is, as far as 33
+  problems can show, but we have not measured its speed on its own, and it has no bfloat16 version yet.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
   the price of the extra prompt work.
@@ -493,7 +551,7 @@ were measured before it and agree within noise.)
 - Not supported: SGLang's prefix cache for recurrent states (the server runs with
   `--disable-radix-cache`) and speculative decoding. The fused kernels need a power-of-two
   rank. The `svd` rule cannot be recorded into a CUDA graph.
-- Tested on one model, with math problems and code lookups, up to 14,000 tokens of context.
+- Tested on math problems and code lookups: up to 14,000 tokens of context, and up to 81,920 on HMMT.
   Long documents, programming and other languages are untested.
 - The compressed model is close to dense but not the same: see the KL divergence above, and
   the unexplained gain in reasoning mode.
@@ -511,7 +569,9 @@ after building ours: it also tracks a fixed-rank basis per request on every toke
 kernel. It drops the weakest direction almost exactly (three inverse iterations and a reflection),
 where `rotate` does one cheap round of rotations. It keeps float32 factors, does not discuss errors of
 the basis, and names low rank plus quantisation as future work. It released no code that we know
-of and is **not part of this comparison**; it reports up to 1.61x on Qwen3.5-4B at batch 256 (rank 15,
+of. Our rebuild of its drop rule is tested in
+[Very long answers](#very-long-answers-hmmt-february-2026), where it beats `rotate`; it is **not part of the
+comparison below**, which used `rotate` and answers of up to 4,096 tokens. The paper reports up to 1.61x on Qwen3.5-4B at batch 256 (rank 15,
 in vLLM on an RTX PRO 6000).
 
 Three other recent papers shrink the same states. All run here in the same SGLang server through the
@@ -631,7 +691,7 @@ Things that differ from the paper and may explain part of the gap:
 
 ## How it is checked
 
-- `tests/` (82 CPU tests, 23 GPU tests; the LeapQuant one needs `.venv-leapquant`).
+- `tests/` (118 CPU tests, 38 GPU tests; the LeapQuant one needs `.venv-leapquant`).
   - Fixed basis: the compact recurrence equals the dense recurrence fed with projected keys;
     chunked and token-by-token kernels agree; a full-rank basis reproduces the dense model;
     SGLang's kernels on compact states match the PyTorch reference for batched prefill and
@@ -644,6 +704,9 @@ Things that differ from the paper and may explain part of the gap:
   - bfloat16: random rounding is right on average and slow forgetting survives it; the basis stays
     orthonormal when keys hardly leave it; a step does not amplify errors of the basis (this one
     fails with either fixed limit we used before).
+  - `rebasis`: loses at most 5% more than exact truncation; extremely small and large states stay finite;
+    its fused kernel matches the PyTorch rule on random tokens and on repeating tokens (the second
+    one fails with the kernel that broke on real states).
   - Published methods: every format follows a dense state through 66 decode steps, including a
     request that joins halfway; buffered tokens are exact until the first clean-up; FastRebase's
     clean-up equals its Algorithm 1 and SinkState's equals an exact SVD, in float64.
@@ -654,6 +717,11 @@ Things that differ from the paper and may explain part of the gap:
   | fixed basis, rank 16 | same token 99.5%, log-prob gap 0.006 | 88.1%, 0.35 |
   | per-request rank 16, `rotate` | 99.4%, 0.014 | 98.2%, 0.025 |
   | per-request rank 16, `greedy` | 98.8%, 0.013 | 97.5%, 0.035 |
+  | per-request rank 16, `rotate`, with the basis repair | 98.7%, 0.014 | 98.2%, 0.024 |
+  | per-request rank 16, `rotate`, bf16 | 98.8%, 0.015 | 98.2%, 0.025 |
+  | per-request rank 8, `rotate`, bf16 | 98.8%, 0.016 | 97.1%, 0.043 |
+  | Qwen3.5-9B, per-request rank 16, `rebasis` (earlier kernel) | 99.9%, 0.005 | 99.3%, 0.016 |
+  | Qwen3.5-9B, per-request rank 8, `rebasis` | 99.7%, 0.006 | 97.7%, 0.033 |
 
   The last column also shows how close each server stays to the dense model.
 - Long chats: the client checks on every turn that the server saw exactly the expected tokens
@@ -667,7 +735,7 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/subspace.py` | calibration statistics, rank allocation, basis construction |
 | `src/lowrank_qwen/hf_reference.py` | PyTorch reference of both kinds of low-rank state; state recorder for calibration |
 | `src/lowrank_qwen/sglang_ext/gdn_subspace.py` | SGLang plug-in, fixed basis: compact state pool and projecting GDN kernels |
-| `src/lowrank_qwen/adaptive.py` | per-request factors in plain PyTorch: the token step, the three rules, prompt-end compression |
+| `src/lowrank_qwen/adaptive.py` | per-request factors in plain PyTorch: the token step, the four rules, prompt-end compression |
 | `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode) and `kernels.py` (fused Triton kernels) |
 | `src/lowrank_qwen/sglang_states.py` | what all per-request plug-ins share: the hooks into SGLang and the `StateStore` interface of a state format |
 | `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |

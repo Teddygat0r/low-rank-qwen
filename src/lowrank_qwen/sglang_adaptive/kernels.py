@@ -38,6 +38,59 @@ def _swap_pairs_1d(x, R: tl.constexpr):
 
 
 @triton.jit
+def _mirror_of_weakest(left, new_left, R: tl.constexpr):
+    """The unit normal of the reflection in `adaptive._reflect_weakest_out`: `[R]` and its entry for the new column.
+
+    The Gram matrix of all R + 1 columns is that of `left` with one more row and column, held
+    apart (`border` and `corner`) since tensor sizes must be powers of two here.
+    """
+    o_r = tl.arange(0, R)
+    diagonal = o_r[:, None] == o_r[None, :]
+    # In full float32: by default `tl.dot` rounds its inputs to about three digits (TF32), which
+    # hides every direction with less than about a thousandth of the state's energy.
+    gram = tl.dot(tl.trans(left), left, input_precision="ieee")
+    border = tl.sum(left * new_left[:, None], axis=0)
+    corner = tl.sum(new_left * new_left)
+    # Relative to the whole state's energy, or the inverse of a tiny state would overflow.
+    scale = 1.0 / tl.maximum(tl.sum(tl.sum(tl.where(diagonal, gram, 0.0), axis=1), axis=0) + corner, 1e-30)
+    gram, border, corner = gram * scale, border * scale, corner * scale
+    ridge = 1.1920929e-06  # `adaptive.negligible`
+
+    # Gauss-Jordan elimination, in the form that keeps the matrix symmetric ("sweeping"): one row
+    # is all a step needs to read. `inverse` ends at minus the inverse of the [R, R] part, `border`
+    # at that inverse times the border, and `corner` at what the other columns leave of the last.
+    # The last two take part in every step. Computed from the finished inverse instead, `corner`
+    # had rounding errors of many times the ridge, which made the kernel return NaN on real states.
+    inverse = gram + tl.where(diagonal, ridge, 0.0)
+    corner += ridge
+    for j in tl.static_range(R):
+        is_j = o_r == j
+        row = tl.sum(tl.where(is_j[:, None], inverse, 0.0), axis=0)
+        pivot = tl.sum(tl.where(is_j, row, 0.0), axis=0)
+        last = tl.sum(tl.where(is_j, border, 0.0), axis=0)
+        row = tl.where(is_j, -1.0, row)
+        inverse = tl.where(is_j[:, None] | is_j[None, :], 0.0, inverse) - row[:, None] * (row / pivot)[None, :]
+        border = tl.where(is_j, 0.0, border) - row * (last / pivot)
+        corner -= last * (last / pivot)
+    inverse, solved_border, remainder = -inverse, border, tl.maximum(corner, ridge)
+
+    # Start from the first column with the largest entry on the diagonal of the whole inverse.
+    entries = tl.sum(tl.where(diagonal, inverse, 0.0), axis=1) + solved_border * solved_border / remainder
+    largest, first = tl.max(entries, axis=0, return_indices=True)
+    first = tl.where(1.0 / remainder > largest, R, first)
+    weakest = (o_r == first).to(tl.float32)
+    weakest_last = (first == R).to(tl.float32)
+    for _ in tl.static_range(3):
+        weakest_last = (weakest_last - tl.sum(solved_border * weakest, axis=0)) / remainder
+        weakest = tl.sum(inverse * weakest[None, :], axis=1) - solved_border * weakest_last
+        length = tl.sqrt(tl.sum(weakest * weakest, axis=0) + weakest_last * weakest_last)
+        weakest, weakest_last = weakest / length, weakest_last / length
+    weakest_last += tl.where(weakest_last >= 0, 1.0, -1.0)
+    length = tl.sqrt(tl.sum(weakest * weakest, axis=0) + weakest_last * weakest_last)
+    return weakest / length, weakest_last / length
+
+
+@triton.jit
 def _step_kernel(
     mixed,
     a,
@@ -54,6 +107,7 @@ def _step_kernel(
     V: tl.constexpr,
     R: tl.constexpr,
     ROTATE: tl.constexpr,
+    REBASIS: tl.constexpr,
     BF16: tl.constexpr,
 ):
     i_request, i_head = tl.program_id(0) // HEADS, tl.program_id(0) % HEADS
@@ -135,16 +189,24 @@ def _step_kernel(
                 sine * _swap_pairs_1d(keep_right, R) - cosine * half_overlap
             )[None, :] * partner_right
 
-        # `adaptive._replace_weakest_column`.
-        if ROTATE:
-            # A rotation moves this much energy from one column of a pair to the other.
-            energy += tl.where(first, -1.0, 1.0) * tangent * overlap
+        if REBASIS:
+            # `adaptive._reflect_weakest_out`. The extra column exists only here, not in the pool.
+            normal, normal_last = _mirror_of_weakest(left, new_left, R)
+            left -= 2.0 * (tl.sum(left * normal[None, :], axis=1) + new_left * normal_last)[:, None] * normal[None, :]
+            right -= (
+                2.0 * (tl.sum(right * normal[None, :], axis=1) + new_right * normal_last)[:, None] * normal[None, :]
+            )
         else:
-            energy = tl.sum(left * left, axis=0)
-        weakest = tl.argmin(energy, axis=0)
-        swap = (o_r == weakest) & (tl.sum(new_left * new_left) > tl.min(energy, axis=0))
-        left = tl.where(swap[None, :], new_left[:, None], left)
-        right = tl.where(swap[None, :], new_right[:, None], right)
+            # `adaptive._replace_weakest_column`.
+            if ROTATE:
+                # A rotation moves this much energy from one column of a pair to the other.
+                energy += tl.where(first, -1.0, 1.0) * tangent * overlap
+            else:
+                energy = tl.sum(left * left, axis=0)
+            weakest = tl.argmin(energy, axis=0)
+            swap = (o_r == weakest) & (tl.sum(new_left * new_left) > tl.min(energy, axis=0))
+            left = tl.where(swap[None, :], new_left[:, None], left)
+            right = tl.where(swap[None, :], new_right[:, None], right)
 
         if ROTATE:
             # `adaptive._next_round`. The columns are shuffled in registers and stored in place;
@@ -174,12 +236,12 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
     """Advance the factored states of a batch of requests by one token, in place.
 
     Fuses the gating, the key/query normalisation (as SGLang's dense decode kernel does) and
-    `adaptive.step` with the `greedy` or `rotate` rule. Inputs and `out` are those of
+    `adaptive.step` with any rule but `svd`. Inputs and `out` are those of
     `sglang_states.StateStore.decode`; `states` is one layer's pool
     `[slots, heads, value_dim + key_dim, rank]`, in float32 or bfloat16. The arithmetic is
     float32 either way.
     """
-    assert rule in ("greedy", "rotate"), f"no fused kernel for rule {rule!r}"
+    assert rule in ("greedy", "rotate", "rebasis"), f"no fused kernel for rule {rule!r}"
     requests, heads, value_dim = out.shape
     rank, key_dim = states.shape[-1], states.shape[-2] - value_dim
     sizes = (key_dim, value_dim, rank)
@@ -205,6 +267,7 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
         V=value_dim,
         R=rank,
         ROTATE=rule == "rotate",
+        REBASIS=rule == "rebasis",
         BF16=states.dtype == torch.bfloat16,
         num_warps=STEP_WARPS,
     )

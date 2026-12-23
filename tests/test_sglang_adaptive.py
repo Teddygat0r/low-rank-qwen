@@ -170,8 +170,11 @@ def test_layers_compressed_in_groups_match_layers_compressed_alone(plugin, group
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("rule", ["greedy", "rotate"])
-def test_fused_step_kernel_matches_the_reference_step(plugin, rule, dtype):
+@pytest.mark.parametrize("rank", [8, 16, 32])
+@pytest.mark.parametrize("rule", ["greedy", "rotate", "rebasis"])
+def test_fused_step_kernel_matches_the_reference_step(plugin, rule, rank, dtype):
+    if rule == "rebasis" and dtype != torch.float32:
+        pytest.skip("this rule has no basis repair, which bfloat16 needs")
     from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
 
     from lowrank_qwen.sglang_adaptive import kernels
@@ -189,9 +192,14 @@ def test_fused_step_kernel_matches_the_reference_step(plugin, rule, dtype):
     # next is a coin toss between rounding errors.)
     A_log = (-2 + 0.3 * torch.randn(HEADS, generator=generator)).cuda()
     dt_bias = torch.randn(HEADS, generator=generator).cuda()
-    pool = torch.zeros(8, HEADS, VALUE_DIM + KEY_DIM, RANK, device="cuda", dtype=dtype)
+    pool = torch.zeros(8, HEADS, VALUE_DIM + KEY_DIM, rank, device="cuda", dtype=dtype)
     rounding = []  # signed relative errors of the stored numbers
-    for _ in range(40):  # more tokens than the rank, so columns get replaced
+    # Where the two weakest directions are almost equally weak, float32 rounding decides how this
+    # rule mixes the dropped one from them, and with it the columns that stay. Replayed on the CPU,
+    # the states of the reference and of this kernel's arithmetic differ by up to 6e-4, but by
+    # 1.2e-3 and more with a Gram matrix in TF32, an error this test has to find.
+    near_ties = rule == "rebasis" and rank > 8
+    for _ in range(60):  # more tokens than the rank, so columns get replaced
         q, k = random(len(slots), KEY_HEADS, KEY_DIM), random(len(slots), KEY_HEADS, KEY_DIM)
         v, a, b = random(len(slots), HEADS, VALUE_DIM), random(len(slots), HEADS), random(len(slots), HEADS)
         # Every step starts from the kernel's own factors. Compared over many steps the factors
@@ -212,16 +220,72 @@ def test_fused_step_kernel_matches_the_reference_step(plugin, rule, dtype):
         # The same state, and the same factors column for column (so also the same column order).
         stored_left, stored_right = plugin.split(pool[live_slots].float(), VALUE_DIM)
         state_error, factor_error = (1e-4, 1e-3) if dtype == torch.float32 else (0.01, 0.005)
+        if near_ties:
+            state_error = 1e-3
         assert relative_error(adaptive.expand(stored_left, stored_right), adaptive.expand(left, right)) < state_error
+        if near_ties:
+            continue
         assert relative_error(stored_left, left) < factor_error and relative_error(stored_right, right) < factor_error
         for stored, exact in ((stored_left, left), (stored_right, right)):
             sizeable = exact.abs() > 1e-3
             rounding.append(((stored - exact) / exact)[sizeable])
 
-    assert torch.cat(rounding).mean().abs() < 5e-5  # bfloat16 is rounded without a bias
+    if rounding:
+        assert torch.cat(rounding).mean().abs() < 5e-5  # bfloat16 is rounded without a bias
     gram = stored_right.mT @ stored_right
-    assert (gram - torch.eye(RANK, device="cuda")).abs().max() < (1e-4 if dtype == torch.float32 else 0.05)
+    assert (gram - torch.eye(rank, device="cuda")).abs().max() < (1e-4 if dtype == torch.float32 else 0.05)
     assert pool[[0, 3, 4, 7]].abs().max() == 0
+
+
+@pytest.mark.parametrize("rank", [8, 16, 32])
+def test_rebasis_kernel_on_repeating_tokens(plugin, rank):
+    """Tokens from a small vocabulary, in heads that forget and write from almost nothing to almost everything.
+
+    Writes are then nearly mixes of what is stored, and many columns are weak or empty, as in
+    real states. Finding the weakest direction is hard to do in float32 here: an earlier kernel
+    passed the test on random tokens and returned NaN in this one.
+    """
+    from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
+
+    from lowrank_qwen.sglang_adaptive import kernels
+
+    requests, words = 32, 12
+    generator = torch.Generator("cuda").manual_seed(0)
+
+    def random(*shape):
+        return torch.randn(*shape, generator=generator, device="cuda")
+
+    word_keys = random(words, KEY_HEADS, KEY_DIM)
+    word_values = random(words, HEADS, VALUE_DIM) * 10 ** random(words, HEADS, 1)
+    A_log, dt_bias = torch.linspace(-8, 5, HEADS, device="cuda"), torch.zeros(HEADS, device="cuda")
+    pool = torch.zeros(requests, HEADS, VALUE_DIM + KEY_DIM, rank, device="cuda")
+    slots = torch.arange(requests, device="cuda", dtype=torch.int32)
+    output = torch.empty(requests, HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
+
+    for _ in range(24):
+        word = torch.randint(0, words, (requests,), generator=generator, device="cuda")
+        noise = 10 ** (-1 - 5 * torch.rand(requests, 1, 1, generator=generator, device="cuda"))
+        q = random(requests, KEY_HEADS, KEY_DIM).bfloat16()
+        k = (word_keys[word] + noise * random(requests, KEY_HEADS, KEY_DIM)).bfloat16()
+        v = (word_values[word] + noise * random(requests, HEADS, VALUE_DIM)).bfloat16()
+        a, b = (2 * random(requests, HEADS)).bfloat16(), (6 * random(requests, HEADS) + 2).bfloat16()
+
+        # What the update gives before anything is dropped, in float64.
+        left, right = plugin.split(pool.clone(), VALUE_DIM)
+        query = l2norm(q.float().repeat_interleave(HEADS // KEY_HEADS, dim=1)) * KEY_DIM**-0.5
+        key = l2norm(k.float().repeat_interleave(HEADS // KEY_HEADS, dim=1))
+        decay, beta = (-A_log.exp() * F.softplus(a.float() + dt_bias)).exp(), b.float().sigmoid()
+        exact = adaptive.expand(left.double(), right.double()) * decay.double()[..., None, None]
+        write = beta.double()[..., None] * (v.double() - (exact @ key.double()[..., None])[..., 0])
+        exact = exact + write[..., None] * key.double()[..., None, :]
+
+        def loss(left, right):
+            error = (adaptive.expand(left.double(), right.double()) - exact).flatten(2).norm(dim=-1)
+            return error / exact.flatten(2).norm(dim=-1).clamp_min(1e-30)
+
+        _, left, right = adaptive.step(left, right, query, key, v.float(), decay, beta, "rebasis")
+        kernels.step(packed(q, k, v), a, b, A_log, dt_bias, pool, slots, output, KEY_HEADS, "rebasis")
+        assert (loss(*plugin.split(pool, VALUE_DIM)) - loss(left, right)).max() < 1e-3  # false for NaN too
 
 
 def test_fused_gram_schmidt_matches_the_reference():
