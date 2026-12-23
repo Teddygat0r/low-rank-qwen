@@ -36,8 +36,10 @@ def plugin():
     patch.undo()
 
 
-@pytest.mark.parametrize("rule", sorted(adaptive.RULES))
-def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule):
+@pytest.mark.parametrize(
+    ("rule", "dtype"), [*((rule, torch.float32) for rule in sorted(adaptive.RULES)), ("rebasis", torch.bfloat16)]
+)
+def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule, dtype):
     from sglang.srt.layers.attention.fla.fused_gdn_gating import fused_gdn_gating
     from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm, torch_chunk_gated_delta_rule
 
@@ -57,7 +59,7 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule)
     q = random(tokens, KEY_HEADS, KEY_DIM)
     v, a, b = random(tokens, HEADS, VALUE_DIM), random(tokens, HEADS), random(tokens, HEADS)
     A_log, dt_bias = torch.randn(HEADS, generator=generator).cuda(), torch.randn(HEADS, generator=generator).cuda()
-    pool = torch.zeros(8, HEADS, VALUE_DIM + KEY_DIM, RANK, device="cuda")
+    pool = torch.zeros(8, HEADS, VALUE_DIM + KEY_DIM, RANK, device="cuda", dtype=dtype)
     slots = torch.tensor(SLOTS, device="cuda", dtype=torch.int32)
     kernel = sglang_states.StoreGDNKernel()
     kernel.store = plugin.AdaptiveStore(pool[None], KEY_HEADS, VALUE_DIM, rule)  # a model with one such layer
@@ -67,7 +69,7 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule)
         return slice(prompt_tokens + step * len(LENGTHS), prompt_tokens + (step + 1) * len(LENGTHS))
 
     def stored_states():  # dense [request, head, value, key]
-        return adaptive.expand(*plugin.split(pool[list(SLOTS)], VALUE_DIM))
+        return adaptive.expand(*plugin.split(pool[list(SLOTS)].float(), VALUE_DIM))
 
     # --- SGLang: one batched prefill call, then batched decode steps.
     g, beta = fused_gdn_gating(A_log, a[prefill], b[prefill], dt_bias)
@@ -83,19 +85,24 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule)
         query_start_loc=torch.tensor([0, LENGTHS[0], prompt_tokens], device="cuda"),
     )
     prefill_states = stored_states()
-    decode_out = [
-        kernel.packed_decode(
-            packed(q[decode_positions(step)], k[decode_positions(step)], v[decode_positions(step)]),
-            a[decode_positions(step)],
-            b[decode_positions(step)],
-            A_log=A_log,
-            dt_bias=dt_bias,
-            cache_indices=slots,
-            num_v_heads=HEADS,
-            head_v_dim=VALUE_DIM,
+    decode_out = []
+    for step in range(DECODE_STEPS):
+        kernel.store.before_decode()
+        positions = decode_positions(step)
+        decode_out.append(
+            kernel.packed_decode(
+                packed(q[positions], k[positions], v[positions]),
+                a[positions],
+                b[positions],
+                A_log=A_log,
+                dt_bias=dt_bias,
+                cache_indices=slots,
+                num_v_heads=HEADS,
+                head_v_dim=VALUE_DIM,
+            )
         )
-        for step in range(DECODE_STEPS)
-    ]
+    if dtype == torch.bfloat16:
+        assert kernel.store.turn.item() == DECODE_STEPS  # each step repaired another column
     final_states = stored_states()
 
     # --- Reference: each request on its own, in float32.
@@ -173,8 +180,6 @@ def test_layers_compressed_in_groups_match_layers_compressed_alone(plugin, group
 @pytest.mark.parametrize("rank", [8, 16, 32])
 @pytest.mark.parametrize("rule", ["greedy", "rotate", "rebasis"])
 def test_fused_step_kernel_matches_the_reference_step(plugin, rule, rank, dtype):
-    if rule == "rebasis" and dtype != torch.float32:
-        pytest.skip("this rule has no basis repair, which bfloat16 needs")
     from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
 
     from lowrank_qwen.sglang_adaptive import kernels
@@ -198,8 +203,9 @@ def test_fused_step_kernel_matches_the_reference_step(plugin, rule, rank, dtype)
     # rule mixes the dropped one from them, and with it the columns that stay. Replayed on the CPU,
     # the states of the reference and of this kernel's arithmetic differ by up to 6e-4, but by
     # 1.2e-3 and more with a Gram matrix in TF32, an error this test has to find.
-    near_ties = rule == "rebasis" and rank > 8
-    for _ in range(60):  # more tokens than the rank, so columns get replaced
+    near_ties = rule == "rebasis" and (rank > 8 or dtype == torch.bfloat16)
+    repairs = adaptive.AdaptiveState(rank, rule, dtype).repairs_in_turn
+    for t in range(60):  # more tokens than the rank, so columns get replaced
         q, k = random(len(slots), KEY_HEADS, KEY_DIM), random(len(slots), KEY_HEADS, KEY_DIM)
         v, a, b = random(len(slots), HEADS, VALUE_DIM), random(len(slots), HEADS), random(len(slots), HEADS)
         # Every step starts from the kernel's own factors. Compared over many steps the factors
@@ -207,20 +213,22 @@ def test_fused_step_kernel_matches_the_reference_step(plugin, rule, rank, dtype)
         # strong, the rotation between them amplifies rounding differences.
         left, right = plugin.split(pool[live_slots].float(), VALUE_DIM)
         output = torch.empty(len(slots), HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
-        kernels.step(packed(q, k, v), a, b, A_log, dt_bias, pool, slots, output, KEY_HEADS, rule)
+        turn = torch.tensor([t], device="cuda", dtype=torch.int32) if repairs else None
+        kernels.step(packed(q, k, v), a, b, A_log, dt_bias, pool, slots, output, KEY_HEADS, rule, turn)
 
         query = l2norm(q[live].float().repeat_interleave(HEADS // KEY_HEADS, dim=1)) * KEY_DIM**-0.5
         key = l2norm(k[live].float().repeat_interleave(HEADS // KEY_HEADS, dim=1))
         decay = (-A_log.exp() * F.softplus(a[live].float() + dt_bias)).exp()
         expected, left, right = adaptive.step(
-            left, right, query, key, v[live].float(), decay, b[live].float().sigmoid(), rule
+            *(left, right, query, key, v[live].float(), decay, b[live].float().sigmoid(), rule),
+            turn=t if repairs else None,
         )
         assert relative_error(output[live], expected) < 0.01  # the kernel returns bfloat16
         assert output[~live].abs().max() == 0
         # The same state, and the same factors column for column (so also the same column order).
         stored_left, stored_right = plugin.split(pool[live_slots].float(), VALUE_DIM)
         state_error, factor_error = (1e-4, 1e-3) if dtype == torch.float32 else (0.01, 0.005)
-        if near_ties:
+        if near_ties and dtype == torch.float32:
             state_error = 1e-3
         assert relative_error(adaptive.expand(stored_left, stored_right), adaptive.expand(left, right)) < state_error
         if near_ties:
@@ -237,8 +245,9 @@ def test_fused_step_kernel_matches_the_reference_step(plugin, rule, rank, dtype)
     assert pool[[0, 3, 4, 7]].abs().max() == 0
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("rank", [8, 16, 32])
-def test_rebasis_kernel_on_repeating_tokens(plugin, rank):
+def test_rebasis_kernel_on_repeating_tokens(plugin, rank, dtype):
     """Tokens from a small vocabulary, in heads that forget and write from almost nothing to almost everything.
 
     Writes are then nearly mixes of what is stored, and many columns are weak or empty, as in
@@ -258,11 +267,11 @@ def test_rebasis_kernel_on_repeating_tokens(plugin, rank):
     word_keys = random(words, KEY_HEADS, KEY_DIM)
     word_values = random(words, HEADS, VALUE_DIM) * 10 ** random(words, HEADS, 1)
     A_log, dt_bias = torch.linspace(-8, 5, HEADS, device="cuda"), torch.zeros(HEADS, device="cuda")
-    pool = torch.zeros(requests, HEADS, VALUE_DIM + KEY_DIM, rank, device="cuda")
+    pool = torch.zeros(requests, HEADS, VALUE_DIM + KEY_DIM, rank, device="cuda", dtype=dtype)
     slots = torch.arange(requests, device="cuda", dtype=torch.int32)
     output = torch.empty(requests, HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
 
-    for _ in range(24):
+    for t in range(100):
         word = torch.randint(0, words, (requests,), generator=generator, device="cuda")
         noise = 10 ** (-1 - 5 * torch.rand(requests, 1, 1, generator=generator, device="cuda"))
         q = random(requests, KEY_HEADS, KEY_DIM).bfloat16()
@@ -271,7 +280,7 @@ def test_rebasis_kernel_on_repeating_tokens(plugin, rank):
         a, b = (2 * random(requests, HEADS)).bfloat16(), (6 * random(requests, HEADS) + 2).bfloat16()
 
         # What the update gives before anything is dropped, in float64.
-        left, right = plugin.split(pool.clone(), VALUE_DIM)
+        left, right = plugin.split(pool.float().clone(), VALUE_DIM)
         query = l2norm(q.float().repeat_interleave(HEADS // KEY_HEADS, dim=1)) * KEY_DIM**-0.5
         key = l2norm(k.float().repeat_interleave(HEADS // KEY_HEADS, dim=1))
         decay, beta = (-A_log.exp() * F.softplus(a.float() + dt_bias)).exp(), b.float().sigmoid()
@@ -283,9 +292,17 @@ def test_rebasis_kernel_on_repeating_tokens(plugin, rank):
             error = (adaptive.expand(left.double(), right.double()) - exact).flatten(2).norm(dim=-1)
             return error / exact.flatten(2).norm(dim=-1).clamp_min(1e-30)
 
-        _, left, right = adaptive.step(left, right, query, key, v.float(), decay, beta, "rebasis")
-        kernels.step(packed(q, k, v), a, b, A_log, dt_bias, pool, slots, output, KEY_HEADS, "rebasis")
-        assert (loss(*plugin.split(pool, VALUE_DIM)) - loss(left, right)).max() < 1e-3  # false for NaN too
+        repairs = dtype == torch.bfloat16
+        _, left, right = adaptive.step(
+            left, right, query, key, v.float(), decay, beta, "rebasis", turn=t if repairs else None
+        )
+        turn = torch.tensor([t], device="cuda", dtype=torch.int32) if repairs else None
+        kernels.step(packed(q, k, v), a, b, A_log, dt_bias, pool, slots, output, KEY_HEADS, "rebasis", turn)
+        extra = loss(*plugin.split(pool, VALUE_DIM)) - loss(left, right)
+        assert extra.max() < (1e-3 if dtype == torch.float32 else 0.02)  # false for NaN too
+    basis = plugin.split(pool.float(), VALUE_DIM)[1]
+    projection = basis.mT @ basis  # columns are orthonormal, or empty
+    assert (projection @ projection - projection).abs().max() < (1e-3 if dtype == torch.float32 else 0.05)
 
 
 def test_fused_gram_schmidt_matches_the_reference():

@@ -63,11 +63,17 @@ class AdaptiveStore(sglang_states.StateStore):
     def __init__(self, pool: torch.Tensor, key_heads: int, value_dim: int, rule: str):
         super().__init__(pool, key_heads)
         self.value_dim, self.rule = value_dim, rule
+        repairs = adaptive.AdaptiveState(pool.shape[-1], rule, pool.dtype).repairs_in_turn
+        self.turn = torch.zeros(1, dtype=torch.int32, device=pool.device) if repairs else None
+
+    def before_decode(self):
+        if self.turn is not None:
+            self.turn += 1
 
     def decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out):
         states = self.pool[layer]
         if self.rule != "svd":
-            kernels.step(mixed, a, b, A_log, dt_bias, states, slots, out, self.key_heads, self.rule)
+            kernels.step(mixed, a, b, A_log, dt_bias, states, slots, out, self.key_heads, self.rule, self.turn)
             return
 
         # The svd rule calls a solver, so it runs as separate PyTorch operations.
