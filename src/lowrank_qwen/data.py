@@ -167,6 +167,27 @@ def same_number(extracted: str, answer: str) -> bool:
         return False
 
 
+def extract_boxed(reply: str) -> str | None:
+    """The content of the last \\boxed{}, which may contain braces itself."""
+    start = reply.rfind(r"\boxed{")
+    if start < 0:
+        return None
+    start += len(r"\boxed{")
+    depth = 1
+    for end in range(start, len(reply)):
+        depth += {"{": 1, "}": -1}.get(reply[end], 0)
+        if depth == 0:
+            return reply[start:end].strip() or None
+    return None
+
+
+def same_formula(extracted: str, answer: str) -> bool:
+    """Whether two LaTeX answers have the same value, such as 7/\\sqrt{3} and \\frac{7}{3}\\sqrt{3}."""
+    from math_verify import parse, verify
+
+    return bool(verify(*(parse(rf"\boxed{{{formula}}}") for formula in (answer, extracted))))
+
+
 def extract_choice(reply: str) -> str | None:
     found = re.search(r"\b([ABCD])\b", reply)
     return found.group(1) if found else None
@@ -210,6 +231,32 @@ def _aime(limit: int) -> Benchmark:
     return Benchmark(problems, True, 16384, extract_number, same_number)
 
 
+HMMT_FILE = Path("artifacts/benchmarks/hmmt_feb_2026.parquet")
+HMMT_SAMPLES = 4
+
+
+def _hmmt(limit: int) -> Benchmark:
+    """HMMT February 2026 like in the ReBasis paper (arXiv 2612.27979): four samples of each of the 33 problems.
+
+    The id is `<problem>/<sample>`. Fetch the file once with
+    curl -L --create-dirs -o artifacts/benchmarks/hmmt_feb_2026.parquet \\
+      https://huggingface.co/datasets/MathArena/hmmt_feb_2026/resolve/main/data/train-00000-of-00001.parquet
+    """
+    import pyarrow.parquet
+
+    rows = pyarrow.parquet.read_table(HMMT_FILE).to_pylist()[:limit]
+    problems = [
+        Problem(
+            f"{row['problem_idx']}/{sample}",
+            f"{row['problem']}\n\nPlease reason step by step, and put your final answer within \\boxed{{}}.",
+            row["answer"],
+        )
+        for row in rows
+        for sample in range(HMMT_SAMPLES)
+    ]
+    return Benchmark(problems, True, 81920, extract_boxed, same_formula)
+
+
 BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
     # 1319 test problems; the reply itself contains the step-by-step solution.
     "gsm8k": lambda limit: _gsm8k(limit, thinking=False),
@@ -219,6 +266,8 @@ BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
     "mmlu": _mmlu,
     # AIME 2022-2024, newest first; long reasoning chains.
     "aime": _aime,
+    # 33 competition problems, four samples each; very long reasoning chains.
+    "hmmt": _hmmt,
 }
 
 

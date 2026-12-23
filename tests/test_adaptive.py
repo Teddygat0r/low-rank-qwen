@@ -90,6 +90,32 @@ def test_svd_rule_is_the_best_low_rank_fit_after_every_token():
     assert torch.allclose(adaptive.expand(left, right).float(), expected_state, atol=1e-4)
 
 
+def test_rebasis_rule_is_nearly_the_best_low_rank_fit():
+    """Its paper reports 1.04 times the readout error of exact truncation, on random keys (at rank 15)."""
+    inputs = random_inputs(tokens=120)
+    exact, _ = run_dense(inputs)
+    errors = {rule: (run_factored(inputs, rank=5, rule=rule)[0].float() - exact).norm() for rule in ("svd", "rebasis")}
+    assert errors["rebasis"] < 1.05 * errors["svd"]
+
+
+def test_rebasis_rule_keeps_its_basis_orthonormal():
+    _, _, right = run_factored(random_inputs(tokens=60), rank=6, rule="rebasis")
+    assert_orthonormal_or_empty(right, tolerance=1e-9)
+
+
+@pytest.mark.parametrize("rule", RULES)
+@pytest.mark.parametrize("scale", [0.0, 1e-25, 1e-12, 1e12])
+def test_extremely_small_and_large_states_in_float32(rule, scale):
+    """Heads that have forgotten everything, or that hardly write, hold states of any size."""
+    query, key, value, g, beta = (x.float() for x in random_inputs(tokens=20))
+    query, key = l2norm(query) * KEY_DIM**-0.5, l2norm(key)
+    left, right = adaptive.empty((HEADS,), VALUE_DIM, KEY_DIM, 4)
+    for t in range(20):
+        _, left, right = adaptive.step(left, right, query[t], key[t], scale * value[t], g[t].exp(), beta[t], rule)
+        assert left.isfinite().all() and left.abs().max() <= 100 * scale
+        assert_orthonormal_or_empty(right, tolerance=1e-4)
+
+
 def test_greedy_rule_drops_the_weakest_of_the_stored_and_the_new_direction():
     inputs = random_inputs(tokens=41)
     _, left, right = run_factored([x[:40] for x in inputs], rank=5, rule="greedy")

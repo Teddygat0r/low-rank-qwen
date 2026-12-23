@@ -3,9 +3,11 @@ import pytest
 from lowrank_qwen.data import (
     Benchmark,
     ChatTurn,
+    extract_boxed,
     extract_choice,
     extract_number,
     memory_chats,
+    same_formula,
     same_number,
     visible_reply,
 )
@@ -67,3 +69,34 @@ def test_chat_replies_are_graded_by_kind():
     assert not recall.grade("48210") and not recall.grade("4812") and not recall.grade("")
     math = ChatTurn("math", "", "18", 1536)
     assert math.grade("3 * 6 = 18\nFinal answer: 18") and not math.grade("Final answer: 6")
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        (r"So $\boxed{\frac{7}{2}}$.", r"\frac{7}{2}"),
+        (r"First \boxed{1}, but really \boxed{(3+\sqrt{6})^{-1/3}}", r"(3+\sqrt{6})^{-1/3}"),
+        ("The answer is 18.", None),
+        (r"cut off \boxed{\frac{7}{", None),
+        (r"\boxed{}", None),
+    ],
+)
+def test_extract_boxed(reply, expected):
+    assert extract_boxed(reply) == expected
+
+
+@pytest.mark.parametrize(
+    "extracted, answer, same",
+    [
+        (r"\frac{7}{\sqrt{3}}", r"\frac{7}{3}\sqrt{3}", True),
+        (r"\frac{1}{\sqrt[3]{3+\sqrt{6}}}", r"(3+\sqrt{6})^{-1/3}", True),
+        (r"\frac{100(2^{100}-1)}{2^{101}-1}", r"50(1 - \frac{1}{2^{101} - 1})", True),
+        ("50", r"50(1 - \frac{1}{2^{101} - 1})", False),
+        ("74", r"74^\circ", True),
+        ("20,460", "20460", True),
+        ("3^{2024}", "3^{2025}", False),
+        (r"\text{no such line}", "18", False),
+    ],
+)
+def test_same_formula(extracted, answer, same):
+    assert same_formula(extracted, answer) == same

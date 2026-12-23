@@ -14,13 +14,14 @@ Configurations are named as in `lowrank_qwen.hf_reference.configure`.
 
 import argparse
 import json
+import os
 import urllib.request
 
 import torch
 
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.data import BENCHMARKS
-from lowrank_qwen.hf_reference import compress_cached_states, configure, load_model
+from lowrank_qwen.hf_reference import MODEL_NAME, compress_cached_states, configure, load_model
 
 
 def server_continuation(port: int, input_ids: list[int], max_new_tokens: int) -> tuple[list[int], list[float]]:
@@ -75,7 +76,7 @@ def main() -> None:
     if other == args.served:
         parser.error("--other must differ from --served")
 
-    model, tokenizer = load_model()
+    model, tokenizer = load_model(os.environ.get("MODEL", MODEL_NAME))
     totals = {name: {"agree": 0.0, "gap": 0.0} for name in (args.served, other)}
     num_tokens = 0
     for problem in BENCHMARKS["gsm8k"](args.prompts).problems:
