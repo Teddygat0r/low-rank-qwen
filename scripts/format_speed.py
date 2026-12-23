@@ -34,13 +34,14 @@ class Ours(StateStore):
 
 def make_store(name: str, spectra: Spectra, batch: int) -> StateStore:
     _, layers, heads, _ = spectra.singular_values.shape
+    dtype = torch.bfloat16 if name.endswith(" bf16") else torch.float32
     if name.startswith("ours"):
-        rank = int(name.rpartition(" ")[2])
+        rank = int(name.removesuffix(" bf16").rpartition(" ")[2])
         states = torch.randn(1, batch, heads, DIM, DIM, device="cuda")
         slots = torch.cat(adaptive.factor(states, rank, orthonormal=adaptive_kernels.gram_schmidt), dim=-2)
-        return Ours(slots.repeat(layers, 1, 1, 1, 1), KEY_HEADS)
+        return Ours(slots.to(dtype).repeat(layers, 1, 1, 1, 1), KEY_HEADS)
 
-    pool = torch.randn(layers, batch, heads, DIM, DIM, device="cuda") * 1e-2
+    pool = torch.randn(layers, batch, heads, DIM, DIM, device="cuda", dtype=dtype) * 1e-2
     if name == "SinkState":
         store = SinkStateStore(pool, KEY_HEADS)
         ranks = relative_ranks(spectra, store.epsilon)
@@ -96,7 +97,10 @@ def main() -> None:
     parser.add_argument(
         "--formats",
         nargs="+",
-        default=["dense", "ours, rank 16", "ours, rank 8", "SinkState", "FastRebase", "LeapQuant"],
+        default=[
+            *("dense", "ours, rank 16", "ours, rank 8", "SinkState", "FastRebase", "LeapQuant"),
+            *("dense bf16", "ours, rank 16 bf16", "ours, rank 8 bf16"),
+        ],
     )
     args = parser.parse_args()
 

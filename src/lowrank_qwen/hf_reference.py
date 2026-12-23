@@ -106,6 +106,7 @@ def _factored_rule(config: AdaptiveState):
             output, left, right = adaptive.step(
                 left, right, query[:, t], key[:, t], value[:, t], decay[:, t], beta[:, t], config.rule
             )
+            left, right = (adaptive.round_factors(x, config.dtype) for x in (left, right))
             outputs.append(output)
         return torch.stack(outputs, dim=1).to(output_dtype), (left, right) if output_final_state else None
 
@@ -167,7 +168,7 @@ def set_periodic_truncation(model: torch.nn.Module, rank: int, period: int) -> N
 def configure(model: torch.nn.Module, configuration: str) -> None:
     """Put the reference model into a configuration given by name.
 
-    `dense` is the stock model, `adaptive-r<rank>-<rule>` is `set_adaptive_state`,
+    `dense` is the stock model, `adaptive-r<rank>-<rule>[-bf16]` is `set_adaptive_state`,
     `periodic-r<rank>-n<period>` is `set_periodic_truncation`, and anything else is the path
     of a basis file for `set_state_basis`.
     """

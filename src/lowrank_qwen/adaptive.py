@@ -21,6 +21,8 @@ Invariant: the columns of `right` are orthonormal, or zero where a slot is empty
 matching `left` column is zero too). That makes the energy of the state the sum of the
 squared entries of `left`, which is what all rules rank directions by.
 
+Between tokens the factors may be stored in bfloat16, half the size of float32 (`round_factors`).
+
 Pure PyTorch on tensors with any leading dimensions; used by the PyTorch reference
 (`hf_reference`) and by the SGLang plug-in (`sglang_adaptive`).
 """
@@ -34,39 +36,45 @@ import re
 import torch
 
 
-def negligible(x: torch.Tensor) -> float:
+def negligible(dtype: torch.dtype) -> float:
     """Share of the strongest direction's energy below which a direction counts as empty.
 
-    It is the rounding precision of a Gram matrix in the dtype of `x` (about 1e-6 in float32),
-    so nothing measurable is lost.
+    It is the rounding precision of a Gram matrix in `dtype` (about 1e-6 in float32), so nothing
+    measurable is lost.
     """
-    return 10 * torch.finfo(x.dtype).eps
+    return 10 * torch.finfo(dtype).eps
 
 
 @dataclasses.dataclass(frozen=True)
 class AdaptiveState:
-    """A per-request low-rank state configuration, named like `adaptive-r16-greedy`."""
+    """A per-request low-rank state configuration, named like `adaptive-r16-greedy`.
+
+    `adaptive-r16-greedy-bf16` stores the factors in bfloat16.
+    """
 
     rank: int
     rule: str
+    dtype: torch.dtype = torch.float32
 
     def __post_init__(self):
         if self.rule not in RULES:
             raise ValueError(f"unknown rule {self.rule!r}, expected one of {sorted(RULES)}")
+        if self.rule == "svd" and self.dtype != torch.float32:
+            raise ValueError("the svd rule never repairs its basis, which bfloat16 rounding would wear out")
 
     @classmethod
     def parse(cls, name: str) -> AdaptiveState | None:
         """The configuration called `name`, or None if `name` is not an adaptive configuration."""
-        match = re.fullmatch(r"adaptive-r(\d+)-(\w+)", name)
-        return cls(int(match[1]), match[2]) if match else None
+        match = re.fullmatch(r"adaptive-r(\d+)-(\w+)(-bf16)?", name)
+        return cls(int(match[1]), match[2], torch.bfloat16 if match[3] else torch.float32) if match else None
 
     @property
     def name(self) -> str:
-        return f"adaptive-r{self.rank}-{self.rule}"
+        return f"adaptive-r{self.rank}-{self.rule}" + ("-bf16" if self.dtype == torch.bfloat16 else "")
 
     def state_bytes(self, layers: int, heads: int, value_dim: int, key_dim: int) -> int:
-        """Bytes of float32 recurrent state per request: both factors of every head."""
-        return layers * heads * (value_dim + key_dim) * self.rank * 4
+        """Bytes of recurrent state per request: both factors of every head."""
+        return layers * heads * (value_dim + key_dim) * self.rank * self.dtype.itemsize
 
 
 def empty(batch_shape: tuple[int, ...], value_dim: int, key_dim: int, rank: int, device=None):
@@ -75,6 +83,25 @@ def empty(batch_shape: tuple[int, ...], value_dim: int, key_dim: int, rank: int,
         torch.zeros(*batch_shape, value_dim, rank, device=device),
         torch.zeros(*batch_shape, key_dim, rank, device=device),
     )
+
+
+def round_factors(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Float32 `x` as it reads back after being stored in `dtype`.
+
+    bfloat16 keeps 8 significant bits, and the factors are stored again after every token.
+    Rounding to the nearest value would undo every change below 0.2 to 0.4% of an entry, always:
+    a head that forgets 0.1% per token would never forget at all, and a quarter of Qwen3.5's
+    heads are that slow. So each entry goes up or down at random, with the odds that make the
+    stored value right on average.
+    """
+    if dtype == torch.float32:
+        return x
+    assert dtype == torch.bfloat16, dtype
+    # bfloat16 is the upper half of a float32. Adding a random lower half carries over into the
+    # upper one with a probability equal to the part that is cut off.
+    bits = x.contiguous().view(torch.int32)
+    noise = torch.randint_like(bits, 2**16)
+    return ((bits + noise) & ~0xFFFF).view(torch.float32)
 
 
 def expand(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
@@ -101,7 +128,7 @@ def _orthonormal(columns: torch.Tensor) -> torch.Tensor:
         for _ in range(2):  # the second pass removes what rounding left behind
             column = column - (basis @ (basis.mT @ column[..., None]))[..., 0]
         length = column.norm(dim=-1, keepdim=True)
-        fresh = length > negligible(columns) ** 0.5 * original_length
+        fresh = length > negligible(columns.dtype) ** 0.5 * original_length
         basis[..., j] = torch.where(fresh, column / length.clamp_min(1e-30), 0.0)
     return basis
 
@@ -140,7 +167,7 @@ def _drop_weakest_direction(left, right, new_left, new_right):
     rank = left.shape[-1] - 1
     # An empty direction may be any mix of empty slots and unused basis vectors; zeroing it
     # keeps the remaining columns of `right` orthonormal.
-    directions = directions[..., :rank] * (energy[..., :rank] > energy[..., :1] * negligible(left))[..., None, :]
+    directions = directions[..., :rank] * (energy[..., :rank] > energy[..., :1] * negligible(left.dtype))[..., None, :]
     return left @ directions, right @ directions
 
 
@@ -153,44 +180,78 @@ def _replace_weakest_column(left, right, new_left, new_right):
     return torch.where(swap, new_left[..., None], left), torch.where(swap, new_right[..., None], right)
 
 
-def _rotate_pairs(left, right):
-    """One round of one-sided Jacobi rotations on disjoint pairs of columns.
+def _swap_pairs(x: torch.Tensor) -> torch.Tensor:
+    """Every column in the place of its partner. Columns 0 and 1 are a pair, 2 and 3, and so on.
 
-    Column `i` is paired with column `rank - 1 - i`. Each pair of `left` columns is rotated
-    until the two are orthogonal, and `right` gets the same rotation, so neither the state
-    nor the invariant changes. Rounds over changing pairs converge to `left` holding the
-    state's singular directions scaled by their singular values (the Jacobi SVD method).
+    The last of an odd number of columns is its own partner.
     """
-    half = left.shape[-1] // 2
+    columns = x.shape[-1]
+    return x[..., [i ^ 1 if i ^ 1 < columns else i for i in range(columns)]]
 
-    def pairs(x):  # the first columns, and their partners counted from the other end
-        return x[..., :half], x[..., x.shape[-1] - half :].flip(-1)
 
-    first, second = pairs(left)
-    overlap = (first * second).sum(-2)
+def _pair_overlap(x: torch.Tensor) -> torch.Tensor:
+    """The dot product of every column with its partner, `[..., columns]`; 0 for one without a partner."""
+    overlap = (x * _swap_pairs(x)).sum(-2)
+    if x.shape[-1] % 2:
+        overlap[..., -1] = 0
+    return overlap
+
+
+def _repair_pairs(left, right):
+    """Bring the columns of `right` back to unit length and at right angles, pair by pair; the state stays.
+
+    Rotations preserve whatever errors `right` has, so rounding errors would add up over a long
+    text, and a basis that is not orthonormal makes the next errors larger still. The pairs are
+    those of `_rotate_pairs`, so every two columns meet again within `rank - 1` tokens. One
+    Newton step is enough for the errors of so few tokens: `right` is multiplied by
+    `(3 - G) / 2` and `left` by `(1 + G) / 2`, where `G` is the pair's Gram matrix. The two
+    factors cancel up to the square of the error.
+    """
+    size = right.square().sum(-2, keepdim=True)
+    size = torch.where(size > 0, size, 1.0)  # empty columns stay empty
+    half_overlap = _pair_overlap(right)[..., None, :] / 2
+    return (
+        left * ((1 + size) / 2) + _swap_pairs(left) * half_overlap,
+        right * ((3 - size) / 2) - _swap_pairs(right) * half_overlap,
+    )
+
+
+def _rotate_pairs(left, right):
+    """One round of one-sided Jacobi rotations on disjoint pairs of columns (see `_swap_pairs`).
+
+    Each pair of `left` columns is rotated until the two are orthogonal, and `right` gets the
+    same rotation, so neither the state nor the invariant changes. Rounds over changing pairs
+    converge to `left` holding the state's singular directions scaled by their singular values
+    (the Jacobi SVD method).
+    """
+    energy, overlap = left.square().sum(-2), _pair_overlap(left)
+    first = torch.arange(left.shape[-1], device=left.device) % 2 == 0
     # Tangent of the angle that diagonalises [[|first|^2, overlap], [overlap, |second|^2]].
-    slope = ((second * second).sum(-2) - (first * first).sum(-2)) / (2 * overlap)
+    gap = _swap_pairs(energy) - energy
+    slope = torch.where(first, gap, -gap) / (2 * overlap)
     tangent = torch.where(slope >= 0, 1.0, -1.0) / (slope.abs() + (1 + slope * slope).sqrt())
     tangent = torch.where(overlap != 0, tangent, 0.0)
     cosine = (1 + tangent * tangent).rsqrt()[..., None, :]
-    sine = cosine * tangent[..., None, :]
+    sine = cosine * torch.where(first, -tangent, tangent)[..., None, :]
+    return cosine * left + sine * _swap_pairs(left), cosine * right + sine * _swap_pairs(right)
 
-    def rotate(x):
-        first, second = pairs(x)
-        middle = x[..., half : x.shape[-1] - half]  # the unpaired column of an odd rank
-        return torch.cat([cosine * first - sine * second, middle, (sine * first + cosine * second).flip(-1)], dim=-1)
 
-    return rotate(left), rotate(right)
+@functools.cache
+def _next_round(rank: int) -> list[int]:
+    """Where each column comes from when the pairs change: after `rank - 1` rounds all columns have met.
+
+    The usual round-robin: players sit on a circle, the first stays, the others move on by one
+    seat, and seat `i` plays seat `rank - 1 - i`. Here opposite seats are neighbouring columns.
+    """
+    seats = [seat for i in range(rank // 2) for seat in (i, rank - 1 - i)] + [rank // 2] * (rank % 2)
+    return [seats.index({0: 0, 1: rank - 1}.get(seat, seat - 1)) for seat in seats]
 
 
 def _rotate_then_replace(left, right, new_left, new_right):
-    left, right = _replace_weakest_column(*_rotate_pairs(left, right), new_left, new_right)
-
-    def advance(x):  # the first column stays, the others move on by one
-        return torch.cat([x[..., :1], x[..., -1:], x[..., 1:-1]], dim=-1)
-
-    # A round-robin schedule: over `rank - 1` tokens every column meets every other one.
-    return advance(left), advance(right)
+    left, right = _rotate_pairs(*_repair_pairs(left, right))
+    left, right = _replace_weakest_column(left, right, new_left, new_right)
+    source = _next_round(left.shape[-1])
+    return left[..., source], right[..., source]
 
 
 RULES = {"svd": _drop_weakest_direction, "greedy": _replace_weakest_column, "rotate": _rotate_then_replace}
@@ -213,14 +274,19 @@ def step(left, right, query, key, value, decay, beta, rule: str):
     write = beta[..., None] * (value - (left @ coordinates)[..., 0])
     output = (left @ (right.mT @ query[..., None]))[..., 0] + write * (key * query).sum(-1, keepdim=True)
 
-    # The part of the key inside the basis is written into the existing columns ...
-    left = left + write[..., None] * coordinates.mT
-    # ... and the part outside becomes one new direction.
-    outside = key - (right @ coordinates)[..., 0]
+    # Split the key into a part inside the basis and a part outside. Most keys lie almost inside,
+    # so the part outside is a small difference of large numbers. Scaled up to unit length it
+    # would carry their rounding errors into the basis; splitting it once more removes them.
+    outside = key[..., None] - right @ coordinates
+    correction = right.mT @ outside
+    outside = (outside - right @ correction)[..., 0]
+    # The part inside is written into the existing columns, the part outside becomes one new direction.
+    left = left + write[..., None] * (coordinates + correction).mT
     length = outside.norm(dim=-1, keepdim=True)
-    # A key that lies (numerically) inside the basis adds no direction; its leftover is
-    # rounding noise and must not be normalised into a basis vector.
-    fresh = length > negligible(key) ** 0.5
+    # The columns are never perfectly at right angles, least of all in bfloat16. The new direction
+    # inherits their error times `|correction| / length`. Above 1 that would let the error grow from
+    # token to token until the state breaks, so a key that adds too little adds no direction.
+    fresh = length > 2 * correction.norm(dim=-2)
     new_left = torch.where(fresh, write * length, 0.0)
     new_right = torch.where(fresh, outside / length.clamp_min(1e-30), 0.0)
     return output, *RULES[rule](left, right, new_left, new_right)

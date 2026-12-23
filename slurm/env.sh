@@ -8,7 +8,8 @@ export HF_HUB_OFFLINE=1             # the model and datasets are already in the 
 export PATH="$PWD/${VENV:-.venv}/bin:$PATH"  # SGLang compiles a few kernels at startup with the venv's ninja
 
 # start_server CONFIG: serve $MODEL (default Qwen3.5-4B) with SGLang on this job's GPU and wait
-# until it answers. CONFIG is `dense` (stock SGLang), `adaptive-r<rank>-<rule>` (per-request
+# until it answers. CONFIG is `dense` (stock SGLang; `dense-bf16` with states
+# in bfloat16 instead of float32), `adaptive-r<rank>-<rule>[-bf16]` (per-request
 # low-rank factors), a published method (`record-spectra` only records dense states; see
 # sglang_baselines/plugin.py), or the name of a basis in artifacts/bases/ (one fixed basis).
 # Extra server flags go in $SGLANG_ARGS. Sets $PORT and stops the server when the job script exits. Fails if a
@@ -17,6 +18,7 @@ start_server() {
     local config=$1
     case "$config" in
     dense) ;;
+    dense-bf16) SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16" ;;
     adaptive-*)
         export SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_adaptive
         export LOWRANK_QWEN_ADAPTIVE="$config"
@@ -51,7 +53,7 @@ start_server() {
         sleep 5
     done
 
-    if [ "$config" != dense ] && ! grep -q "Gated DeltaNet .* active" "$log"; then
+    if [[ "$config" != dense* ]] && ! grep -q "Gated DeltaNet .* active" "$log"; then
         echo "the server came up without the low-rank state; see the import warning in its log" >&2
         exit 1
     fi

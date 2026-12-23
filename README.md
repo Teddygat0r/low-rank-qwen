@@ -20,7 +20,7 @@ work without the paper's extra machinery?
 
 ## Short answer
 
-All numbers are from 2026-12-21 and 2026-12-22: GSM8K = first 1000 test problems, MMLU = 500
+All numbers are from 2026-12-21 to 2026-12-23: GSM8K = first 1000 test problems, MMLU = 500
 random test questions, one H200 per run.
 
 **A fixed basis does not get this model to rank 16. A basis that follows each request does,
@@ -29,13 +29,17 @@ and it needs no SVD while decoding.**
 | state | per request | GSM8K | GSM8K, reasoning mode | decode speed at batch 256 |
 |---|---:|---:|---:|---:|
 | dense | 48 MiB | 92.2% | 81.7% | 1.00x |
+| dense, bf16 | 24 MiB | 92.0% | 77.9% | 1.22x |
 | fixed basis, rank 32 | 12 MiB | 84.2% | 56.8% | 1.32x |
 | fixed basis, rank 16 | 6 MiB | 73.6% | 23.4% | 1.45x |
 | per-request, rank 16 | 12 MiB | 92.9% | 85.7% | 1.43x |
 | per-request, rank 8 | 6 MiB | 91.6% | 84.8% | 1.67x |
+| per-request, rank 16, bf16 | 6 MiB | 92.5% | 84.7% | 1.54x |
+| per-request, rank 8, bf16 | 3 MiB | 91.5% | 85.3% | 1.68x |
 
-(Per-request rows use the `rotate` rule. Reasoning mode samples its tokens; these are the
-first of two runs each, see [Per-request low-rank state](#per-request-low-rank-state).)
+(Per-request rows use the `rotate` rule; states are float32 unless marked bf16. Reasoning mode
+samples its tokens; these are the first of two runs each, and single runs for bf16, see
+[Per-request low-rank state](#per-request-low-rank-state).)
 
 Per-request state (our follow-up):
 
@@ -49,9 +53,14 @@ Per-request state (our follow-up):
 - **It holds up in long chats.** Over 49 turns and 10,000 to 14,000 tokens, rank 16 matches
   dense if the server re-reads the chat every turn, and loses about 1 point if the compressed
   state itself is kept between turns. A fixed rank-16 basis loses 30 points on the math.
-- **In the same server, on Qwen3.5-4B, 27B and 35B-A3B, rank 16 is as fast as LeapQuant and
-  rank 8 is faster**, with a smaller state. Both beat our rebuilds of SinkState and FastRebase,
-  which released no code: [comparison](#compared-with-sinkstate-fastrebase-and-leapquant).
+- **The factors can be stored in bfloat16**, which halves the state again (16x at rank 8) without
+  a measurable loss. It needs a repair step, or the state can break down on long texts:
+  [details](#storing-the-factors-in-bfloat16).
+- **In the same server, on Qwen3.5-4B, 27B and 35B-A3B, the bf16 states are faster than LeapQuant**
+  (rank 16 by 3 to 10%, rank 8 by 8 to 20%) and smaller. Both beat our rebuilds of SinkState and
+  FastRebase, which released no code: [comparison](#compared-with-sinkstate-fastrebase-and-leapquant).
+- **The idea is not new.** ReBasis ([arXiv 2612.27979](https://arxiv.org/abs/2612.27979), December
+  2026) also keeps a fixed-rank basis per request and updates it on every token.
 - **One compression per prompt remains**, at the end of prefill. It is a short Gram-Schmidt
   iteration over all layers in one call and takes 0.3 ms for a single prompt.
 
@@ -417,7 +426,60 @@ each made of twelve unrelated chats, low-rank from the first token on, by eighth
 The drift goes up and down with the text (every state has its peak in the same place) and ends
 about where it began.
 
-**Limits**
+### Storing the factors in bfloat16
+
+`adaptive-r16-rotate-bf16` stores both factors in bfloat16 (8 bits of precision instead of 24) and
+still computes in float32. That halves the state and the memory traffic. Two things are needed.
+
+**Random rounding.** 21 to 25% of the heads forget less than 0.2% per token, which is less than half a
+bfloat16 step, so rounding to the nearest number can cancel it. The factors are rounded up or down
+at random instead, so that they are right on average. On our texts nearest rounding did as well.
+
+**A basis that stays orthonormal.** The rules assume that the columns of `R` have length 1 and are at
+right angles. Before 2026-12-23 nothing enforced that, and errors piled up: after 1,024 tokens some
+squared column lengths were off by 40 in float32 and by 500 in bfloat16. In float32 this did not
+change the results; in bfloat16 it ended in NaN on long texts. The step now does three things:
+
+- It removes the part of the key that lies inside the basis *twice*, since the first pass leaves
+  rounding errors that are large next to a small remainder.
+- It repairs each pair of columns just before rotating it (one Newton step towards orthonormal
+  columns, with the opposite change to `L`, so that the state stays the same).
+- It accepts a new direction only if the remainder is at least twice as long as what the second pass
+  removed. A new column inherits the basis error times (second correction / remainder). When that
+  factor stays above 1, the error feeds itself: in one recorded case it went from 0.03 to a complete
+  breakdown in 12 tokens.
+
+The last rule is the one that matters most. The recorded case, continued with 256 different random
+roundings, and the drift test of 16 texts x 8192 tokens:
+
+| when a new direction is accepted | recorded case: broken | drift test, rank 16 bf16 |
+|---|---:|---:|
+| remainder longer than 0.016 (a fixed limit for bfloat16) | 112 of 256 | NaN |
+| **remainder at least 2x the second correction (used)** | 0 of 256 | 0.105 (float32: 0.105) |
+
+With the final rule none of the 12,288 rank-16 states of that test broke, in two runs with different
+rounding; their largest basis error (an entry of `R^T R` against the identity) was 0.029.
+
+| Qwen3.5-4B | per request | GSM8K | reasoning mode | drift | math, resend / carry | recall, resend / carry |
+|---|---:|---:|---:|---:|---:|---:|
+| dense, bf16 | 24 MiB | 92.0% | 77.9% | | 93.1% / 93.4% | 98.8% / 98.8% |
+| rank 16, float32 | 12 MiB | 92.9% | 85.0% | 0.105 | 93.0% / 92.8% | 98.6% / 98.2% |
+| rank 16, bf16 | 6 MiB | 92.5% | 84.7% | 0.105 | 93.3% / 92.8% | 98.8% / 98.0% |
+| rank 8, float32 | 6 MiB | 91.7% | 85.1% | 0.169 | 92.1% / 91.5% | 98.7% / 96.0% |
+| rank 8, bf16 | 3 MiB | 91.5% | 85.3% | 0.169 | 92.1% / 91.5% | 98.9% / 96.4% |
+
+(One run each; chats with 256 codes; all rows include the repair. The tables above this section
+were measured before it and agree within noise.)
+
+- **bfloat16 costs no measurable accuracy** next to float32 at the same rank.
+- **It is mostly a memory gain.** The server is 3 to 6% faster at rank 16 and under 1% faster at rank
+  8 (three models, batch 256). Halving the traffic does not halve the time, because arithmetic and
+  exchanges between GPU threads now take longer than memory: rank 16 needs 1.9 ms per step on the
+  4B where the traffic alone needs 0.8 ms.
+- The acceptance rule costs the rank-8 bf16 kernel 11% (2.69 to 2.99 ms on the 27B, about 1% of a
+  whole step) and the other kernels nothing measurable. We did not find out why.
+
+### Limits
 
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
@@ -444,7 +506,15 @@ about where it began.
 
 ## Compared with SinkState, FastRebase and LeapQuant
 
-Three recent papers shrink the same states. All run here in the same SGLang server through the
+The closest work is **ReBasis** ([arXiv 2612.27979](https://arxiv.org/abs/2612.27979)), which we found
+after building ours: it also tracks a fixed-rank basis per request on every token, in one fused
+kernel. It drops the weakest direction almost exactly (three inverse iterations and a reflection),
+where `rotate` does one cheap round of rotations. It keeps float32 factors, does not discuss errors of
+the basis, and names low rank plus quantisation as future work. It released no code that we know
+of and is **not part of this comparison**; it reports up to 1.61x on Qwen3.5-4B at batch 256 (rank 15,
+in vLLM on an RTX PRO 6000).
+
+Three other recent papers shrink the same states. All run here in the same SGLang server through the
 same wiring (`src/lowrank_qwen/sglang_states.py`), so only the state format differs:
 
 - **SinkState** ([arXiv 2611.14246](https://arxiv.org/abs/2611.14246)): low rank per request, with
@@ -464,22 +534,31 @@ Decode tokens per second at batch 256 on one H200, and GSM8K (1,000 problems, ab
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **state** | **MiB** | **tokens/s** | **GSM8K** | **MiB** | **tokens/s** | **GSM8K** | **MiB** | **tokens/s** | **GSM8K** |
 | dense | 48 | 19654 | 92.3% | 144 | 5530 | 95.4% | 60 | 9032 | 96.0% |
+| dense, bf16 | 24 | 24072 (1.22x) | 92.0% | 72 | 6448 (1.17x) | 95.4% | 30 | 10197 (1.13x) | 95.5% |
 | SinkState (rebuilt) | 25 | 22514 (1.15x) | 92.5% | 93 | 6016 (1.09x) | 95.7% | 22 | 10182 (1.13x) | 95.5% |
 | FastRebase (rebuilt) | 29 | 22507 (1.15x) | 92.5% | 100 | 6110 (1.10x) | 95.6% | 29 | 9985 (1.11x) | 95.6% |
 | LeapQuant | 20 | 27519 (1.40x) | 92.3% | 61 | 7243 (1.31x) | 96.1% | 25 | 10988 (1.22x) | 96.6% |
-| ours, rank 16 `rotate` | 12 | 28140 (1.43x) | 92.8% | 36 | 7258 (1.31x) | 94.9% | 15 | 11135 (1.23x) | 95.5% |
-| ours, rank 8 `rotate` | 6 | 32919 (1.67x) | 92.1% | 18 | 7991 (1.45x) | 95.9% | 7.5 | 11680 (1.29x) | 95.3% |
+| ours, rank 16 `rotate` | 12 | 28510 (1.45x) | 92.9% | 36 | 7241 (1.31x) | 96.0% | 15 | 10950 (1.21x) | 96.2% |
+| ours, rank 8 `rotate` | 6 | 32763 (1.67x) | 91.7% | 18 | 8155 (1.47x) | 95.5% | 7.5 | 11795 (1.31x) | 95.3% |
+| ours, rank 16 `rotate`, bf16 | 6 | 30212 (1.54x) | 92.5% | 18 | 7577 (1.37x) | 95.7% | 7.5 | 11323 (1.25x) | 95.6% |
+| ours, rank 8 `rotate`, bf16 | 3 | 33053 (1.68x) | 91.5% | 9 | 8179 (1.48x) | 95.1% | 3.8 | 11849 (1.31x) | 95.3% |
 
 (MiB per request counts buffers and assumes storage without gaps, at the ranks states have at the
 end of a prompt.) With reasoning mode on, about 2,100 tokens per answer, Qwen3.5-4B scores 80.8%
-dense, 83.3% SinkState, 83.1% FastRebase, 80.9% LeapQuant, 85.6% rank 16 and 84.3% rank 8 (one
-run each, ±1.2 points, 13 to 19% of the answers cut off by the token limit).
+dense, 77.9% dense bf16, 83.3% SinkState, 83.1% FastRebase, 80.9% LeapQuant, 85.0% rank 16, 85.1%
+rank 8, 84.7% rank 16 bf16 and 85.3% rank 8 bf16 (one run each, about ±1.2 points, 13 to 21% of the
+answers cut off by the token limit).
 
 - **Accuracy does not separate the methods** on these tests; none is measurably worse than dense.
-- **Rank 16 and LeapQuant tie on speed; rank 8 is 5 to 20% faster than both** and has the
-  smallest state. LeapQuant has the more cautious format: it keeps every direction.
+- **In bf16, rank 16 is 3 to 10% faster than LeapQuant and rank 8 is 8 to 20% faster**, with 3 to 7
+  times less state. In float32 rank 16 ties with it. LeapQuant has the more cautious format: it
+  keeps every direction.
+- **Dense bf16 is the baseline to beat.** It is one server flag and already gives 1.13x to 1.22x.
+  Next to it, rank 16 bf16 gives 1.26x / 1.18x / 1.11x on 4B / 27B / 35B-A3B and rank 8 bf16 1.37x /
+  1.27x / 1.16x.
 - **Larger models gain less**, although their states are larger: the rest of the model grows
-  even more. State work is about half of a 4B step, 40% on the 27B and 30% on the 35B-A3B.
+  even more. State work is about half of a 4B step, 40% on the 27B and 30% on the 35B-A3B, so even
+  states that cost nothing would give only about 2.0x / 1.7x / 1.4x.
 
 The state work alone, per decode step at batch 256 (`scripts/format_speed.py`), next to the
 memory traffic it cannot go below (`scripts/roofline.py`):
@@ -487,20 +566,25 @@ memory traffic it cannot go below (`scripts/roofline.py`):
 | | 4B | bound | 27B | bound | 35B-A3B | bound |
 |---|---:|---:|---:|---:|---:|---:|
 | dense | 6.5 ms | 6.0 | 19.2 ms | 18.1 | 8.1 ms | 7.5 |
+| dense, bf16 | 4.0 ms | 3.0 | 11.9 ms | 9.1 | 5.1 ms | 3.8 |
 | SinkState (rebuilt) | 4.1 ms | 1.8 | 12.2 ms | 6.6 | 4.6 ms | 1.5 |
 | - of which clean-up | 2.2 ms | 0.4 | 5.9 ms | 1.3 | 2.8 ms | 0.3 |
 | FastRebase (rebuilt) | 4.9 ms | 1.6 | 13.3 ms | 5.9 | 5.1 ms | 1.5 |
 | - of which clean-up | 2.9 ms | 0.2 | 7.1 ms | 0.6 | 3.3 ms | 0.2 |
 | LeapQuant | 2.2 ms | 1.2 | 6.2 ms | 3.7 | 2.7 ms | 1.5 |
-| ours, rank 16 | 2.3 ms | 1.5 | 6.6 ms | 4.5 | 2.8 ms | 1.9 |
-| ours, rank 8 | 1.2 ms | 0.8 | 3.2 ms | 2.3 | 1.5 ms | 0.9 |
+| ours, rank 16 | 2.3 ms | 1.5 | 6.6 ms | 4.5 | 2.9 ms | 1.9 |
+| ours, rank 8 | 1.1 ms | 0.8 | 3.0 ms | 2.3 | 1.4 ms | 0.9 |
+| ours, rank 16, bf16 | 1.9 ms | 0.8 | 5.3 ms | 2.3 | 2.3 ms | 0.9 |
+| ours, rank 8, bf16 | 1.0 ms | 0.4 | 3.0 ms | 1.1 | 1.3 ms | 0.5 |
 
 **How fair is this to the two rebuilds?**
 
 - Their clean-up (folding in the buffer) is half or more of their time and is where better kernels
   would help. If it cost *nothing*, the server would reach about 1.43x / 1.26x / 1.27x (SinkState, on
-  4B / 27B / 35B-A3B) and 1.54x / 1.33x / 1.27x (FastRebase): level with or a little ahead of
-  our rank 16, and behind our rank 8 on every model.
+  4B / 27B / 35B-A3B) and 1.54x / 1.33x / 1.27x (FastRebase): about level with our rank 16 in bf16,
+  and behind our rank 8 on every model.
+- Both rebuilds store float32, like their papers. We have not tried them in bf16, which would shrink
+  them too, so compare them with our float32 rows.
 - SinkState's state work is 1.6x to 1.8x faster than dense here; its paper reports 1.03x to 1.95x
   on Qwen3.5-9B. FastRebase is 1.3x to 1.6x faster here, while its paper reports at least 2.4x
   (other models, on an H100): our rebuild is clearly slower than the original.
@@ -547,7 +631,7 @@ Things that differ from the paper and may explain part of the gap:
 
 ## How it is checked
 
-- `tests/` (65 CPU tests, 21 GPU tests; the LeapQuant one needs `.venv-leapquant`).
+- `tests/` (82 CPU tests, 23 GPU tests; the LeapQuant one needs `.venv-leapquant`).
   - Fixed basis: the compact recurrence equals the dense recurrence fed with projected keys;
     chunked and token-by-token kernels agree; a full-rank basis reproduces the dense model;
     SGLang's kernels on compact states match the PyTorch reference for batched prefill and
@@ -557,6 +641,9 @@ Things that differ from the paper and may explain part of the gap:
     unchanged and converge to its SVD; the compression converges to the exact truncated SVD;
     the fused kernels match the PyTorch rules column for column at every step, and the
     plug-in matches the reference for batched prefill and decode.
+  - bfloat16: random rounding is right on average and slow forgetting survives it; the basis stays
+    orthonormal when keys hardly leave it; a step does not amplify errors of the basis (this one
+    fails with either fixed limit we used before).
   - Published methods: every format follows a dense state through 66 decode steps, including a
     request that joins halfway; buffered tokens are exact until the first clean-up; FastRebase's
     clean-up equals its Algorithm 1 and SinkState's equals an exact SVD, in float64.
