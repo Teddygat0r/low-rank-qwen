@@ -124,6 +124,86 @@ def test_basis_stays_orthonormal_over_a_long_run_in_single_precision(rule):
     assert_orthonormal_or_empty(right, tolerance=1e-3)
 
 
+@pytest.mark.parametrize("rank", [2, 6, 8, 16])
+def test_every_two_columns_meet_within_one_cycle_of_rounds(rank):
+    columns, met = list(range(rank)), []
+    for _ in range(rank - 1):
+        met += [frozenset(columns[i : i + 2]) for i in range(0, rank, 2)]
+        columns = [columns[i] for i in adaptive._next_round(rank)]
+    assert len(met) == len(set(met)) == rank * (rank - 1) // 2
+    assert columns == list(range(rank))
+
+
+def test_repair_straightens_a_pair_and_keeps_the_state():
+    generator = torch.Generator().manual_seed(0)
+    left = torch.randn(HEADS, VALUE_DIM, 5, generator=generator, dtype=torch.float64)
+    right = torch.linalg.qr(torch.randn(HEADS, KEY_DIM, 5, generator=generator, dtype=torch.float64)).Q
+    bent = right + 1e-3 * torch.randn(HEADS, KEY_DIM, 5, generator=generator, dtype=torch.float64)
+    new_left, new_right = adaptive._repair_pairs(left, bent)
+    assert torch.allclose(adaptive.expand(new_left, new_right), adaptive.expand(left, bent), atol=1e-4)
+    for pair in ([0, 1], [2, 3], [4]):  # the last column of an odd rank only gets its length back
+        assert_orthonormal_or_empty(new_right[..., pair], tolerance=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("rule", ["greedy", "rotate"])
+def test_basis_stays_orthonormal_when_keys_hardly_leave_it(rule, dtype):
+    """Real keys mostly repeat known directions; what they add is small and full of rounding errors."""
+    torch.manual_seed(0)
+    query, key, value, g, beta = (x.float() for x in random_inputs(tokens=800, key_rank=4))
+    query, key = l2norm(query) * KEY_DIM**-0.5, l2norm(l2norm(key) + 0.003 * torch.randn_like(key))
+    decay = (0.01 * g).exp()  # slow forgetting, so errors have time to add up
+    left, right = adaptive.empty((HEADS,), VALUE_DIM, KEY_DIM, rank=6)
+    state = torch.zeros(HEADS, VALUE_DIM, KEY_DIM, dtype=torch.float64)
+    for t in range(len(query)):
+        _, left, right = adaptive.step(left, right, query[t], key[t], value[t], decay[t], beta[t], rule)
+        left, right = adaptive.round_factors(left, dtype), adaptive.round_factors(right, dtype)
+        state = state * decay[t, :, None, None]
+        write = beta[t, :, None] * (value[t] - (state @ key[t, ..., None].double())[..., 0])
+        state = state + write[..., None] * key[t, :, None, :]
+    assert_orthonormal_or_empty(right, tolerance=1e-5 if dtype == torch.float32 else 0.02)
+    lost = (adaptive.expand(left, right) - state).norm()
+    best = torch.linalg.svdvals(state)[:, 6:].norm()  # of any rank-6 fit
+    assert lost < 2 * best
+
+
+@pytest.mark.parametrize("rule", ["greedy", "rotate"])
+def test_bf16_rounding_noise_is_not_taken_for_new_directions(rule):
+    """Heads with keys from a few directions leave columns empty, which even the weakest noise could fill."""
+    torch.manual_seed(0)
+    heads, dim, rank = 128, 64, 16
+    key_space = (
+        torch.linalg.qr(torch.randn(heads, dim, dim)).Q
+        * (torch.arange(dim) < torch.arange(heads)[:, None] % 8 + 1)[:, None]
+    )
+    left, right = adaptive.empty((heads,), dim, dim, rank)
+    for _ in range(400):
+        key = l2norm(l2norm((key_space @ torch.randn(heads, dim, 1))[..., 0]) + 2e-5 * torch.randn(heads, dim))
+        decay, beta = torch.full((heads,), 0.999), torch.full((heads,), 0.5)
+        _, left, right = adaptive.step(left, right, key, key, torch.randn(heads, dim), decay, beta, rule)
+        left, right = (adaptive.round_factors(x, torch.bfloat16) for x in (left, right))
+    assert_orthonormal_or_empty(right, tolerance=0.02)
+
+
+@pytest.mark.parametrize("reach", [0.02, 0.05, 0.2, 1.0])
+def test_a_step_does_not_amplify_errors_of_the_basis(reach):
+    """Keys that `reach` a little out of a slightly bent basis must not add a more bent direction."""
+    torch.manual_seed(0)
+    heads, dim, rank = 256, 128, 16
+    exact = torch.linalg.qr(torch.randn(heads, dim, rank + 1)).Q
+    right = exact[..., :rank] @ (torch.eye(rank) + 0.01 * torch.randn(heads, rank, rank))
+    inside = (exact[..., :rank] @ l2norm(torch.randn(heads, rank))[..., None])[..., 0]
+    key = l2norm(inside + reach * exact[..., rank])
+    left = 1e-3 * torch.randn(heads, dim, rank)  # weak, so that any new direction replaces a column
+    one = torch.ones(heads)
+    _, _, stepped = adaptive.step(left, right, key, key, torch.randn(heads, dim), one, one, "rotate")
+
+    def bend(columns):
+        return torch.linalg.matrix_norm(columns.mT @ columns - torch.eye(rank), 2)
+
+    assert bend(stepped).max() < 1.2 * bend(right).max()
+
+
 def test_rotation_rounds_turn_the_factors_into_an_svd():
     generator = torch.Generator().manual_seed(0)
     left = torch.randn(HEADS, VALUE_DIM, 6, generator=generator, dtype=torch.float64)
@@ -134,8 +214,8 @@ def test_rotation_rounds_turn_the_factors_into_an_svd():
     rotated_left, rotated_right = adaptive._rotate_pairs(left, right)
     assert torch.allclose(adaptive.expand(rotated_left, rotated_right), state, atol=1e-12)
     assert_orthonormal_or_empty(rotated_right, tolerance=1e-12)
-    # The paired columns (0 with 5, 1 with 4, 2 with 3) are now orthogonal.
-    assert (rotated_left[..., :3] * rotated_left[..., 3:].flip(-1)).sum(-2).abs().max() < 1e-12
+    # The paired columns (0 with 1, 2 with 3, 4 with 5) are now orthogonal.
+    assert (rotated_left[..., ::2] * rotated_left[..., 1::2]).sum(-2).abs().max() < 1e-12
 
     for _ in range(6 * 5):  # six sweeps: each takes rank - 1 rounds
         left, right = adaptive.RULES["rotate"](left, right, *nothing_new)
@@ -196,6 +276,36 @@ def test_configuration_names():
     assert config.state_bytes(layers=24, heads=32, value_dim=128, key_dim=128) == 12 * 2**20
     with pytest.raises(ValueError):
         AdaptiveState.parse("adaptive-r16-magic")
+    with pytest.raises(ValueError):
+        AdaptiveState.parse("adaptive-r16-svd-bf16")
+
+    half = AdaptiveState.parse("adaptive-r16-greedy-bf16")
+    assert half == AdaptiveState(16, "greedy", torch.bfloat16) and half.name == "adaptive-r16-greedy-bf16"
+    assert half.state_bytes(layers=24, heads=32, value_dim=128, key_dim=128) == 6 * 2**20
+
+
+def test_bf16_factors_are_rounded_to_a_neighbour_and_right_on_average():
+    torch.manual_seed(0)
+    x = torch.cat([torch.randn(200_000), torch.zeros(10), torch.tensor([1.5, -0.375])])
+    assert torch.equal(adaptive.round_factors(x, torch.float32), x)
+    stored = adaptive.round_factors(x, torch.bfloat16)
+    assert torch.equal(stored.bfloat16().float(), stored)  # nothing is lost by storing it
+    assert ((stored - x).abs() <= x.abs() * 2**-7).all()
+    assert torch.equal(stored[-12:], x[-12:])  # numbers that fit, zero among them, stay
+    bias = ((stored - x)[:-12] / x[:-12]).mean()
+    assert abs(bias) < 5e-5  # 1% of a rounding step
+
+
+def test_slow_forgetting_survives_bf16():
+    torch.manual_seed(0)
+    start = 1 + torch.rand(10_000)
+    nearest = random = start.bfloat16().float()
+    for _ in range(1000):
+        nearest = (nearest * 0.9985).bfloat16().float()
+        random = adaptive.round_factors(random * 0.9985, torch.bfloat16)
+    expected = start.mean().item() * 0.9985**1000
+    assert random.mean().item() == pytest.approx(expected, rel=0.01)
+    assert nearest.mean() > 3 * expected  # why `round_factors` does not simply round to the nearest
 
 
 # --- the same rules inside the reference model -------------------------------------------

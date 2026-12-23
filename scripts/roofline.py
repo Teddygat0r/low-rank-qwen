@@ -4,8 +4,9 @@
 
 Uses the ranks a model's real states need (`scripts/record_spectra.py`) and the memory traffic
 each format causes, at the memory bandwidth measured on this GPU. Reading and writing states
-is what limits a dense decode step; arithmetic is small (a few operations per number read).
-So these are lower bounds: they leave out starting the kernels and any solver work.
+is what limits a dense decode step. So these are lower bounds: they leave out starting the kernels,
+any solver work, and arithmetic. For the small states of our own kernels arithmetic takes longer than
+the traffic, most of all in bfloat16.
 """
 
 import argparse

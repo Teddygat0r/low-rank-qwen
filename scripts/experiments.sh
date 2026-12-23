@@ -122,7 +122,7 @@ adaptive)
 chat)
     # 64 chats of 49 turns; a longer list of codes asks more of the memory.
     for facts in 32 256; do
-        for config in dense adaptive-r{16,8,4}-rotate adaptive-r8-greedy state_pca-r16; do
+        for config in dense dense-bf16 adaptive-r{16,8,4}-rotate adaptive-r{16,8}-rotate-bf16 adaptive-r8-greedy state_pca-r16; do
             sbatch --parsable -p background --time=00:30:00 slurm/chat.sbatch "$config" --facts "$facts"
         done
     done
@@ -130,6 +130,7 @@ chat)
     drift=(scripts/fidelity.py --sources longchat --count 16 --batch-size 16 --length 8192 --parts 8)
     gpu 00:25:00 "${drift[@]}" artifacts/bases/state_pca-r16.safetensors adaptive-r{16,8}-rotate
     gpu 00:25:00 "${drift[@]}" adaptive-r4-rotate adaptive-r{16,8}-greedy
+    gpu 00:25:00 "${drift[@]}" adaptive-r{16,8}-rotate-bf16
     ;;
 spectra)
     for model in Qwen3.5-4B Qwen3.5-27B Qwen3.5-35B-A3B; do
@@ -137,7 +138,7 @@ spectra)
     done
     ;;
 compare)
-    formats=(dense sinkstate fastrebase leapquant adaptive-r{16,8}-rotate)
+    formats=(dense dense-bf16 sinkstate fastrebase leapquant adaptive-r{16,8}-rotate{,-bf16})
     for config in "${formats[@]}"; do
         sbatch --parsable -p background --time=00:12:00 slurm/compare.sbatch Qwen/Qwen3.5-4B "$config"
         bench 00:15:00 "$config" gsm8k-think:1000 --out-dir results/compare/Qwen3.5-4B

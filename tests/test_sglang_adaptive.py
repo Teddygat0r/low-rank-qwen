@@ -169,8 +169,9 @@ def test_layers_compressed_in_groups_match_layers_compressed_alone(plugin, group
     assert torch.equal(pool[:, untouched], old[:, untouched])
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("rule", ["greedy", "rotate"])
-def test_fused_step_kernel_matches_the_reference_step(plugin, rule):
+def test_fused_step_kernel_matches_the_reference_step(plugin, rule, dtype):
     from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
 
     from lowrank_qwen.sglang_adaptive import kernels
@@ -188,14 +189,15 @@ def test_fused_step_kernel_matches_the_reference_step(plugin, rule):
     # next is a coin toss between rounding errors.)
     A_log = (-2 + 0.3 * torch.randn(HEADS, generator=generator)).cuda()
     dt_bias = torch.randn(HEADS, generator=generator).cuda()
-    pool = torch.zeros(8, HEADS, VALUE_DIM + KEY_DIM, RANK, device="cuda")
+    pool = torch.zeros(8, HEADS, VALUE_DIM + KEY_DIM, RANK, device="cuda", dtype=dtype)
+    rounding = []  # signed relative errors of the stored numbers
     for _ in range(40):  # more tokens than the rank, so columns get replaced
         q, k = random(len(slots), KEY_HEADS, KEY_DIM), random(len(slots), KEY_HEADS, KEY_DIM)
         v, a, b = random(len(slots), HEADS, VALUE_DIM), random(len(slots), HEADS), random(len(slots), HEADS)
         # Every step starts from the kernel's own factors. Compared over many steps the factors
         # would drift apart even though the states agree: where two columns are almost equally
         # strong, the rotation between them amplifies rounding differences.
-        left, right = plugin.split(pool[live_slots].clone(), VALUE_DIM)
+        left, right = plugin.split(pool[live_slots].float(), VALUE_DIM)
         output = torch.empty(len(slots), HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
         kernels.step(packed(q, k, v), a, b, A_log, dt_bias, pool, slots, output, KEY_HEADS, rule)
 
@@ -208,12 +210,17 @@ def test_fused_step_kernel_matches_the_reference_step(plugin, rule):
         assert relative_error(output[live], expected) < 0.01  # the kernel returns bfloat16
         assert output[~live].abs().max() == 0
         # The same state, and the same factors column for column (so also the same column order).
-        stored_left, stored_right = plugin.split(pool[live_slots], VALUE_DIM)
-        assert relative_error(adaptive.expand(stored_left, stored_right), adaptive.expand(left, right)) < 1e-4
-        assert relative_error(stored_left, left) < 1e-3 and relative_error(stored_right, right) < 1e-3
+        stored_left, stored_right = plugin.split(pool[live_slots].float(), VALUE_DIM)
+        state_error, factor_error = (1e-4, 1e-3) if dtype == torch.float32 else (0.01, 0.005)
+        assert relative_error(adaptive.expand(stored_left, stored_right), adaptive.expand(left, right)) < state_error
+        assert relative_error(stored_left, left) < factor_error and relative_error(stored_right, right) < factor_error
+        for stored, exact in ((stored_left, left), (stored_right, right)):
+            sizeable = exact.abs() > 1e-3
+            rounding.append(((stored - exact) / exact)[sizeable])
 
+    assert torch.cat(rounding).mean().abs() < 5e-5  # bfloat16 is rounded without a bias
     gram = stored_right.mT @ stored_right
-    assert (gram - torch.eye(RANK, device="cuda")).abs().max() < 1e-4
+    assert (gram - torch.eye(RANK, device="cuda")).abs().max() < (1e-4 if dtype == torch.float32 else 0.05)
     assert pool[[0, 3, 4, 7]].abs().max() == 0
 
 

@@ -25,8 +25,9 @@ class Format:
     """Bytes read and written by folding in buffered tokens, per token."""
 
 
-def _adaptive(rank: int) -> Format:
-    return Format(rank * ROW, step=2 * rank * ROW)
+def _adaptive(rank: int, bits: int = 32) -> Format:
+    kept = rank * ROW * bits / 32
+    return Format(kept, step=2 * kept)
 
 
 def _sinkstate(spectra: Spectra, epsilon=1e-2, buffer=8) -> Format:
@@ -60,8 +61,11 @@ def _leapquant(window=16, compensators=4) -> Format:
 def formats(spectra: Spectra) -> dict[str, Format]:
     return {
         "dense": Format(DENSE, step=2 * DENSE),
+        "dense-bf16": Format(DENSE / 2, step=DENSE),
         "adaptive-r16-rotate": _adaptive(16),
         "adaptive-r8-rotate": _adaptive(8),
+        "adaptive-r16-rotate-bf16": _adaptive(16, bits=16),
+        "adaptive-r8-rotate-bf16": _adaptive(8, bits=16),
         "sinkstate": _sinkstate(spectra),
         "fastrebase": _fastrebase(spectra),
         "leapquant": _leapquant(),

@@ -15,6 +15,7 @@ def test_sizes_count_factors_buffers_and_dense_heads():
     sizes = {name: cost.kept for name, cost in formats(spectra_with_ranks(10, 30)).items()}
     assert sizes["dense"] == DENSE == 64 * ROW
     assert sizes["adaptive-r16-rotate"] == DENSE / 4 and sizes["adaptive-r8-rotate"] == DENSE / 8
+    assert sizes["dense-bf16"] == DENSE / 2 and sizes["adaptive-r16-rotate-bf16"] == DENSE / 8
     assert sizes["sinkstate"] == (20 + 8) * ROW  # mean rank, and 8 buffered tokens
     assert sizes["fastrebase"] == (20 + 20) * ROW  # 16 buffered tokens and the 4 it carries over
     # The paper counts 1.19 bytes per number for the state alone; its buffer adds 8 KiB per head.

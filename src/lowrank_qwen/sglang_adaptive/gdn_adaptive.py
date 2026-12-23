@@ -12,7 +12,8 @@ things for Qwen3.5 (the model weights and everything else stay stock; `lowrank_q
 does the wiring):
 
 * Each request's recurrent-state slot shrinks from `[heads, value_dim, key_dim]` to the two
-  factors of `lowrank_qwen.adaptive`, stacked as `[heads, value_dim + key_dim, rank]`.
+  factors of `lowrank_qwen.adaptive`, stacked as `[heads, value_dim + key_dim, rank]`, in
+  float32 or (configurations named `...-bf16`) bfloat16.
 * Decoding updates the factors directly (`adaptive.step`), one token per request and step;
   the `greedy` and `rotate` rules run as one fused kernel (`kernels.step`). A prompt is
   processed by the stock kernel on dense states that exist only during that forward pass; the
@@ -80,7 +81,7 @@ class AdaptiveStore(sglang_states.StateStore):
         decay = torch.exp(-A_log.float().exp() * F.softplus(a.float() + dt_bias.float()))
         # Padding requests of a fixed-size batch carry slot -1; SGLang reserves slot 0 for them.
         slots = slots.long().clamp_min(0)
-        left, right = split(states[slots], value_dim)
+        left, right = split(states[slots].float(), value_dim)
         output, left, right = adaptive.step(
             left,
             right,
@@ -91,15 +92,18 @@ class AdaptiveStore(sglang_states.StateStore):
             b.float().sigmoid(),
             self.rule,
         )
-        states[slots] = join(left, right)
+        states[slots] = self._stored(join(left, right))
         out.copy_(output)
 
+    def _stored(self, factors: torch.Tensor) -> torch.Tensor:
+        return adaptive.round_factors(factors, self.pool.dtype).to(self.pool.dtype)
+
     def expand(self, layers, slots):
-        return adaptive.expand(*split(self.pool[layers, slots], self.value_dim))
+        return adaptive.expand(*split(self.pool[layers, slots].float(), self.value_dim))
 
     def compress(self, layers, slots, dense):
         factors = adaptive.factor(dense, self.pool.shape[-1], orthonormal=kernels.gram_schmidt)
-        self.pool[layers, slots] = join(*factors)
+        self.pool[layers, slots] = self._stored(join(*factors))
 
 
 _dense_cache_params = Qwen3_5TextConfig.mamba2_cache_params.fget
@@ -110,7 +114,8 @@ def _factored_cache_params(config: Qwen3_5TextConfig):
     params = _dense_cache_params(config)
     heads, value_dim, key_dim = params.shape.temporal  # the kernels store a state as [head, value, key]
     factored = dataclasses.replace(params.shape, temporal=(heads, value_dim + key_dim, CONFIG.rank))
-    return dataclasses.replace(params, shape=factored)
+    dtype = dataclasses.replace(params.dtype, temporal=CONFIG.dtype)
+    return dataclasses.replace(params, shape=factored, dtype=dtype)
 
 
 def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> AdaptiveStore:
