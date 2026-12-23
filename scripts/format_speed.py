@@ -28,18 +28,30 @@ STEPS = 48  # a multiple of every method's clean-up period
 class Ours(StateStore):
     """The decode path of `sglang_adaptive.gdn_adaptive.AdaptiveStore`, whose module patches SGLang on import."""
 
+    def __init__(self, pool, key_heads, rule):
+        super().__init__(pool, key_heads)
+        self.rule = rule
+        repairs = adaptive.AdaptiveState(pool.shape[-1], rule, pool.dtype).repairs_in_turn
+        self.turn = torch.zeros(1, dtype=torch.int32, device=pool.device) if repairs else None
+
+    def before_decode(self):
+        if self.turn is not None:
+            self.turn += 1
+
     def decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out):
-        adaptive_kernels.step(mixed, a, b, A_log, dt_bias, self.pool[layer], slots, out, self.key_heads, "rotate")
+        pool = self.pool[layer]
+        adaptive_kernels.step(mixed, a, b, A_log, dt_bias, pool, slots, out, self.key_heads, self.rule, self.turn)
 
 
 def make_store(name: str, spectra: Spectra, batch: int) -> StateStore:
     _, layers, heads, _ = spectra.singular_values.shape
     dtype = torch.bfloat16 if name.endswith(" bf16") else torch.float32
-    if name.startswith("ours"):
+    if name.startswith(("ours", "ReBasis")):
         rank = int(name.removesuffix(" bf16").rpartition(" ")[2])
         states = torch.randn(1, batch, heads, DIM, DIM, device="cuda")
         slots = torch.cat(adaptive.factor(states, rank, orthonormal=adaptive_kernels.gram_schmidt), dim=-2)
-        return Ours(slots.to(dtype).repeat(layers, 1, 1, 1, 1), KEY_HEADS)
+        rule = "rotate" if name.startswith("ours") else "rebasis"
+        return Ours(slots.to(dtype).repeat(layers, 1, 1, 1, 1), KEY_HEADS, rule)
 
     pool = torch.randn(layers, batch, heads, DIM, DIM, device="cuda", dtype=dtype) * 1e-2
     if name == "SinkState":
@@ -100,6 +112,7 @@ def main() -> None:
         default=[
             *("dense", "ours, rank 16", "ours, rank 8", "SinkState", "FastRebase", "LeapQuant"),
             *("dense bf16", "ours, rank 16 bf16", "ours, rank 8 bf16"),
+            *("ReBasis, rank 16", "ReBasis, rank 8", "ReBasis, rank 16 bf16", "ReBasis, rank 8 bf16"),
         ],
     )
     args = parser.parse_args()

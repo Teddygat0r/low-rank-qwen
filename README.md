@@ -51,6 +51,9 @@ Per-request state (our follow-up):
   2026, `rotate` loses 11 to 12 points at rank 16 and far more at rank 8, because many answers never
   end. Our rebuild of ReBasis's rule in the same server is 1 point above to 8 points below dense:
   [details](#very-long-answers-hmmt-february-2026). **Use `rebasis` for long reasoning.**
+- **ReBasis's rule also works in bfloat16, with a repair step we added.** Rank 16 then takes 6 MiB per
+  request and scores within the noise of float32 and of dense on HMMT (4.2 ± 5.5 points below dense
+  over both models). Rank 8 takes 3 MiB, 16x less than dense, but loses 8.7 ± 5.1 points there.
 - **No SVD per token.** An exact SVD after every token works (92.5%) but costs about 19 times
   the dense state update. Two cheap rules replace it: overwrite the weakest stored direction
   (`greedy`), optionally after one round of pairwise rotations (`rotate`). Both run as one
@@ -59,8 +62,8 @@ Per-request state (our follow-up):
   dense if the server re-reads the chat every turn, and loses about 1 point if the compressed
   state itself is kept between turns. A fixed rank-16 basis loses 30 points on the math.
 - **The factors can be stored in bfloat16**, which halves the state again (16x at rank 8) without
-  a measurable loss next to float32 (tested with `rotate`; `rebasis` is float32 only). It needs a repair step, or the state can break down on long texts:
-  [details](#storing-the-factors-in-bfloat16).
+  a measurable loss next to float32 on answers of up to 4,096 tokens. It needs a repair step, or the
+  state can break down on long texts: [details](#storing-the-factors-in-bfloat16).
 - **In the same server, on Qwen3.5-4B, 27B and 35B-A3B, the bf16 states are faster than LeapQuant**
   (rank 16 by 3 to 10%, rank 8 by 8 to 20%) and smaller. Both beat our rebuilds of SinkState and
   FastRebase, which released no code: [comparison](#compared-with-sinkstate-fastrebase-and-leapquant).
@@ -278,7 +281,8 @@ a fixed basis. So the basis is kept per request (`src/lowrank_qwen/adaptive.py`)
     columns keep turning towards the state's strongest directions. Still no decomposition.
   - `rebasis`: the rule of ReBasis (arXiv 2612.27979), rebuilt from the paper's text. Three inverse
     iterations find the weakest direction almost exactly, and a reflection moves it into a column
-    of its own, which is dropped. Needs a small matrix inverse per head and token.
+    of its own, which is dropped. Needs a small matrix inverse per head and token. The bfloat16
+    version is ours: the paper keeps float32 factors ([details](#the-rebasis-rule-in-bfloat16)).
 - A prompt is processed by SGLang's stock kernel on a dense state that exists only during
   that forward pass. The result is compressed once, by two rounds of subspace iteration with
   Gram-Schmidt, for all layers together.
@@ -487,6 +491,42 @@ were measured before it and agree within noise.)
 - The acceptance rule costs the rank-8 bf16 kernel 11% (2.69 to 2.99 ms on the 27B, about 1% of a
   whole step) and the other kernels nothing measurable. We did not find out why.
 
+### The `rebasis` rule in bfloat16
+
+`rebasis` has no repair step of its own. In float32 it does not need one: over 8,192 tokens of 16 real
+chats the largest basis error is 1e-5. In bfloat16 it does. We compared four repairs on those chats
+(rank 16, 12,288 states, a PyTorch prototype; time of the state work on the 4B at batch 256):
+
+| repair at every token | drift | largest basis error | states that broke | kernel time |
+|---|---:|---:|---:|---:|
+| float32, no repair | 0.067 | 9e-6 | 0 | 4.2 ms |
+| none | NaN | NaN | 248 | 2.7 ms |
+| **one column against all others, in turn (used)** | 0.067 | 0.04 | 0 | 2.9 ms |
+| one column, picked at random | 0.068 | 0.09 | 0 | 2.9 ms |
+| each pair of columns, as in `rotate` | 0.067 | 0.02 | 0 | not built |
+| all columns against each other | 0.067 | 0.01 | 0 | 15.4 ms |
+
+- All repairs that work drift as little as float32, so the simplest fast one is used
+  (`adaptive._repair_column`). At rank 8 the drift is 0.120, also as in float32.
+- "In turn" uses one counter for the whole server, raised once per decode step. The other way, moving all
+  columns along by one place, takes 14 ms with 32 GPU threads per head at rank 16 and 4.5 ms with 64.
+  Probably the 32 threads run out of registers; we did not check.
+- At rank 8 the repair costs more time than the smaller state saves: 1.6 ms against 1.4 ms in float32.
+- Float32 `rebasis` at rank 16 is also faster with 64 threads (4.2 ms instead of 6.0 ms), so it uses them.
+- In the whole server on the 4B (one run each, `slurm/compare.sbatch`; dense: 19,372 tokens per second at
+  batch 256, 92.3% on GSM8K; LeapQuant: 1.42x, 92.3%):
+
+  | `rebasis` | per request | batch 32 | batch 128 | batch 256 | GSM8K |
+  |---|---:|---:|---:|---:|---:|
+  | rank 16 | 12 MiB | 1.08x | 1.14x | 1.24x | 92.1% |
+  | rank 16, bf16 | 6 MiB | 1.08x | 1.23x | 1.37x | 92.4% |
+  | rank 8 | 6 MiB | 1.18x | 1.44x | 1.60x | 92.2% |
+  | rank 8, bf16 | 3 MiB | 1.19x | 1.43x | 1.63x | 91.9% |
+
+- In a stress test on made-up states chosen to be difficult, no state broke in 5.8 billion bfloat16
+  updates, but the basis error reached 0.25 (float32 on the same inputs: 0.18). The real chats stay
+  far below that.
+
 ### Very long answers: HMMT February 2026
 
 The test of the ReBasis paper: 33 competition problems, 4 answers each, reasoning mode, up to 81,920
@@ -498,6 +538,8 @@ tokens per answer, same sampling settings. The difference from dense is paired b
 | dense | 48 MiB | 61.4% | | 22 | 72.0% | | 13 |
 | rank 16, `rebasis` | 12 MiB | 62.1% | +0.8 ± 5.6 | 28 | 65.2% | -6.8 ± 7.8 | 22 |
 | rank 8, `rebasis` | 6 MiB | 60.6% | -0.8 ± 6.1 | 21 | 63.6% | -8.3 ± 6.9 | 26 |
+| rank 16, `rebasis`, bf16 | 6 MiB | 59.1% | -2.3 ± 6.8 | 25 | 65.9% | -6.1 ± 7.0 | 15 |
+| rank 8, `rebasis`, bf16 | 3 MiB | 54.5% | -6.8 ± 6.0 | 25 | 61.4% | -10.6 ± 7.7 | 23 |
 | rank 16, `rotate` | 12 MiB | | | | 59.8% | -12.1 ± 6.7 | 45 |
 | rank 16, `rotate`, bf16 | 6 MiB | 50.0% | -11.4 ± 8.0 | 57 | 61.4% | -10.6 ± 6.7 | 38 |
 | rank 8, `rotate` | 6 MiB | | | | 37.1%* | -34.8 ± 12.7 | 75 |
@@ -514,7 +556,20 @@ of the table: 9B float32, 4B bf16, 9B bf16). They count as cut off and wrong.
 - **The drop rule is.** On the 9B at rank 8 `rebasis` scores 26.5 ± 11.5 points more than `rotate`, and
   within 48,000 tokens, which every answer of both runs reached, it has 75 right answers against 34. At
   rank 16 the gap in the score, 5.3 ± 7.3, is within the noise, but half as many answers are cut off.
-- **On the 9B `rebasis` may still lose something**: 5 to 8 points in three runs, where the paper reports
+- **`rebasis` in bfloat16: rank 16 holds, rank 8 loses.** Both models together, paired by problem:
+
+  | `rebasis` | against dense | bf16 against float32 |
+  |---|---:|---:|
+  | rank 16 | -3.0 ± 3.8 | |
+  | rank 16, bf16 | -4.2 ± 5.5 | -1.1 ± 3.6 |
+  | rank 8 | -4.5 ± 5.5 | |
+  | rank 8, bf16 | -8.7 ± 5.1 | -4.2 ± 4.7 |
+
+  Rank 8 in bf16 is the only one of these below dense by more than the noise. Whether bfloat16 itself adds
+  to the loss at rank 8 is open: the drift test sees no difference, and one run per model cannot tell.
+  The answers do end (23 to 25 cut off), so this is not how `rotate` fails: at rank 8 in bf16 `rebasis`
+  scores 26.5 ± 11.5 (4B) and 36.4 ± 14.0 (9B) points more.
+- **On the 9B `rebasis` may still lose something**: 5 to 11 points in five runs, where the paper reports
   no loss at rank 15 (71.2% for both). 33 problems cannot settle a difference of that size. The paper's
   scores are 62.9% on the 4B at rank 15 (dense 63.6%), and 71.2% / 53.8% on the 9B at rank 15 / 7.
 - `rebasis` here is a rebuild. The paper counts its workspace column in the memory but not in the rank,
@@ -537,8 +592,9 @@ The final kernel had no broken state in 4.4 billion updates of made-up states ch
 
 ### Limits
 
-- `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is, as far as 33
-  problems can show, but we have not measured its speed on its own, and it has no bfloat16 version yet.
+- `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is much better, but
+  every version of it scores a little below dense when both models are taken together. 33 problems show a
+  clear loss only for rank 8 in bfloat16; losses of up to 5 points in the others would not show.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
   the price of the extra prompt work.
@@ -636,6 +692,10 @@ memory traffic it cannot go below (`scripts/roofline.py`):
 | ours, rank 8 | 1.1 ms | 0.8 | 3.0 ms | 2.3 | 1.4 ms | 0.9 |
 | ours, rank 16, bf16 | 1.9 ms | 0.8 | 5.3 ms | 2.3 | 2.3 ms | 0.9 |
 | ours, rank 8, bf16 | 1.0 ms | 0.4 | 3.0 ms | 1.1 | 1.3 ms | 0.5 |
+| ReBasis's rule (rebuilt), rank 16 | 4.2 ms | 1.5 | | | | |
+| ReBasis's rule (rebuilt), rank 8 | 1.4 ms | 0.8 | | | | |
+| ReBasis's rule, rank 16, bf16 | 2.9 ms | 0.8 | | | | |
+| ReBasis's rule, rank 8, bf16 | 1.6 ms | 0.4 | | | | |
 
 **How fair is this to the two rebuilds?**
 
@@ -691,7 +751,7 @@ Things that differ from the paper and may explain part of the gap:
 
 ## How it is checked
 
-- `tests/` (118 CPU tests, 38 GPU tests; the LeapQuant one needs `.venv-leapquant`).
+- `tests/` (122 CPU tests, 45 GPU tests; the LeapQuant one needs `.venv-leapquant`).
   - Fixed basis: the compact recurrence equals the dense recurrence fed with projected keys;
     chunked and token-by-token kernels agree; a full-rank basis reproduces the dense model;
     SGLang's kernels on compact states match the PyTorch reference for batched prefill and
@@ -706,7 +766,8 @@ Things that differ from the paper and may explain part of the gap:
     fails with either fixed limit we used before).
   - `rebasis`: loses at most 5% more than exact truncation; extremely small and large states stay finite;
     its fused kernel matches the PyTorch rule on random tokens and on repeating tokens (the second
-    one fails with the kernel that broke on real states).
+    one fails with the kernel that broke on real states). In bfloat16, repairing the columns in turn
+    restores the basis and keeps the state.
   - Published methods: every format follows a dense state through 66 decode steps, including a
     request that joins halfway; buffered tokens are exact until the first clean-up; FastRebase's
     clean-up equals its Algorithm 1 and SinkState's equals an exact SVD, in float64.
@@ -722,6 +783,8 @@ Things that differ from the paper and may explain part of the gap:
   | per-request rank 8, `rotate`, bf16 | 98.8%, 0.016 | 97.1%, 0.043 |
   | Qwen3.5-9B, per-request rank 16, `rebasis` (earlier kernel) | 99.9%, 0.005 | 99.3%, 0.016 |
   | Qwen3.5-9B, per-request rank 8, `rebasis` | 99.7%, 0.006 | 97.7%, 0.033 |
+  | Qwen3.5-9B, per-request rank 16, `rebasis`, bf16 | 100.0%, 0.005 | 99.4%, 0.016 |
+  | Qwen3.5-9B, per-request rank 8, `rebasis`, bf16 | 99.5%, 0.006 | 97.6%, 0.034 |
 
   The last column also shows how close each server stays to the dense model.
 - Long chats: the client checks on every turn that the server saw exactly the expected tokens

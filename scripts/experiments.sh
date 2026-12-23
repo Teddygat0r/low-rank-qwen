@@ -156,7 +156,7 @@ compare)
 hmmt)
     # All 132 answers at once. Results are saved only at the end, so the limits are generous.
     for model in Qwen3.5-4B Qwen3.5-9B; do
-        for config in dense adaptive-r{16,8}-rebasis adaptive-r{16,8}-rotate{,-bf16}; do
+        for config in dense adaptive-r{16,8}-rebasis{,-bf16} adaptive-r{16,8}-rotate{,-bf16}; do
             MODEL="Qwen/$model" MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
                 bench 01:45:00 "$config" hmmt:33 --out-dir "results/compare/$model"
         done

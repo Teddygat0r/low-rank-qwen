@@ -12,6 +12,7 @@ layer holds as attributes, so no model code is copied.
 
 from __future__ import annotations
 
+import itertools
 import re
 
 import torch
@@ -92,6 +93,7 @@ def set_state_basis(model: torch.nn.Module, basis: Basis | None) -> None:
 
 def _factored_rule(config: AdaptiveState):
     """A gated-delta-rule kernel whose state is a pair of per-request factors (`adaptive.step`)."""
+    turns = itertools.count()  # goes on from call to call, for decoding token by token
 
     def rule(query, key, value, *, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel):
         output_dtype, key_dim = query.dtype, key.shape[-1]
@@ -104,7 +106,8 @@ def _factored_rule(config: AdaptiveState):
         outputs = []
         for t in range(query.shape[1]):
             output, left, right = adaptive.step(
-                left, right, query[:, t], key[:, t], value[:, t], decay[:, t], beta[:, t], config.rule
+                *(left, right, query[:, t], key[:, t], value[:, t], decay[:, t], beta[:, t], config.rule),
+                turn=next(turns) if config.repairs_in_turn else None,
             )
             left, right = (adaptive.round_factors(x, config.dtype) for x in (left, right))
             outputs.append(output)

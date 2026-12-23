@@ -171,8 +171,30 @@ def test_repair_straightens_a_pair_and_keeps_the_state():
         assert_orthonormal_or_empty(new_right[..., pair], tolerance=1e-4)
 
 
+def test_repairing_the_columns_in_turn_restores_the_basis_and_keeps_the_state():
+    generator = torch.Generator().manual_seed(0)
+    right = torch.linalg.qr(torch.randn(20, 32, 6, generator=generator)).Q
+    left = torch.randn(20, 24, 6, generator=generator)
+    left[:, :, 4], right[:, :, 4] = 0, 0  # an empty column
+    bent = right + 1e-3 * torch.randn(right.shape, generator=generator) * (right != 0)
+    new_left, new_right = left, bent
+    for turn in range(6):
+        new_left, new_right = adaptive._repair_column(new_left, new_right, turn)
+    assert_orthonormal_or_empty(new_right, tolerance=1e-4)
+    assert new_left[..., 4].abs().max() == 0 and new_right[..., 4].abs().max() == 0
+    assert relative_difference(adaptive.expand(new_left, new_right), adaptive.expand(left, bent)) < 1e-4
+
+
+def relative_difference(x: torch.Tensor, y: torch.Tensor) -> float:
+    return ((x - y).norm() / y.norm()).item()
+
+
+def turn_of(rule: str, dtype: torch.dtype, t: int) -> int | None:
+    return t if AdaptiveState(6, rule, dtype).repairs_in_turn else None
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("rule", ["greedy", "rotate"])
+@pytest.mark.parametrize("rule", ["greedy", "rotate", "rebasis"])
 def test_basis_stays_orthonormal_when_keys_hardly_leave_it(rule, dtype):
     """Real keys mostly repeat known directions; what they add is small and full of rounding errors."""
     torch.manual_seed(0)
@@ -182,7 +204,8 @@ def test_basis_stays_orthonormal_when_keys_hardly_leave_it(rule, dtype):
     left, right = adaptive.empty((HEADS,), VALUE_DIM, KEY_DIM, rank=6)
     state = torch.zeros(HEADS, VALUE_DIM, KEY_DIM, dtype=torch.float64)
     for t in range(len(query)):
-        _, left, right = adaptive.step(left, right, query[t], key[t], value[t], decay[t], beta[t], rule)
+        turn = turn_of(rule, dtype, t)
+        _, left, right = adaptive.step(left, right, query[t], key[t], value[t], decay[t], beta[t], rule, turn)
         left, right = adaptive.round_factors(left, dtype), adaptive.round_factors(right, dtype)
         state = state * decay[t, :, None, None]
         write = beta[t, :, None] * (value[t] - (state @ key[t, ..., None].double())[..., 0])
@@ -193,7 +216,7 @@ def test_basis_stays_orthonormal_when_keys_hardly_leave_it(rule, dtype):
     assert lost < 2 * best
 
 
-@pytest.mark.parametrize("rule", ["greedy", "rotate"])
+@pytest.mark.parametrize("rule", ["greedy", "rotate", "rebasis"])
 def test_bf16_rounding_noise_is_not_taken_for_new_directions(rule):
     """Heads with keys from a few directions leave columns empty, which even the weakest noise could fill."""
     torch.manual_seed(0)
@@ -203,10 +226,11 @@ def test_bf16_rounding_noise_is_not_taken_for_new_directions(rule):
         * (torch.arange(dim) < torch.arange(heads)[:, None] % 8 + 1)[:, None]
     )
     left, right = adaptive.empty((heads,), dim, dim, rank)
-    for _ in range(400):
+    for t in range(400):
         key = l2norm(l2norm((key_space @ torch.randn(heads, dim, 1))[..., 0]) + 2e-5 * torch.randn(heads, dim))
         decay, beta = torch.full((heads,), 0.999), torch.full((heads,), 0.5)
-        _, left, right = adaptive.step(left, right, key, key, torch.randn(heads, dim), decay, beta, rule)
+        turn = turn_of(rule, torch.bfloat16, t)
+        _, left, right = adaptive.step(left, right, key, key, torch.randn(heads, dim), decay, beta, rule, turn)
         left, right = (adaptive.round_factors(x, torch.bfloat16) for x in (left, right))
     assert_orthonormal_or_empty(right, tolerance=0.02)
 
@@ -304,6 +328,9 @@ def test_configuration_names():
         AdaptiveState.parse("adaptive-r16-magic")
     with pytest.raises(ValueError):
         AdaptiveState.parse("adaptive-r16-svd-bf16")
+
+    assert AdaptiveState.parse("adaptive-r16-rebasis-bf16").repairs_in_turn
+    assert not AdaptiveState.parse("adaptive-r16-rebasis").repairs_in_turn
 
     half = AdaptiveState.parse("adaptive-r16-greedy-bf16")
     assert half == AdaptiveState(16, "greedy", torch.bfloat16) and half.name == "adaptive-r16-greedy-bf16"

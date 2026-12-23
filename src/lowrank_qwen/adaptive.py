@@ -24,6 +24,8 @@ matching `left` column is zero too). That makes the energy of the state the sum 
 squared entries of `left`, which is what all rules rank directions by.
 
 Between tokens the factors may be stored in bfloat16, half the size of float32 (`round_factors`).
+Rounding then bends the basis a little at every token, so something has to repair it: `rotate` does
+so for the pairs it rotates, and `rebasis` gets one column repaired per token (`_repair_column`).
 
 Pure PyTorch on tensors with any leading dimensions; used by the PyTorch reference
 (`hf_reference`) and by the SGLang plug-in (`sglang_adaptive`).
@@ -61,8 +63,8 @@ class AdaptiveState:
     def __post_init__(self):
         if self.rule not in RULES:
             raise ValueError(f"unknown rule {self.rule!r}, expected one of {sorted(RULES)}")
-        if self.rule in ("svd", "rebasis") and self.dtype != torch.float32:
-            raise ValueError(f"the {self.rule} rule never repairs its basis, which bfloat16 rounding would wear out")
+        if self.rule == "svd" and self.dtype != torch.float32:
+            raise ValueError("nothing repairs the basis of the svd rule, which bfloat16 rounding would wear out")
 
     @classmethod
     def parse(cls, name: str) -> AdaptiveState | None:
@@ -73,6 +75,15 @@ class AdaptiveState:
     @property
     def name(self) -> str:
         return f"adaptive-r{self.rank}-{self.rule}" + ("-bf16" if self.dtype == torch.bfloat16 else "")
+
+    @property
+    def repairs_in_turn(self) -> bool:
+        """Whether `step` has to repair one column per token.
+
+        In float32 the reflections of `rebasis` keep the basis to 1e-5 by themselves over 8192 tokens.
+        In bfloat16, without repair, 2% of the states ended in NaN on the same texts.
+        """
+        return self.rule == "rebasis" and self.dtype != torch.float32
 
     def state_bytes(self, layers: int, heads: int, value_dim: int, key_dim: int) -> int:
         """Bytes of recurrent state per request: both factors of every head."""
@@ -218,6 +229,24 @@ def _repair_pairs(left, right):
     )
 
 
+def _repair_column(left, right, column: int):
+    """Bring one column of `right` back to unit length and at right angles to all others; the state stays.
+
+    The same Newton step as in `_repair_pairs`, for one row of the Gram matrix `G` of `right`: the
+    column loses its overlaps with the others, and what `left` holds for it is spread over them
+    accordingly. Taking the columns in turn, an error lives for at most `rank` tokens.
+    """
+    chosen = torch.arange(right.shape[-1], device=right.device) == column
+    left_column, right_column = left[..., column], right[..., column]
+    overlap = (right * right_column[..., None]).sum(-2)
+    size = overlap[..., column, None]
+    overlap = torch.where(chosen, 0.0, overlap)
+    repaired = right_column * ((3 - size) / 2) - (right * overlap[..., None, :]).sum(-1)
+    # An empty column is all zeros on both sides, and stays so.
+    left = left + left_column[..., None] * torch.where(chosen, (size - 1) / 2, overlap)[..., None, :]
+    return left, torch.where(chosen, repaired[..., None], right)
+
+
 def _rotate_pairs(left, right):
     """One round of one-sided Jacobi rotations on disjoint pairs of columns (see `_swap_pairs`).
 
@@ -310,13 +339,16 @@ RULES = {
 }
 
 
-def step(left, right, query, key, value, decay, beta, rule: str):
+def step(left, right, query, key, value, decay, beta, rule: str, turn: int | None = None):
     """One token of the gated delta rule on factored states.
 
     `left` `[..., value_dim, rank]`, `right` `[..., key_dim, rank]`; `query` and `key`
     `[..., key_dim]` already normalised (and the query scaled); `value` `[..., value_dim]`;
     `decay` (the forget gate, between 0 and 1) and `beta` (the write strength) `[...]`.
     Returns the layer output `[..., value_dim]` and the new factors.
+
+    With `turn`, a number that goes up by one per token, one column of the basis is repaired per
+    token (see `AdaptiveState.repairs_in_turn`).
 
     The dense rule is `S = decay * S`, `write = beta * (value - S @ key)`,
     `S = S + write key^T`, `output = S @ query`. The output computed here is exactly that;
@@ -342,4 +374,6 @@ def step(left, right, query, key, value, decay, beta, rule: str):
     fresh = length > 2 * correction.norm(dim=-2)
     new_left = torch.where(fresh, write * length, 0.0)
     new_right = torch.where(fresh, outside / length.clamp_min(1e-30), 0.0)
+    if turn is not None:
+        left, right = _repair_column(left, right, turn % left.shape[-1])
     return output, *RULES[rule](left, right, new_left, new_right)

@@ -100,6 +100,7 @@ def _step_kernel(
     out,
     states,
     slots,
+    turn,
     scale,
     KEY_HEADS: tl.constexpr,
     HEADS: tl.constexpr,
@@ -108,6 +109,7 @@ def _step_kernel(
     R: tl.constexpr,
     ROTATE: tl.constexpr,
     REBASIS: tl.constexpr,
+    REPAIR: tl.constexpr,
     BF16: tl.constexpr,
 ):
     i_request, i_head = tl.program_id(0) // HEADS, tl.program_id(0) % HEADS
@@ -189,6 +191,19 @@ def _step_kernel(
                 sine * _swap_pairs_1d(keep_right, R) - cosine * half_overlap
             )[None, :] * partner_right
 
+        if REPAIR:
+            # `adaptive._repair_column`. Moving the columns past a fixed place instead of counting
+            # the tokens is five times slower at rank 16, probably for want of registers.
+            chosen = o_r == tl.load(turn) % R
+            left_column = tl.sum(tl.where(chosen[None, :], left, 0.0), axis=1)
+            right_column = tl.sum(tl.where(chosen[None, :], right, 0.0), axis=1)
+            overlap = tl.sum(right * right_column[:, None], axis=0)
+            size = tl.sum(right_column * right_column)
+            overlap = tl.where(chosen, 0.0, overlap)
+            left += left_column[:, None] * tl.where(chosen, 0.5 * size - 0.5, overlap)[None, :]
+            right_column = right_column * (1.5 - 0.5 * size) - tl.sum(right * overlap[None, :], axis=1)
+            right = tl.where(chosen[None, :], right_column[:, None], right)
+
         if REBASIS:
             # `adaptive._reflect_weakest_out`. The extra column exists only here, not in the pool.
             normal, normal_last = _mirror_of_weakest(left, new_left, R)
@@ -232,14 +247,15 @@ def _step_kernel(
 STEP_WARPS = 1
 
 
-def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: str) -> None:
+def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: str, turn=None) -> None:
     """Advance the factored states of a batch of requests by one token, in place.
 
     Fuses the gating, the key/query normalisation (as SGLang's dense decode kernel does) and
     `adaptive.step` with any rule but `svd`. Inputs and `out` are those of
     `sglang_states.StateStore.decode`; `states` is one layer's pool
     `[slots, heads, value_dim + key_dim, rank]`, in float32 or bfloat16. The arithmetic is
-    float32 either way.
+    float32 either way. `turn` is that of `adaptive.step`, as an int32 tensor with one element, so
+    that a recorded CUDA graph sees it change.
     """
     assert rule in ("greedy", "rotate", "rebasis"), f"no fused kernel for rule {rule!r}"
     requests, heads, value_dim = out.shape
@@ -251,6 +267,9 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
     assert mixed.shape == (requests, 2 * key_heads * key_dim + heads * value_dim)
     assert mixed.is_contiguous() and a.is_contiguous() and b.is_contiguous() and states.is_contiguous()
 
+    # Float32 `rebasis` at rank 16 seems to run out of registers with 32 threads: 6.0 ms per step of the
+    # 4B at batch 256, against 4.2 ms with 64. Bfloat16 is faster with 32 (2.9 ms against 4.3).
+    crowded = rule == "rebasis" and rank >= 16 and states.dtype == torch.float32
     _step_kernel[(requests * heads,)](
         mixed,
         a,
@@ -260,6 +279,7 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
         out,
         states,
         slots,
+        turn,
         key_dim**-0.5,
         KEY_HEADS=key_heads,
         HEADS=heads,
@@ -268,8 +288,9 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
         R=rank,
         ROTATE=rule == "rotate",
         REBASIS=rule == "rebasis",
+        REPAIR=turn is not None,
         BF16=states.dtype == torch.bfloat16,
-        num_warps=STEP_WARPS,
+        num_warps=2 * STEP_WARPS if crowded else STEP_WARPS,
     )
 
 
