@@ -5,17 +5,19 @@
 
 Runs the same kernels the server runs, for all layers and heads of the model the spectra file
 belongs to. SinkState and FastRebase get the ranks the model's real states need, which decide
-their speed; the numbers inside the states are random. `clean-up` is the share of the time
+their speed; the numbers inside the states are random. Uneven ranks (`uneven, average 16`) come from
+`artifacts/ranks/` (`calibrate_ranks.py`). `clean-up` is the share of the time
 spent folding buffered tokens in.
 """
 
 import argparse
+import os
 import time
 from pathlib import Path
 
 import torch
 
-from lowrank_qwen import adaptive
+from lowrank_qwen import adaptive, uneven
 from lowrank_qwen.sglang_adaptive import kernels as adaptive_kernels
 from lowrank_qwen.sglang_baselines.buffered import DENSE, FastRebaseStore, SinkStateStore
 from lowrank_qwen.sglang_states import DenseStore, StateStore
@@ -43,9 +45,21 @@ class Ours(StateStore):
         adaptive_kernels.step(mixed, a, b, A_log, dt_bias, pool, slots, out, self.key_heads, self.rule, self.turn)
 
 
-def make_store(name: str, spectra: Spectra, batch: int) -> StateStore:
+def make_store(name: str, spectra: Spectra, batch: int, model: str) -> StateStore:
     _, layers, heads, _ = spectra.singular_values.shape
     dtype = torch.bfloat16 if name.endswith(" bf16") else torch.float32
+    if name.startswith("uneven"):
+        os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis")  # its module insists on one
+        from lowrank_qwen.sglang_adaptive.gdn_adaptive import UnevenStore
+
+        average = int(name.removesuffix(" bf16").rpartition(" ")[2])
+        columns = uneven.load_columns(uneven.cost_file(model), average, layers, heads)
+        pool = torch.zeros(layers, batch, heads * average, 2 * DIM, device="cuda", dtype=dtype)
+        store = UnevenStore(pool, KEY_HEADS, DIM, DIM, columns)
+        states = torch.randn(1, 1, heads, DIM, DIM, device="cuda").expand(layers, batch, -1, -1, -1)
+        for layer in range(layers):
+            store.compress(slice(layer, layer + 1), torch.arange(batch, device="cuda"), states[layer : layer + 1])
+        return store
     if name.startswith(("ours", "ReBasis")):
         rank = int(name.removesuffix(" bf16").rpartition(" ")[2])
         states = torch.randn(1, batch, heads, DIM, DIM, device="cuda")
@@ -71,9 +85,8 @@ def make_store(name: str, spectra: Spectra, batch: int) -> StateStore:
     return DenseStore(pool, KEY_HEADS)
 
 
-def milliseconds_per_step(store: StateStore, batch: int, clean_up: bool) -> float:
+def milliseconds_per_step(store: StateStore, heads: int, batch: int, clean_up: bool) -> float:
     layers = len(store.pool)
-    heads = store.pool.shape[2]
     mixed = torch.randn(batch, (2 * KEY_HEADS + heads) * DIM, device="cuda").bfloat16()
     a, b = (torch.randn(batch, heads, device="cuda").bfloat16() for _ in range(2))
     A_log, dt_bias = torch.full((heads,), -3.0, device="cuda"), torch.zeros(heads, device="cuda")
@@ -118,14 +131,15 @@ def main() -> None:
     args = parser.parse_args()
 
     spectra = Spectra.load(args.spectra)
+    heads = spectra.singular_values.shape[2]
     print(f"{Path(args.spectra).stem}\n\n| batch | format | ms per step | of which clean-up |\n|---:|---|---:|---:|")
     for batch in args.batch_sizes:
         for name in args.formats:
-            store = make_store(name, spectra, batch)
-            total = milliseconds_per_step(store, batch, clean_up=True)
+            store = make_store(name, spectra, batch, Path(args.spectra).stem)
+            total = milliseconds_per_step(store, heads, batch, clean_up=True)
             clean_up = ""
             if hasattr(store, "ranks"):
-                clean_up = f"{total - milliseconds_per_step(store, batch, clean_up=False):.2f}"
+                clean_up = f"{total - milliseconds_per_step(store, heads, batch, clean_up=False):.2f}"
             print(f"| {batch} | {name} | {total:.2f} | {clean_up} |", flush=True)
             del store
             torch.cuda.empty_cache()

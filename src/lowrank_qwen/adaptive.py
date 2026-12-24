@@ -53,28 +53,35 @@ def negligible(dtype: torch.dtype) -> float:
 class AdaptiveState:
     """A per-request low-rank state configuration, named like `adaptive-r16-greedy`.
 
-    `adaptive-r16-greedy-bf16` stores the factors in bfloat16.
+    `adaptive-r16-greedy-bf16` stores the factors in bfloat16. `adaptive-u16-rebasis` has uneven
+    ranks that take the memory of rank 16 everywhere (`uneven.py`); `rank` is then their average.
     """
 
     rank: int
     rule: str
     dtype: torch.dtype = torch.float32
+    uneven: bool = False
 
     def __post_init__(self):
         if self.rule not in RULES:
             raise ValueError(f"unknown rule {self.rule!r}, expected one of {sorted(RULES)}")
         if self.rule == "svd" and self.dtype != torch.float32:
             raise ValueError("nothing repairs the basis of the svd rule, which bfloat16 rounding would wear out")
+        if self.uneven and self.rule != "rebasis":
+            raise ValueError("uneven ranks are only built for the rebasis rule")
 
     @classmethod
     def parse(cls, name: str) -> AdaptiveState | None:
         """The configuration called `name`, or None if `name` is not an adaptive configuration."""
-        match = re.fullmatch(r"adaptive-r(\d+)-(\w+)(-bf16)?", name)
-        return cls(int(match[1]), match[2], torch.bfloat16 if match[3] else torch.float32) if match else None
+        match = re.fullmatch(r"adaptive-([ru])(\d+)-(\w+)(-bf16)?", name)
+        if not match:
+            return None
+        return cls(int(match[2]), match[3], torch.bfloat16 if match[4] else torch.float32, uneven=match[1] == "u")
 
     @property
     def name(self) -> str:
-        return f"adaptive-r{self.rank}-{self.rule}" + ("-bf16" if self.dtype == torch.bfloat16 else "")
+        kind = "u" if self.uneven else "r"
+        return f"adaptive-{kind}{self.rank}-{self.rule}" + ("-bf16" if self.dtype == torch.bfloat16 else "")
 
     @property
     def columns(self) -> int:
@@ -82,9 +89,9 @@ class AdaptiveState:
 
         Ranks 15 and 7 are those of the ReBasis paper. It stores the column that the new direction
         goes into along with the state, so its rank 15 takes the memory of our rank 16. We leave
-        the last column empty for them.
+        the last column empty for them. With uneven ranks this is the average over all states.
         """
-        return 1 << (self.rank - 1).bit_length()
+        return self.rank if self.uneven else 1 << (self.rank - 1).bit_length()
 
     @property
     def repairs_in_turn(self) -> bool:
@@ -125,6 +132,14 @@ def round_factors(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     bits = x.contiguous().view(torch.int32)
     noise = torch.randint_like(bits, 2**16)
     return ((bits + noise) & ~0xFFFF).view(torch.float32)
+
+
+def dense_step(state, query, key, value, decay, beta):
+    """One token of the gated delta rule on dense states `[..., value_dim, key_dim]`; arguments as in `step`."""
+    state = state * decay[..., None, None]
+    write = beta[..., None] * (value - (state @ key[..., None])[..., 0])
+    state = state + write[..., None] * key[..., None, :]
+    return (state @ query[..., None])[..., 0], state
 
 
 def expand(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:

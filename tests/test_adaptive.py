@@ -2,10 +2,11 @@ import pytest
 import torch
 from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm, torch_recurrent_gated_delta_rule
 
-from lowrank_qwen import adaptive
+from lowrank_qwen import adaptive, uneven
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.hf_reference import (
     compress_cached_states,
+    linear_attention_layers,
     set_adaptive_state,
     set_periodic_truncation,
     set_state_basis,
@@ -404,15 +405,47 @@ def test_decoding_from_a_compressed_cache(tiny_model, tokens, dense_logits, rest
     with torch.no_grad():
         prefix = tiny_model(tokens[:, :24], use_cache=True)
         cache, steps = prefix.past_key_values, [prefix.logits]
-        compress_cached_states(cache, rank=16)
-        set_adaptive_state(tiny_model, AdaptiveState(rank=16, rule="greedy"))
+        config = AdaptiveState(rank=16, rule="greedy")
+        compress_cached_states(tiny_model, cache, config)
+        set_adaptive_state(tiny_model, config)
         for position in range(24, tokens.shape[1]):
             step = tiny_model(tokens[:, position : position + 1], past_key_values=cache, use_cache=True)
             cache = step.past_key_values
             steps.append(step.logits)
-    left, right = cache.recurrent_states[0]
+    [(left, right)] = cache.recurrent_states[0]
     assert left.shape == (3, 4, 24, 16) and right.shape == (3, 4, 16, 16)
     assert torch.allclose(torch.cat(steps, dim=1), dense_logits, atol=5e-4)
+
+
+def test_uneven_ranks(tiny_model, tokens, dense_logits, restore_dense, tmp_path, monkeypatch):
+    """Heads at the full rank (16 here) or dense lose nothing; at rank 1 the model changes."""
+    layers = len(linear_attention_layers(tiny_model))
+    heads = tiny_model.config.linear_num_value_heads
+    columns = torch.tensor([16, uneven.DENSE]).repeat(layers, heads // 2)
+    monkeypatch.setattr(uneven, "load_columns", lambda path, average, layers, heads: columns)
+    config = AdaptiveState.parse("adaptive-u40-rebasis")
+    with torch.no_grad():
+        set_adaptive_state(tiny_model, config)
+        assert torch.allclose(tiny_model(tokens).logits, dense_logits, atol=5e-4)
+
+        set_state_basis(tiny_model, None)
+        prefix = tiny_model(tokens[:, :24], use_cache=True)
+        cache, steps = prefix.past_key_values, [prefix.logits]
+        compress_cached_states(tiny_model, cache, config)
+        set_adaptive_state(tiny_model, config)
+        for position in range(24, tokens.shape[1]):
+            step = tiny_model(tokens[:, position : position + 1], past_key_values=cache, use_cache=True)
+            cache = step.past_key_values
+            steps.append(step.logits)
+        assert torch.allclose(torch.cat(steps, dim=1), dense_logits, atol=5e-4)
+        (left, right), (dense,) = cache.recurrent_states[0]
+        assert left.shape[1] == dense.shape[1] == heads // 2 and right.shape[-1] == 16
+        assert dense.shape[-2:] == (left.shape[-2], right.shape[-2])
+
+        columns[columns == 16], columns[:, 1:] = 1, 1
+        set_adaptive_state(tiny_model, config)
+        changed = (tiny_model(tokens).logits - dense_logits).abs().max()
+    assert changed > 1e-3
 
 
 def test_periodic_truncation(tiny_model, tokens, dense_logits, restore_dense):

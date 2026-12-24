@@ -25,7 +25,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     torch_recurrent_gated_delta_rule,
 )
 
-from lowrank_qwen import adaptive
+from lowrank_qwen import adaptive, uneven
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.subspace import Basis, StateStats
 
@@ -91,27 +91,38 @@ def set_state_basis(model: torch.nn.Module, basis: Basis | None) -> None:
             )
 
 
-def _factored_rule(config: AdaptiveState):
-    """A gated-delta-rule kernel whose state is a pair of per-request factors (`adaptive.step`)."""
+def _factored_rule(config: AdaptiveState, columns: torch.Tensor | None = None):
+    """A gated-delta-rule kernel whose state is a pair of per-request factors (`adaptive.step`).
+
+    With uneven ranks, `columns` `[heads]` says how much each head gets, and the state is a list
+    with the factors, or the dense state, of every group of `uneven.groups`.
+    """
+    groups = [uneven.Group(config.rank, slice(None))] if columns is None else uneven.groups(columns)
     turns = itertools.count()  # goes on from call to call, for decoding token by token
 
     def rule(query, key, value, *, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel):
         output_dtype, key_dim = query.dtype, key.shape[-1]
         query, key = l2norm(query.float()) * key_dim**-0.5, l2norm(key.float())
         value, decay, beta = value.float(), g.float().exp(), beta.float()
-        if initial_state is None:
-            batch, _, heads, value_dim = value.shape
-            initial_state = adaptive.empty((batch, heads), value_dim, key_dim, config.rank, value.device)
-        left, right = initial_state
-        outputs = []
+        states = list(initial_state or [None] * len(groups))
+        output = torch.empty_like(value)
         for t in range(query.shape[1]):
-            output, left, right = adaptive.step(
-                *(left, right, query[:, t], key[:, t], value[:, t], decay[:, t], beta[:, t], config.rule),
-                turn=next(turns) if config.repairs_in_turn else None,
-            )
-            left, right = (adaptive.round_factors(x, config.dtype) for x in (left, right))
-            outputs.append(output)
-        return torch.stack(outputs, dim=1).to(output_dtype), (left, right) if output_final_state else None
+            turn = next(turns) if config.repairs_in_turn else None
+            for i, group in enumerate(groups):
+                token = [x[:, t, group.heads] for x in (query, key, value, decay, beta)]
+                dense = columns is not None and group.dense
+                if states[i] is None:
+                    *batch_shape, value_dim = token[2].shape
+                    if dense:
+                        states[i] = (value.new_zeros(*batch_shape, value_dim, key_dim),)
+                    else:
+                        states[i] = adaptive.empty(batch_shape, value_dim, key_dim, group.columns, value.device)
+                if dense:
+                    output[:, t, group.heads], *new = adaptive.dense_step(*states[i], *token)
+                else:
+                    output[:, t, group.heads], *new = adaptive.step(*states[i], *token, config.rule, turn=turn)
+                states[i] = tuple(adaptive.round_factors(x, config.dtype) for x in new)
+        return output.to(output_dtype), states if output_final_state else None
 
     return rule
 
@@ -123,19 +134,36 @@ def set_adaptive_state(model: torch.nn.Module, config: AdaptiveState) -> None:
     directions. Cached decoding continues from whatever factors the cache holds (see
     `compress_cached_states`). `set_state_basis(model, None)` restores the dense model.
     """
-    for layer in linear_attention_layers(model).values():
-        layer.chunk_gated_delta_rule = layer.recurrent_gated_delta_rule = _factored_rule(config)
+    layers = linear_attention_layers(model)
+    for layer, columns in zip(layers.values(), _columns(model, config)):
+        layer.chunk_gated_delta_rule = layer.recurrent_gated_delta_rule = _factored_rule(config, columns)
 
 
-def compress_cached_states(cache, rank: int) -> None:
-    """Replace the dense recurrent states of a generation cache by their best rank-`rank` factors.
+def _columns(model: torch.nn.Module, config: AdaptiveState) -> list[torch.Tensor | None]:
+    """What each head of every linear-attention layer gets; None for the same rank everywhere."""
+    layers = linear_attention_layers(model)
+    if not config.uneven:
+        return [None] * len(layers)
+    heads = next(iter(layers.values())).num_v_heads
+    path = uneven.cost_file(model.config._name_or_path)
+    return list(uneven.load_columns(path, config.rank, len(layers), heads).to(model.device))
+
+
+def compress_cached_states(model: torch.nn.Module, cache, config: AdaptiveState) -> None:
+    """Replace the dense recurrent states of a generation cache by their best factors in the format `config`.
 
     This is what the SGLang plug-in does at the end of a prompt: the prompt is processed with
     dense states, and only the result is compressed.
     """
-    for layer_id, state in enumerate(cache.recurrent_states):
-        if state is not None:
-            cache.recurrent_states[layer_id] = adaptive.factor(state.mT, rank)  # cached as [key, value]
+    for layer_id, columns in zip(linear_attention_layers(model), _columns(model, config)):
+        state = cache.recurrent_states[layer_id].float().mT  # cached as [key, value]
+        if columns is None:
+            cache.recurrent_states[layer_id] = [adaptive.factor(state, config.rank)]
+        else:
+            cache.recurrent_states[layer_id] = [
+                (state[:, g.heads],) if g.dense else adaptive.factor(state[:, g.heads], g.columns)
+                for g in uneven.groups(columns)
+            ]
 
 
 def set_periodic_truncation(model: torch.nn.Module, rank: int, period: int) -> None:
@@ -171,7 +199,7 @@ def set_periodic_truncation(model: torch.nn.Module, rank: int, period: int) -> N
 def configure(model: torch.nn.Module, configuration: str) -> None:
     """Put the reference model into a configuration given by name.
 
-    `dense` is the stock model, `adaptive-r<rank>-<rule>[-bf16]` is `set_adaptive_state`,
+    `dense` is the stock model, `adaptive-<r or u><rank>-<rule>[-bf16]` is `set_adaptive_state`,
     `periodic-r<rank>-n<period>` is `set_periodic_truncation`, and anything else is the path
     of a basis file for `set_state_basis`.
     """

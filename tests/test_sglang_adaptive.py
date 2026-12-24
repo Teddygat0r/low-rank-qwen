@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from lowrank_qwen import adaptive
+from lowrank_qwen import adaptive, uneven
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="SGLang's GDN kernels need a GPU")
 
@@ -322,6 +322,87 @@ def test_rebasis_kernel_on_repeating_tokens(plugin, rank, dtype):
     basis = plugin.split(pool.float(), VALUE_DIM)[1]
     projection = basis.mT @ basis  # columns are orthonormal, or empty
     assert (projection @ projection - projection).abs().max() < (1e-3 if dtype == torch.float32 else 0.05)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_uneven_store_matches_the_reference(plugin, dtype):
+    """Prompts and decode steps on states of different ranks, some dense, scattered over the pool."""
+    from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
+
+    layers, total_slots = 2, 8
+    generator = torch.Generator().manual_seed(5)
+    # 16 columns on average. The first layer needs more than its row of the pool, the second less.
+    first = [64] * 11 + [16] * 3 + [8] * 4 + [4] * 14
+    second = [16] * 2 + [8] * 4 + [4] * 26
+    columns = torch.stack([torch.tensor(x)[torch.randperm(HEADS, generator=generator)] for x in (first, second)])
+    assert columns[0].sum() > HEADS * 16 and columns.sum() <= layers * HEADS * 16
+    pool = torch.randn(layers, total_slots, HEADS * 16, VALUE_DIM + KEY_DIM, generator=generator).cuda().to(dtype)
+    before = pool.clone()
+    store = plugin.UnevenStore(pool, KEY_HEADS, VALUE_DIM, KEY_DIM, columns)
+    if dtype == torch.bfloat16:
+        assert store.turn is not None
+
+    # The end of a prompt: states of a fast-falling spectrum, so that every rank has something to cut.
+    slots = torch.tensor([6, 1, 3], device="cuda", dtype=torch.int32)
+    shape = (layers, len(slots), HEADS)
+    strengths = 0.8 ** torch.arange(KEY_DIM).float()
+    dense = torch.randn(*shape, VALUE_DIM, KEY_DIM, generator=generator) * strengths
+    dense = (dense @ torch.linalg.qr(torch.randn(KEY_DIM, KEY_DIM, generator=generator))[0]).cuda()
+    store.compress(slice(0, 1), slots, dense[:1])  # layer by layer, as in groups of layers
+    store.compress(slice(1, 2), slots, dense[1:])
+    stored = store.expand(slice(0, layers), slots)
+    tolerance = 1e-3 if dtype == torch.float32 else 0.03
+    for layer, head in itertools.product(range(layers), range(HEADS)):
+        size, exact = columns[layer, head].item(), dense[layer, :, head]
+        if size != uneven.DENSE:
+            exact = adaptive.expand(*adaptive.factor(exact, size))
+        assert relative_error(stored[layer, :, head], exact) < tolerance
+    # Nothing else was written: not the other slots, nor what the states leave free.
+    free = [slot for slot in range(total_slots) if slot not in slots.tolist()]
+    assert torch.equal(pool[:, free], before[:, free])
+    assert torch.equal(store.expand(slice(1, 2), slots), stored[1:])
+
+    # Decoding, with a padding request in between.
+    batch = torch.tensor([6, 1, -1, 3], device="cuda", dtype=torch.int32)
+    live = batch >= 0
+    A_log = (-2 + 0.3 * torch.randn(HEADS, generator=generator)).cuda()
+    dt_bias = torch.randn(HEADS, generator=generator).cuda()
+
+    def random(*shape):
+        return torch.randn(*shape, generator=generator).cuda().to(torch.bfloat16)
+
+    for t, layer in itertools.product(range(20), range(layers)):
+        if layer == 0:
+            store.before_decode()
+        q, k = random(len(batch), KEY_HEADS, KEY_DIM), random(len(batch), KEY_HEADS, KEY_DIM)
+        v, a, b = random(len(batch), HEADS, VALUE_DIM), random(len(batch), HEADS), random(len(batch), HEADS)
+        output = torch.full((len(batch), HEADS, VALUE_DIM), float("nan"), dtype=torch.bfloat16, device="cuda")
+        old, old_pool = store.expand(slice(0, layers), slots), pool.clone()
+        store.decode(layer, packed(q, k, v), a, b, A_log, dt_bias, batch, output)
+        assert output[~live].abs().max() == 0
+
+        query = l2norm(q[live].float().repeat_interleave(HEADS // KEY_HEADS, dim=1)) * KEY_DIM**-0.5
+        key = l2norm(k[live].float().repeat_interleave(HEADS // KEY_HEADS, dim=1))
+        decay, beta = (-A_log.exp() * F.softplus(a[live].float() + dt_bias)).exp(), b[live].float().sigmoid()
+        new = store.expand(slice(0, layers), slots)
+        assert torch.equal(new[1 - layer], old[1 - layer])
+
+        # Compared with one step of the reference from the same stored numbers, by what each loses of the exact
+        # new state. (Where two directions are about equally weak, either may go, so states can differ.)
+        expected, exact = adaptive.dense_step(old[layer], query, key, v[live].float(), decay, beta)
+        assert relative_error(output[live], expected) < 0.01
+        reference = exact.clone()
+        for size, _, head, numbers in store._members(slice(layer, layer + 1), slots):
+            if size == uneven.DENSE:
+                continue
+            factors = old_pool.view(-1)[numbers].float().view(len(head), len(slots), -1, size).transpose(0, 1)
+            token = [x[:, head] for x in (query, key, v[live].float(), decay, beta)]
+            turn = None if store.turn is None else store.turn.item()
+            _, left, right = adaptive.step(*plugin.split(factors, VALUE_DIM), *token, "rebasis", turn=turn)
+            reference[:, head] = adaptive.expand(left, right)
+        extra = (new[layer] - exact).flatten(2).norm(dim=-1) - (reference - exact).flatten(2).norm(dim=-1)
+        assert (extra / exact.flatten(2).norm(dim=-1)).max() < (1e-3 if dtype == torch.float32 else 0.02)
+    assert torch.equal(pool[:, free], before[:, free])
 
 
 def test_fused_gram_schmidt_matches_the_reference():

@@ -55,7 +55,7 @@ def reference_logits(model, configuration: str, input_ids: list[int], output_ids
     configure(model, "dense")
     prompt = model(tokens[:, : len(input_ids)], use_cache=True)
     cache, logits = prompt.past_key_values, [prompt.logits[:, -1:]]
-    compress_cached_states(cache, adaptive_state.rank)
+    compress_cached_states(model, cache, adaptive_state)
     configure(model, configuration)
     for position in range(len(input_ids), tokens.shape[1] - 1):
         step = model(tokens[:, position : position + 1], past_key_values=cache, use_cache=True)

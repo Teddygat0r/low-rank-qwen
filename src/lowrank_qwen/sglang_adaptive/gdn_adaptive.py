@@ -19,7 +19,12 @@ does the wiring):
   processed by the stock kernel on dense states that exist only during that forward pass; the
   results are compressed once, many layers in one call.
 
-No calibration and no basis file are needed. Not supported: speculative decoding, and
+Uneven ranks (`adaptive-u16-rebasis[-bf16]`, see `lowrank_qwen.uneven`) use the same pool, but its
+heads and columns lose their meaning: a slot is one stretch of memory per layer, and
+`UnevenStore` knows where in it each state lies. They need the costs that
+`scripts/calibrate_ranks.py` measures, in the file named by `LOWRANK_QWEN_RANKS`.
+
+Otherwise no calibration and no basis file are needed. Not supported: speculative decoding, and
 prefix caching of recurrent states (hence `--disable-radix-cache`). The `svd` rule calls a
 solver, which cannot be recorded into a CUDA graph: add `--disable-cuda-graph` for it.
 """
@@ -36,11 +41,12 @@ from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
 # The reference model's own normalisation, which is also what the stock kernels compute.
 from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
 
-from lowrank_qwen import adaptive, sglang_states
+from lowrank_qwen import adaptive, sglang_states, uneven
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.sglang_adaptive import kernels
 
 CONFIG_ENV = "LOWRANK_QWEN_ADAPTIVE"
+RANKS_ENV = "LOWRANK_QWEN_RANKS"
 
 CONFIG = AdaptiveState.parse(os.environ.get(CONFIG_ENV, ""))
 if CONFIG is None:
@@ -120,6 +126,81 @@ class AdaptiveStore(sglang_states.StateStore):
         self.pool[layers, slots] = self._stored(join(*factors))
 
 
+class UnevenStore(sglang_states.StateStore):
+    """States with a rank of their own, or dense (`lowrank_qwen.uneven`); all in the pool `[layers, slots, ...]`.
+
+    `columns` `[layers, heads]` says how much each state gets. `rebasis` is the only rule.
+    """
+
+    def __init__(self, pool: torch.Tensor, key_heads: int, value_dim: int, key_dim: int, columns: torch.Tensor):
+        super().__init__(pool, key_heads)
+        # `step_group` takes a dense state for as large as `uneven.DENSE` columns.
+        assert value_dim * key_dim == uneven.DENSE * (value_dim + key_dim) and value_dim == key_dim
+        self.value_dim, self.key_dim, self.columns = value_dim, key_dim, columns.cpu()
+        layers, slots = pool.shape[:2]
+        self.slot_size = pool[0, 0].numel()
+        column = value_dim + key_dim
+        places = uneven.places(self.columns, self.slot_size // column)
+        self.offsets = (places[..., 0] * slots * self.slot_size + places[..., 1] * column).to(pool.device)
+        self.groups = [
+            [
+                kernels.GroupPlaces(
+                    g.columns,
+                    g.heads.to(pool.device, torch.int32),
+                    self.offsets[layer][g.heads.to(pool.device)],
+                    self.slot_size,
+                )
+                for g in uneven.groups(self.columns[layer])
+            ]
+            for layer in range(layers)
+        ]
+        repairs = AdaptiveState(1, "rebasis", pool.dtype).repairs_in_turn
+        self.turn = torch.zeros(1, dtype=torch.int32, device=pool.device) if repairs else None
+
+    def before_decode(self):
+        if self.turn is not None:
+            self.turn += 1
+
+    def decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out):
+        for group in self.groups[layer]:
+            kernels.step_group(mixed, a, b, A_log, dt_bias, self.pool, slots, out, self.key_heads, group, self.turn)
+
+    def _members(self, layers: slice, slots: torch.Tensor):
+        """For every size of state in `layers`: the size, which states have it, and where all their numbers are.
+
+        The states are given by layer (from the start of `layers`) and head, both `[states]`; the
+        numbers by their index in the whole pool, `[states, requests, numbers of a state]`.
+        """
+        columns = self.columns[layers]
+        for size in columns.unique().tolist():
+            layer, head = (x.to(self.pool.device) for x in (columns == size).nonzero(as_tuple=True))
+            start = self.offsets[layers][layer, head][:, None] + slots.long() * self.slot_size
+            count = size * (self.value_dim + self.key_dim)
+            yield size, layer, head, start[..., None] + torch.arange(count, device=start.device)
+
+    def expand(self, layers, slots):
+        shape = (*self.columns[layers].shape, len(slots), self.value_dim, self.key_dim)
+        dense = torch.empty(shape, device=self.pool.device)  # [layers, heads, requests, ...] while it is filled
+        for size, layer, head, numbers in self._members(layers, slots):
+            states = self.pool.view(-1)[numbers].float()
+            if size == uneven.DENSE:
+                states = states.view(*states.shape[:2], self.value_dim, self.key_dim)
+            else:
+                factors = states.view(*states.shape[:2], self.value_dim + self.key_dim, size)
+                states = adaptive.expand(*split(factors, self.value_dim))
+            dense[layer, head] = states
+        return dense.transpose(1, 2)
+
+    def compress(self, layers, slots, dense):
+        dense = dense.transpose(1, 2)
+        for size, layer, head, numbers in self._members(layers, slots):
+            states = dense[layer, head]
+            if size != uneven.DENSE:
+                states = join(*adaptive.factor(states, size, orthonormal=kernels.gram_schmidt))
+            rounded = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)
+            self.pool.view(-1)[numbers] = rounded.reshape(numbers.shape)
+
+
 _dense_cache_params = Qwen3_5TextConfig.mamba2_cache_params.fget
 
 
@@ -132,7 +213,11 @@ def _factored_cache_params(config: Qwen3_5TextConfig):
     return dataclasses.replace(params, shape=factored, dtype=dtype)
 
 
-def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> AdaptiveStore:
+def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> sglang_states.StateStore:
+    if CONFIG.uneven:
+        columns = uneven.load_columns(os.environ[RANKS_ENV], CONFIG.rank, len(pool), config.linear_num_value_heads)
+        value_dim, key_dim = config.linear_value_head_dim, config.linear_key_head_dim
+        return UnevenStore(pool, config.linear_num_key_heads, value_dim, key_dim, columns)
     return AdaptiveStore(pool, config.linear_num_key_heads, config.linear_value_head_dim, CONFIG.rule, CONFIG.rank)
 
 
