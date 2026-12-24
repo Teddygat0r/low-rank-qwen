@@ -107,18 +107,19 @@ def _load_token(
     scale,
     i_request,
     i_head,
+    rows,
     KEY_HEADS: tl.constexpr,
     HEADS: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
 ):
-    """What one head gets from one token: query, key (both normalised), value, decay and write strength."""
+    """What one head gets from one token: query, key (both normalised), `rows` of the value, decay and write strength."""
     # A row of `mixed` is [queries of all key heads | keys of all key heads | values of all heads].
     i_key_head = i_head // (HEADS // KEY_HEADS)
     row = mixed + i_request * (2 * KEY_HEADS * K + HEADS * V)
     query = tl.load(row + i_key_head * K + tl.arange(0, K)).to(tl.float32)
     key = tl.load(row + (KEY_HEADS + i_key_head) * K + tl.arange(0, K)).to(tl.float32)
-    value = tl.load(row + 2 * KEY_HEADS * K + i_head * V + tl.arange(0, V)).to(tl.float32)
+    value = tl.load(row + 2 * KEY_HEADS * K + i_head * V + rows).to(tl.float32)
     query = query / tl.sqrt(tl.sum(query * query) + 1e-6) * scale
     key = key / tl.sqrt(tl.sum(key * key) + 1e-6)
 
@@ -160,7 +161,7 @@ def _step_kernel(
     i_request, i_head = tl.program_id(0) // MEMBERS, tl.program_id(0) % MEMBERS
     place = i_head * (V + K) * R
     if places is not None:
-        place = tl.load(places + i_head)
+        place = tl.load(places + i_head) * ((V + K) * R)
         i_head = tl.load(members + i_head)
     o_k, o_v, o_r = tl.arange(0, K), tl.arange(0, V), tl.arange(0, R)
 
@@ -168,7 +169,7 @@ def _step_kernel(
     slot = tl.load(slots + i_request).to(tl.int64)
     if slot >= 0:
         query, key, value, decay, beta = _load_token(
-            mixed, a, b, A_log, dt_bias, scale, i_request, i_head, KEY_HEADS, HEADS, K, V
+            mixed, a, b, A_log, dt_bias, scale, i_request, i_head, o_v, KEY_HEADS, HEADS, K, V
         )
 
         # A state is `left` [V, R] followed by `right` [K, R].
@@ -304,19 +305,21 @@ def _dense_step_kernel(
     HEADS: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
+    ROWS: tl.constexpr,
     BF16: tl.constexpr,
 ):
-    """`adaptive.dense_step`."""
-    i_request, i_member = tl.program_id(0) // MEMBERS, tl.program_id(0) % MEMBERS
+    """`adaptive.dense_step`, for `ROWS` rows of a state per program: they do not depend on each other."""
+    i_state, i_rows = tl.program_id(0) // (V // ROWS), tl.program_id(0) % (V // ROWS)
+    i_request, i_member = i_state // MEMBERS, i_state % MEMBERS
     i_head = tl.load(members + i_member)
-    o_k, o_v = tl.arange(0, K), tl.arange(0, V)
+    o_k, o_v = tl.arange(0, K), i_rows * ROWS + tl.arange(0, ROWS)
     p_out = out + (i_request * HEADS + i_head) * V + o_v
     slot = tl.load(slots + i_request).to(tl.int64)
     if slot >= 0:
         query, key, value, decay, beta = _load_token(
-            mixed, a, b, A_log, dt_bias, scale, i_request, i_head, KEY_HEADS, HEADS, K, V
+            mixed, a, b, A_log, dt_bias, scale, i_request, i_head, o_v, KEY_HEADS, HEADS, K, V
         )
-        p_state = states + slot * slot_size + tl.load(places + i_member) + o_v[:, None] * K + o_k[None, :]
+        p_state = states + slot * slot_size + tl.load(places + i_member) * (V * K) + o_v[:, None] * K + o_k[None, :]
         state = tl.load(p_state).to(tl.float32) * decay
         write = beta * (value - tl.sum(state * key[None, :], axis=1))
         state += write[:, None] * key[None, :]
@@ -327,7 +330,12 @@ def _dense_step_kernel(
         else:
             tl.store(p_state, state)
     else:
-        tl.store(p_out, tl.zeros([V], dtype=out.dtype.element_ty))
+        tl.store(p_out, tl.zeros([ROWS], dtype=out.dtype.element_ty))
+
+
+# Rows of a dense state per program. 16 and 32 (as in SGLang's kernel) are about equally fast; all 128 at once
+# make a step of the 4B with uneven ranks 2 ms slower (float32, average 16, batch 256), probably for want of registers.
+DENSE_ROWS = 16
 
 
 class GroupPlaces(NamedTuple):
@@ -336,8 +344,11 @@ class GroupPlaces(NamedTuple):
     columns: int
     heads: torch.Tensor
     """int32 `[members]`: their numbers within the layer."""
-    offsets: torch.Tensor
-    """int64 `[members]`: the first number of each state, counted from the start of the pool in slot 0."""
+    places: torch.Tensor
+    """int64 `[members]`: where each state begins in slot 0, counted from the start of the pool in states of this size.
+
+    Not in numbers: the compiler would not see that the addresses are aligned, and load one number at a time.
+    """
     slot_size: int
     """Numbers from one slot to the next."""
 
@@ -351,11 +362,11 @@ def step_group(mixed, a, b, A_log, dt_bias, pool, slots, out, key_heads: int, gr
     assert pool.dtype in (torch.float32, torch.bfloat16)
     members = len(group.heads)
     sizes = dict(MEMBERS=members, KEY_HEADS=key_heads, HEADS=heads, K=key_dim, V=value_dim)
-    inputs, table = (mixed, a, b, A_log, dt_bias, out, pool, slots), (group.heads, group.offsets)
+    inputs, table = (mixed, a, b, A_log, dt_bias, out, pool, slots), (group.heads, group.places)
     scale, bf16 = key_dim**-0.5, pool.dtype == torch.bfloat16
     if group.columns == uneven.DENSE:
-        _dense_step_kernel[(requests * members,)](
-            *(*inputs, *table, scale, group.slot_size), **sizes, BF16=bf16, num_warps=STEP_WARPS
+        _dense_step_kernel[(requests * members * (value_dim // DENSE_ROWS),)](
+            *(*inputs, *table, scale, group.slot_size), **sizes, ROWS=DENSE_ROWS, BF16=bf16, num_warps=STEP_WARPS
         )
         return
     _step_kernel[(requests * members,)](

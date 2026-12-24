@@ -141,13 +141,14 @@ class UnevenStore(sglang_states.StateStore):
         self.slot_size = pool[0, 0].numel()
         column = value_dim + key_dim
         places = uneven.places(self.columns, self.slot_size // column)
+        # The first number of every state in slot 0. `uneven.places` starts each at a multiple of its own size.
         self.offsets = (places[..., 0] * slots * self.slot_size + places[..., 1] * column).to(pool.device)
         self.groups = [
             [
                 kernels.GroupPlaces(
                     g.columns,
                     g.heads.to(pool.device, torch.int32),
-                    self.offsets[layer][g.heads.to(pool.device)],
+                    self.offsets[layer][g.heads.to(pool.device)] // (g.columns * column),
                     self.slot_size,
                 )
                 for g in uneven.groups(self.columns[layer])
