@@ -160,6 +160,10 @@ hmmt)
             MODEL="Qwen/$model" MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
                 bench 01:45:00 "$config" hmmt:33 --out-dir "results/compare/$model"
         done
+        for config in adaptive-r8-rebasis{,-bf16}; do  # once more, with other random seeds
+            LABEL="$config-run2" MODEL="Qwen/$model" MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
+                bench 01:00:00 "$config" hmmt:33 --out-dir "results/compare/$model"
+        done
     done
     ;;
 *)
