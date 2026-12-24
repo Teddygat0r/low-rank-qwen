@@ -32,7 +32,10 @@ async def solve(session: aiohttp.ClientSession, url: str, benchmark: Benchmark, 
     choice = body["choices"][0]
     # The server runs without a reasoning parser, so the reasoning block is part of the content.
     text = choice["message"]["content"] or ""
-    extracted, correct = benchmark.grade(text, problem.answer)
+    if benchmark.runs_programs:  # in a thread, so that the other answers keep coming in
+        extracted, correct = await asyncio.to_thread(benchmark.grade, text, problem.answer)
+    else:
+        extracted, correct = benchmark.grade(text, problem.answer)
     return {
         "id": problem.id,
         "answer": problem.answer,
