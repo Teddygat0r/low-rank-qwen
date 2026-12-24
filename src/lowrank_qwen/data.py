@@ -17,6 +17,8 @@ from pathlib import Path
 import torch
 from datasets import Dataset, concatenate_datasets, load_dataset
 
+from lowrank_qwen import livecodebench
+
 
 def _datasets_cache() -> Path:
     return Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "datasets"
@@ -124,6 +126,8 @@ class Benchmark:
     """Pulls the model's final answer out of its visible reply."""
     same: Callable[[str, str], bool]
     """Whether an extracted answer equals the reference answer."""
+    runs_programs: bool = False
+    """Whether `same` runs the answer as a program, which can take minutes."""
 
     @property
     def sampling(self) -> dict:
@@ -259,6 +263,14 @@ def _hmmt(limit: int, year: int) -> Benchmark:
     return Benchmark(problems, True, 81920, extract_boxed, same_formula)
 
 
+def _livecodebench(limit: int) -> Benchmark:
+    """The 131 problems of the ReBasis paper, one sample each. The reference answer is the problem's id."""
+    livecodebench.check_sandbox()
+    rows = list(livecodebench.problems().values())[:limit]
+    problems = [Problem(row["question_id"], livecodebench.prompt(row), row["question_id"]) for row in rows]
+    return Benchmark(problems, True, 81920, livecodebench.extract_code, livecodebench.solves, runs_programs=True)
+
+
 BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
     # 1319 test problems; the reply itself contains the step-by-step solution.
     "gsm8k": lambda limit: _gsm8k(limit, thinking=False),
@@ -271,6 +283,8 @@ BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
     # 33 competition problems, four samples each; very long reasoning chains.
     "hmmt": lambda limit: _hmmt(limit, 2026),
     "hmmt25": lambda limit: _hmmt(limit, 2025),
+    # 131 programming contest problems, graded by running the program; very long reasoning chains.
+    "livecodebench": _livecodebench,
 }
 
 
