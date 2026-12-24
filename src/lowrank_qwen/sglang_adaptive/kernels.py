@@ -8,6 +8,7 @@ Gram-Schmidt pass takes a few hundred tiny operations.
 """
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -38,7 +39,7 @@ def _swap_pairs_1d(x, R: tl.constexpr):
 
 
 @triton.jit
-def _mirror_of_weakest(left, new_left, R: tl.constexpr):
+def _mirror_of_weakest(left, new_left, R: tl.constexpr, SPARE: tl.constexpr):
     """The unit normal of the reflection in `adaptive._reflect_weakest_out`: `[R]` and its entry for the new column.
 
     The Gram matrix of all R + 1 columns is that of `left` with one more row and column, held
@@ -62,6 +63,10 @@ def _mirror_of_weakest(left, new_left, R: tl.constexpr):
     # The last two take part in every step. Computed from the finished inverse instead, `corner`
     # had rounding errors of many times the ridge, which made the kernel return NaN on real states.
     inverse = gram + tl.where(diagonal, ridge, 0.0)
+    if SPARE:
+        # The last column is empty and has to stay so. With the energy of a whole state, and no
+        # overlap with any other, it is never the weakest and gets no share in the mirror.
+        inverse += tl.where(diagonal & (o_r[None, :] == R - 1), 1.0, 0.0)
     corner += ridge
     for j in tl.static_range(R):
         is_j = o_r == j
@@ -110,6 +115,7 @@ def _step_kernel(
     ROTATE: tl.constexpr,
     REBASIS: tl.constexpr,
     REPAIR: tl.constexpr,
+    SPARE: tl.constexpr,
     BF16: tl.constexpr,
 ):
     i_request, i_head = tl.program_id(0) // HEADS, tl.program_id(0) % HEADS
@@ -206,7 +212,7 @@ def _step_kernel(
 
         if REBASIS:
             # `adaptive._reflect_weakest_out`. The extra column exists only here, not in the pool.
-            normal, normal_last = _mirror_of_weakest(left, new_left, R)
+            normal, normal_last = _mirror_of_weakest(left, new_left, R, SPARE)
             left -= 2.0 * (tl.sum(left * normal[None, :], axis=1) + new_left * normal_last)[:, None] * normal[None, :]
             right -= (
                 2.0 * (tl.sum(right * normal[None, :], axis=1) + new_right * normal_last)[:, None] * normal[None, :]
@@ -247,7 +253,7 @@ def _step_kernel(
 STEP_WARPS = 1
 
 
-def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: str, turn=None) -> None:
+def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: str, turn=None, spare=False) -> None:
     """Advance the factored states of a batch of requests by one token, in place.
 
     Fuses the gating, the key/query normalisation (as SGLang's dense decode kernel does) and
@@ -255,9 +261,11 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
     `sglang_states.StateStore.decode`; `states` is one layer's pool
     `[slots, heads, value_dim + key_dim, rank]`, in float32 or bfloat16. The arithmetic is
     float32 either way. `turn` is that of `adaptive.step`, as an int32 tensor with one element, so
-    that a recorded CUDA graph sees it change.
+    that a recorded CUDA graph sees it change. With `spare` the last column stays empty, which
+    makes the rank one less than the number of columns (see `AdaptiveState.columns`).
     """
     assert rule in ("greedy", "rotate", "rebasis"), f"no fused kernel for rule {rule!r}"
+    assert not spare or (rule == "rebasis" and turn is None), "only float32 `rebasis` can leave a column empty"
     requests, heads, value_dim = out.shape
     rank, key_dim = states.shape[-1], states.shape[-2] - value_dim
     sizes = (key_dim, value_dim, rank)
@@ -289,6 +297,7 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
         ROTATE=rule == "rotate",
         REBASIS=rule == "rebasis",
         REPAIR=turn is not None,
+        SPARE=spare,
         BF16=states.dtype == torch.bfloat16,
         num_warps=2 * STEP_WARPS if crowded else STEP_WARPS,
     )
@@ -313,8 +322,10 @@ def _gram_schmidt_kernel(columns, basis, negligible_length, N: tl.constexpr, M: 
 
 
 def gram_schmidt(columns: torch.Tensor) -> torch.Tensor:
-    """`adaptive._orthonormal` for float32 `[..., n, m]` with power-of-two `n` and `m`, in one kernel."""
+    """`adaptive._orthonormal` for float32 `[..., n, m]` with a power of two for `n`, in one kernel."""
     n, m = columns.shape[-2:]
+    if m & (m - 1):  # fill up with empty columns, which stay empty
+        return gram_schmidt(F.pad(columns, (0, (1 << m.bit_length()) - m)))[..., :m]
     assert columns.dtype == torch.float32 and n & (n - 1) == 0 and m & (m - 1) == 0, (columns.dtype, n, m)
     columns = columns.contiguous()
     basis = torch.empty_like(columns)
