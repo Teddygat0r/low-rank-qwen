@@ -1,0 +1,113 @@
+"""Uneven ranks: every state gets the memory it needs instead of the same rank everywhere.
+
+Some heads forget within a few tokens and hold two or three directions, others remember for
+thousands of tokens and hold far more than 16. And an error matters much more in some heads than
+in others. `scripts/calibrate_ranks.py` measures once per model what every state costs at every
+rank; `allocate` then spends a given amount of memory where it saves the most.
+
+Memory is counted in columns: one direction of a state, `value_dim + key_dim` numbers. A state of
+rank `r` takes `r` columns. The full 128 x 128 matrix takes 64, no more than rank 64 would, so
+the most demanding states stay dense: no error, and no low-rank update to pay for.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+
+import torch
+
+DENSE = 64
+"""Columns of a dense 128 x 128 state."""
+
+RANKS = (4, 8, 16)
+"""Ranks to choose from besides dense. The fused kernel needs powers of two, and is slow above 16.
+
+Allowing rank 2 as well made the drift 3% smaller on chats at 16 columns on average (4B), and one more
+kernel call per layer.
+"""
+
+
+def cost_file(model: str) -> Path:
+    """Where `scripts/calibrate_ranks.py` puts the costs of a model, given by name or path."""
+    return Path("artifacts/ranks") / f"{model.rstrip('/').split('/')[-1]}.pt"
+
+
+def allocate(cost: torch.Tensor, average: int) -> torch.Tensor:
+    """Columns for every state, `average` per state in total, with a small summed cost.
+
+    `cost` `[states, 129]` holds the cost of every state at ranks 0 to 128. Returns
+    `[states]` with values from `RANKS` and `DENSE`.
+
+    With a fixed price per column every state picks its own best rank, and that choice is optimal
+    for the number of columns it adds up to. The price is raised until the memory suffices; what
+    is then left over goes to the states where it saves most per column.
+    """
+    columns = torch.tensor([*RANKS, DENSE])
+    cost = torch.cat([cost[:, list(RANKS)], torch.zeros_like(cost[:, :1])], dim=1).double()
+    budget = average * len(cost)
+    if budget < len(cost) * RANKS[0]:
+        raise ValueError(f"at least {RANKS[0]} columns per state are needed, got {average}")
+
+    def choice(price: float) -> torch.Tensor:
+        return (cost + price * columns).argmin(dim=1)
+
+    cheap, dear = 0.0, 1.0 + 2 * cost.max().item()
+    for _ in range(100):
+        price = (cheap + dear) / 2 if cheap == 0 and dear > 1e-30 else (cheap * dear) ** 0.5
+        if columns[choice(price)].sum() > budget:
+            cheap = price
+        else:
+            dear = price
+    level = choice(dear)
+    while True:
+        extra = columns - columns[level][:, None]
+        saved = cost.gather(1, level[:, None]) - cost
+        affordable = (extra > 0) & (extra <= budget - columns[level].sum()) & (saved > 0)
+        if not affordable.any():
+            return columns[level]
+        best = torch.where(affordable, saved / extra.clamp_min(1), -1.0).argmax().item()
+        level[best // len(columns)] = best % len(columns)
+
+
+def load_columns(path: str | Path, average: int, layers: int, heads: int) -> torch.Tensor:
+    """The columns `[layers, heads]` of every state of the model whose costs are in `path`."""
+    cost = torch.load(path, weights_only=True)["costs"]["output"]
+    if len(cost) != layers * heads:
+        raise ValueError(f"{path} holds {len(cost)} states, the model has {layers * heads}")
+    return allocate(cost, average).view(layers, heads)
+
+
+@dataclasses.dataclass(frozen=True)
+class Group:
+    """The heads of one layer that share a format."""
+
+    columns: int
+    heads: torch.Tensor
+
+    @property
+    def dense(self) -> bool:
+        return self.columns == DENSE
+
+
+def groups(columns: torch.Tensor) -> list[Group]:
+    """The groups of one layer, from the columns `[heads]` of its states."""
+    return [Group(c, (columns == c).nonzero()[:, 0]) for c in columns.unique().tolist()]
+
+
+def places(columns: torch.Tensor, row_size: int) -> torch.Tensor:
+    """Where each state `[layers, heads]` goes in rows of `row_size` columns, one row per layer.
+
+    Layers need different amounts, but the pool has rows of one size, so a state may sit in
+    another layer's row. Returns the row and the first column of every state, `[layers, heads, 2]`.
+    Putting the largest first leaves no gaps, because every size divides all larger ones and the row.
+    """
+    assert row_size % DENSE == 0, row_size
+    result = torch.zeros(*columns.shape, 2, dtype=torch.long)
+    sizes = columns.flatten()
+    order = sizes.argsort(descending=True, stable=True)
+    start = sizes[order].cumsum(0) - sizes[order]
+    if sizes.sum() > columns.shape[0] * row_size:
+        raise ValueError(f"{sizes.sum()} columns do not fit into {columns.shape[0]} rows of {row_size}")
+    result.view(-1, 2)[order] = torch.stack([start // row_size, start % row_size], dim=-1)
+    return result

@@ -10,7 +10,7 @@ export PATH="$PWD/${VENV:-.venv}/bin:$PATH"  # SGLang compiles a few kernels at 
 # start_server CONFIG: serve $MODEL (default Qwen3.5-4B) with SGLang on this job's GPU and wait
 # until it answers. CONFIG is `dense` (stock SGLang; `dense-bf16` with states
 # in bfloat16 instead of float32), `adaptive-r<rank>-<rule>[-bf16]` (per-request
-# low-rank factors), a published method (`record-spectra` only records dense states; see
+# low-rank factors; `adaptive-u16-rebasis[-bf16]` with uneven ranks that average 16), a published method (`record-spectra` only records dense states; see
 # sglang_baselines/plugin.py), or the name of a basis in artifacts/bases/ (one fixed basis).
 # Extra server flags go in $SGLANG_ARGS. Sets $PORT and stops the server when the job script exits. Fails if a
 # low-rank state was requested but not loaded.
@@ -22,6 +22,8 @@ start_server() {
     adaptive-*)
         export SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_adaptive
         export LOWRANK_QWEN_ADAPTIVE="$config"
+        # Read for uneven ranks (adaptive-u...); written by scripts/calibrate_ranks.py.
+        export LOWRANK_QWEN_RANKS="$PWD/artifacts/ranks/$(basename "${MODEL:-Qwen3.5-4B}").pt"
         # The svd rule calls a solver, which cannot be recorded into a CUDA graph.
         if [[ "$config" == *-svd ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --disable-cuda-graph"; fi
         ;;

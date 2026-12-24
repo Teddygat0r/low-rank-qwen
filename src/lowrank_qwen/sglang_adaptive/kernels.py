@@ -7,12 +7,14 @@ factors dozens of times per token, which costs more than the dense kernel it rep
 Gram-Schmidt pass takes a few hundred tiny operations.
 """
 
+from typing import NamedTuple
+
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from lowrank_qwen import adaptive
+from lowrank_qwen import adaptive, uneven
 
 
 @triton.jit
@@ -96,6 +98,39 @@ def _mirror_of_weakest(left, new_left, R: tl.constexpr, SPARE: tl.constexpr):
 
 
 @triton.jit
+def _load_token(
+    mixed,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    scale,
+    i_request,
+    i_head,
+    KEY_HEADS: tl.constexpr,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+):
+    """What one head gets from one token: query, key (both normalised), value, decay and write strength."""
+    # A row of `mixed` is [queries of all key heads | keys of all key heads | values of all heads].
+    i_key_head = i_head // (HEADS // KEY_HEADS)
+    row = mixed + i_request * (2 * KEY_HEADS * K + HEADS * V)
+    query = tl.load(row + i_key_head * K + tl.arange(0, K)).to(tl.float32)
+    key = tl.load(row + (KEY_HEADS + i_key_head) * K + tl.arange(0, K)).to(tl.float32)
+    value = tl.load(row + 2 * KEY_HEADS * K + i_head * V + tl.arange(0, V)).to(tl.float32)
+    query = query / tl.sqrt(tl.sum(query * query) + 1e-6) * scale
+    key = key / tl.sqrt(tl.sum(key * key) + 1e-6)
+
+    # Gates: decay = exp(-exp(A_log) * softplus(a + dt_bias)), beta = sigmoid(b).
+    x = tl.load(a + i_request * HEADS + i_head).to(tl.float32) + tl.load(dt_bias + i_head).to(tl.float32)
+    softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+    decay = tl.exp(-tl.exp(tl.load(A_log + i_head).to(tl.float32)) * softplus)
+    beta = 1.0 / (1.0 + tl.exp(-tl.load(b + i_request * HEADS + i_head).to(tl.float32)))
+    return query, key, value, decay, beta
+
+
+@triton.jit
 def _step_kernel(
     mixed,
     a,
@@ -106,7 +141,11 @@ def _step_kernel(
     states,
     slots,
     turn,
+    members,
+    places,
     scale,
+    slot_size,
+    MEMBERS: tl.constexpr,
     KEY_HEADS: tl.constexpr,
     HEADS: tl.constexpr,
     K: tl.constexpr,
@@ -118,31 +157,24 @@ def _step_kernel(
     SPARE: tl.constexpr,
     BF16: tl.constexpr,
 ):
-    i_request, i_head = tl.program_id(0) // HEADS, tl.program_id(0) % HEADS
-    i_key_head = i_head // (HEADS // KEY_HEADS)
+    i_request, i_head = tl.program_id(0) // MEMBERS, tl.program_id(0) % MEMBERS
+    place = i_head * (V + K) * R
+    if places is not None:
+        place = tl.load(places + i_head)
+        i_head = tl.load(members + i_head)
     o_k, o_v, o_r = tl.arange(0, K), tl.arange(0, V), tl.arange(0, R)
 
     # SGLang pads a decode batch up to a fixed size with requests whose slot is -1.
     slot = tl.load(slots + i_request).to(tl.int64)
     if slot >= 0:
-        # Inputs of this request and head; keys and queries are normalised like in the dense kernel.
-        # A row of `mixed` is [queries of all key heads | keys of all key heads | values of all heads].
-        row = mixed + i_request * (2 * KEY_HEADS * K + HEADS * V)
-        query = tl.load(row + i_key_head * K + o_k).to(tl.float32)
-        key = tl.load(row + (KEY_HEADS + i_key_head) * K + o_k).to(tl.float32)
-        value = tl.load(row + 2 * KEY_HEADS * K + i_head * V + o_v).to(tl.float32)
-        query = query / tl.sqrt(tl.sum(query * query) + 1e-6) * scale
-        key = key / tl.sqrt(tl.sum(key * key) + 1e-6)
+        query, key, value, decay, beta = _load_token(
+            mixed, a, b, A_log, dt_bias, scale, i_request, i_head, KEY_HEADS, HEADS, K, V
+        )
 
-        # Gates: decay = exp(-exp(A_log) * softplus(a + dt_bias)), beta = sigmoid(b).
-        x = tl.load(a + i_request * HEADS + i_head).to(tl.float32) + tl.load(dt_bias + i_head).to(tl.float32)
-        softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
-        decay = tl.exp(-tl.exp(tl.load(A_log + i_head).to(tl.float32)) * softplus)
-        beta = 1.0 / (1.0 + tl.exp(-tl.load(b + i_request * HEADS + i_head).to(tl.float32)))
-
-        # A slot holds `left` [V, R] followed by `right` [K, R].
-        p_left = states + (slot * HEADS + i_head) * (V + K) * R + o_v[:, None] * R + o_r[None, :]
-        p_right = states + ((slot * HEADS + i_head) * (V + K) + V) * R + o_k[:, None] * R + o_r[None, :]
+        # A state is `left` [V, R] followed by `right` [K, R].
+        p_state = states + slot * slot_size + place
+        p_left = p_state + o_v[:, None] * R + o_r[None, :]
+        p_right = p_state + V * R + o_k[:, None] * R + o_r[None, :]
         left = tl.load(p_left).to(tl.float32) * decay
         right = tl.load(p_right).to(tl.float32)
 
@@ -253,6 +285,99 @@ def _step_kernel(
 STEP_WARPS = 1
 
 
+@triton.jit
+def _dense_step_kernel(
+    mixed,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    out,
+    states,
+    slots,
+    members,
+    places,
+    scale,
+    slot_size,
+    MEMBERS: tl.constexpr,
+    KEY_HEADS: tl.constexpr,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BF16: tl.constexpr,
+):
+    """`adaptive.dense_step`."""
+    i_request, i_member = tl.program_id(0) // MEMBERS, tl.program_id(0) % MEMBERS
+    i_head = tl.load(members + i_member)
+    o_k, o_v = tl.arange(0, K), tl.arange(0, V)
+    p_out = out + (i_request * HEADS + i_head) * V + o_v
+    slot = tl.load(slots + i_request).to(tl.int64)
+    if slot >= 0:
+        query, key, value, decay, beta = _load_token(
+            mixed, a, b, A_log, dt_bias, scale, i_request, i_head, KEY_HEADS, HEADS, K, V
+        )
+        p_state = states + slot * slot_size + tl.load(places + i_member) + o_v[:, None] * K + o_k[None, :]
+        state = tl.load(p_state).to(tl.float32) * decay
+        write = beta * (value - tl.sum(state * key[None, :], axis=1))
+        state += write[:, None] * key[None, :]
+        output = tl.sum(state * query[None, :], axis=1)
+        tl.store(p_out, output.to(out.dtype.element_ty))
+        if BF16:
+            tl.store(p_state, _round_randomly(state, tl.sum(output).to(tl.int32, bitcast=True)))
+        else:
+            tl.store(p_state, state)
+    else:
+        tl.store(p_out, tl.zeros([V], dtype=out.dtype.element_ty))
+
+
+class GroupPlaces(NamedTuple):
+    """Where the states of a `uneven.Group` lie, for heads that do not simply follow one another."""
+
+    columns: int
+    heads: torch.Tensor
+    """int32 `[members]`: their numbers within the layer."""
+    offsets: torch.Tensor
+    """int64 `[members]`: the first number of each state, counted from the start of the pool in slot 0."""
+    slot_size: int
+    """Numbers from one slot to the next."""
+
+
+def step_group(mixed, a, b, A_log, dt_bias, pool, slots, out, key_heads: int, group: GroupPlaces, turn=None) -> None:
+    """`step` with the rule `rebasis`, or a dense step, for some heads of a layer, whose states lie anywhere in `pool`."""
+    requests, heads, value_dim = out.shape
+    key_dim = value_dim  # what makes a dense state as large as 64 columns
+    assert mixed.shape == (requests, 2 * key_heads * key_dim + heads * value_dim)
+    assert mixed.is_contiguous() and a.is_contiguous() and b.is_contiguous() and pool.is_contiguous()
+    assert pool.dtype in (torch.float32, torch.bfloat16)
+    members = len(group.heads)
+    sizes = dict(MEMBERS=members, KEY_HEADS=key_heads, HEADS=heads, K=key_dim, V=value_dim)
+    inputs, table = (mixed, a, b, A_log, dt_bias, out, pool, slots), (group.heads, group.offsets)
+    scale, bf16 = key_dim**-0.5, pool.dtype == torch.bfloat16
+    if group.columns == uneven.DENSE:
+        _dense_step_kernel[(requests * members,)](
+            *(*inputs, *table, scale, group.slot_size), **sizes, BF16=bf16, num_warps=STEP_WARPS
+        )
+        return
+    _step_kernel[(requests * members,)](
+        *(*inputs, turn, *table, scale, group.slot_size),
+        **sizes,
+        R=group.columns,
+        ROTATE=False,
+        REBASIS=True,
+        REPAIR=turn is not None,
+        SPARE=False,
+        BF16=bf16,
+        num_warps=_step_warps("rebasis", group.columns, pool.dtype),
+    )
+
+
+def _step_warps(rule: str, rank: int, dtype: torch.dtype) -> int:
+    # Float32 `rebasis` at rank 16 seems to run out of registers with 32 threads: 6.0 ms per step of the
+    # 4B at batch 256, against 4.2 ms with 64. Bfloat16 is faster with 32 (2.9 ms against 4.3).
+    crowded = rule == "rebasis" and rank >= 16 and dtype == torch.float32
+    return 2 * STEP_WARPS if crowded else STEP_WARPS
+
+
 def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: str, turn=None, spare=False) -> None:
     """Advance the factored states of a batch of requests by one token, in place.
 
@@ -275,9 +400,6 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
     assert mixed.shape == (requests, 2 * key_heads * key_dim + heads * value_dim)
     assert mixed.is_contiguous() and a.is_contiguous() and b.is_contiguous() and states.is_contiguous()
 
-    # Float32 `rebasis` at rank 16 seems to run out of registers with 32 threads: 6.0 ms per step of the
-    # 4B at batch 256, against 4.2 ms with 64. Bfloat16 is faster with 32 (2.9 ms against 4.3).
-    crowded = rule == "rebasis" and rank >= 16 and states.dtype == torch.float32
     _step_kernel[(requests * heads,)](
         mixed,
         a,
@@ -288,7 +410,11 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
         states,
         slots,
         turn,
+        None,
+        None,
         key_dim**-0.5,
+        heads * (value_dim + key_dim) * rank,
+        MEMBERS=heads,
         KEY_HEADS=key_heads,
         HEADS=heads,
         K=key_dim,
@@ -299,7 +425,7 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
         REPAIR=turn is not None,
         SPARE=spare,
         BF16=states.dtype == torch.bfloat16,
-        num_warps=2 * STEP_WARPS if crowded else STEP_WARPS,
+        num_warps=_step_warps(rule, rank, states.dtype),
     )
 
 

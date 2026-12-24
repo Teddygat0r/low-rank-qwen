@@ -1,0 +1,109 @@
+import pytest
+import torch
+
+from lowrank_qwen import adaptive, uneven
+from lowrank_qwen.adaptive import AdaptiveState
+
+
+def decaying_costs(states: int = 200, seed: int = 0) -> torch.Tensor:
+    """Costs `[states, 129]` that fall with the rank, at very different speeds and scales, and end at 0."""
+    generator = torch.Generator().manual_seed(seed)
+    speed, scale = torch.rand(states, 1, generator=generator), 10 ** (-6 * torch.rand(states, 1, generator=generator))
+    return scale * (torch.exp(-speed * torch.arange(129)) - torch.exp(-speed * 128))
+
+
+@pytest.mark.parametrize("average", [4, 8, 16, 40, 64])
+def test_allocation_spends_the_budget_better_than_equal_ranks(average):
+    cost = decaying_costs()
+    columns = uneven.allocate(cost, average)
+    assert set(columns.tolist()) <= {*uneven.RANKS, uneven.DENSE}
+    assert columns.sum() <= average * len(cost)
+
+    def total(columns):
+        rank = torch.where(columns == uneven.DENSE, 128, columns)
+        return cost.gather(1, rank[:, None]).sum()
+
+    if average in (8, 16):
+        assert columns.sum() == average * len(cost)
+        assert total(columns) < 0.5 * total(torch.full_like(columns, average))
+    if average == 64:
+        assert total(columns) == 0
+
+
+def test_allocation_is_the_best_one_for_a_few_states():
+    cost = decaying_costs(states=4, seed=3)
+    sizes = torch.tensor([*uneven.RANKS, uneven.DENSE])
+    every = torch.cartesian_prod(*[sizes] * 4)
+    every = every[every.sum(1) <= 16 * 4]
+    totals = sum(cost[i][torch.where(every[:, i] == uneven.DENSE, 128, every[:, i])] for i in range(4))
+    chosen = uneven.allocate(cost, 16)
+    # A price per column cannot reach every combination, so the choice may be slightly worse than the best.
+    assert totals[(every == chosen).all(1)].item() <= 1.5 * totals.min().item()
+
+
+def test_allocation_needs_room_for_the_smallest_rank():
+    with pytest.raises(ValueError, match="at least 4"):
+        uneven.allocate(decaying_costs(), 3)
+
+
+def test_places_fill_the_rows_without_overlap():
+    layers, heads = 6, 32
+    columns = uneven.allocate(decaying_costs(layers * heads), 16).view(layers, heads)
+    assert columns.sum() == layers * heads * 16  # the hardest case: no room to spare
+    taken = torch.zeros(layers, heads * 16)
+    for (row, start), size in zip(uneven.places(columns, heads * 16).view(-1, 2).tolist(), columns.flatten().tolist()):
+        assert start + size <= heads * 16
+        taken[row, start : start + size] += 1
+    assert (taken == 1).all()
+    with pytest.raises(ValueError, match="do not fit"):
+        uneven.places(columns, heads * 16 - uneven.DENSE)
+
+
+def test_groups_cover_every_head_once():
+    columns = torch.tensor([4, 64, 2, 4, 64, 16])
+    groups = uneven.groups(columns)
+    assert [g.columns for g in groups] == [2, 4, 16, 64] and [g.dense for g in groups] == [False, False, False, True]
+    assert sorted(torch.cat([g.heads for g in groups]).tolist()) == list(range(6))
+
+
+def test_costs_of_another_model_are_refused(tmp_path):
+    torch.save({"costs": {"output": decaying_costs(12)}}, tmp_path / "costs.pt")
+    assert uneven.load_columns(tmp_path / "costs.pt", 8, layers=3, heads=4).shape == (3, 4)
+    with pytest.raises(ValueError, match="holds 12 states"):
+        uneven.load_columns(tmp_path / "costs.pt", 8, layers=3, heads=8)
+
+
+def test_configuration_names():
+    config = AdaptiveState.parse("adaptive-u16-rebasis-bf16")
+    assert config == AdaptiveState(16, "rebasis", torch.bfloat16, uneven=True)
+    assert config.name == "adaptive-u16-rebasis-bf16" and config.repairs_in_turn
+    assert config.state_bytes(24, 32, 128, 128) == AdaptiveState(16, "rebasis", torch.bfloat16).state_bytes(
+        24, 32, 128, 128
+    )
+    assert AdaptiveState.parse("adaptive-u12-rebasis").columns == 12  # an average need not be a power of two
+    with pytest.raises(ValueError, match="only built for"):
+        AdaptiveState.parse("adaptive-u16-rotate")
+
+
+def test_dense_step_is_the_model_rule():
+    from transformers.models.qwen3_5.modeling_qwen3_5 import torch_recurrent_gated_delta_rule
+
+    generator = torch.Generator().manual_seed(0)
+    tokens, heads = 9, 3
+    q, k = torch.randn(2, tokens, heads, 16, generator=generator)
+    v = torch.randn(tokens, heads, 12, generator=generator)
+    log_decay, beta = -torch.rand(tokens, heads, generator=generator), torch.rand(tokens, heads, generator=generator)
+    expected, final = torch_recurrent_gated_delta_rule(
+        *(x[None] for x in (q, k, v)),
+        log_decay[None],
+        beta[None],
+        initial_state=None,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=False,
+    )
+    state = torch.zeros(heads, 12, 16)
+    for t in range(tokens):
+        # The model's rule scales the queries itself.
+        output, state = adaptive.dense_step(state, q[t] / 4, k[t], v[t], log_decay[t].exp(), beta[t])
+        assert torch.allclose(output, expected[0, t], atol=1e-5)
+    assert torch.allclose(state, final[0].mT, atol=1e-5)
