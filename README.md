@@ -58,7 +58,8 @@ Per-request state (our follow-up):
   Rank 8 takes 3 MiB but loses 8.9 ± 4.9 points, mostly because of the rank and not of bfloat16.
 - **Uneven ranks give the best result we have: 1.6 ± 3.1 points above dense on HMMT in the same 6 MiB**, 4.0 ±
   3.1 above rank 16 everywhere. Each state gets a rank by how much its error changes the model's output,
-  and the most demanding ones stay dense. At 3 MiB this does not help: [details](#uneven-ranks).
+  and the most demanding ones stay dense. An average of 12 (4.5 MiB) is level with dense as well (+0.1 ± 4.3); at
+  3 MiB uneven ranks do not help: [details](#uneven-ranks).
 - **No SVD per token.** An exact SVD after every token works (92.5%) but costs about 19 times
   the dense state update. Two cheap rules replace it: overwrite the weakest stored direction
   (`greedy`), optionally after one round of pairwise rotations (`rotate`). Both run as one
@@ -543,6 +544,7 @@ paired by problem over both years, with a 95% interval.
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | dense | 48 MiB | 61.4% | 69.2% | | 72.7% | 80.0% | | |
 | **uneven, average 16, `rebasis`, bf16** | 6 MiB | 66.7% | 70.8% | +3.6 ± 5.3 | 69.7% | 82.5% | -0.4 ± 2.9 | **+1.6 ± 3.1** |
+| uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 64.0% | 72.5% | +3.0 ± 6.4 | 67.4% | 80.0% | -2.8 ± 4.5 | +0.1 ± 4.3 |
 | rank 16, `rebasis`, bf16 | 6 MiB | 61.0% | 65.8% | -1.8 ± 5.6 | 66.3% | 80.8% | -3.0 ± 4.8 | -2.4 ± 3.5 |
 | rank 16, `rebasis` | 12 MiB | 62.1%¹ | | +0.8 ± 4.9 | 65.2%¹ | | -7.6 ± 6.5 | -3.4 ± 3.0 |
 | rank 15, `rebasis` (the paper's) | 12 MiB | 61.4% | 62.5% | -3.2 ± 5.0 | 64.4% | 75.8% | -6.3 ± 3.3 | -4.8 ± 3.2 |
@@ -558,8 +560,9 @@ paired by problem over both years, with a 95% interval.
 \* Lower bounds: these runs were stopped early, with 34, 40 and 99 answers still going (in the order
 of the table: 9B float32, 4B bf16, 9B bf16). They count as wrong.
 
-- **Uneven ranks at average 16 are the only format as good as dense over both models**, and 4.0 ± 3.1 points better than rank 16
-  everywhere in the same memory. That the 4B scores *above* dense must be partly luck: a compressed state holds
+- **Uneven ranks at average 16 and 12 are the only formats as good as dense over both models.** Average 16 is
+  4.0 ± 3.1 points better than rank 16 everywhere in the same memory. Average 12 is 2.5 ± 3.7 points better than
+  that with a quarter less memory, and 1.5 ± 2.9 below average 16: neither difference is certain. That the 4B scores *above* dense must be partly luck: a compressed state holds
   nothing that the dense one does not.
 - **What fails with `rotate` is stopping, not arithmetic.** The text stays coherent, but it keeps checking
   itself and never ends: at rank 16, 38 to 57 of 132 answers reach the token limit (dense: 12 to 22).
@@ -642,12 +645,15 @@ the same on chats with the slower reference.)
   smaller. It leaves out how errors feed into each other from token to token and layer to layer.
 - **At average 8 it does not help on HMMT**, although the drift is smaller too: -1.1 ± 3.4 points against rank 8
   everywhere. Its drift is still twice that of rank 16.
+- **Between 12 and 8 the score breaks down**: average 12 is 8.7 ± 5.6 points above average 8 on the problems of 2026.
+  We did not test anything in between.
 - Speed on the 4B, tokens per second against dense, one run each:
 
   | | per request | batch 32 | batch 128 | batch 256 | GSM8K |
   |---|---:|---:|---:|---:|---:|
   | uneven, average 16 | 12 MiB | 1.00x | 1.19x | 1.35x | 92.8% |
   | uneven, average 16, bf16 | 6 MiB | 0.98x | 1.23x | 1.42x | 92.1% |
+  | uneven, average 12, bf16 | 4.5 MiB | 1.00x | 1.27x | 1.47x | 92.6% |
   | uneven, average 8, bf16 | 3 MiB | 1.04x | 1.34x | 1.53x | 91.3% |
 
   At batch 32 it is slower than equal ranks: up to four kernel calls per layer instead of one, and their time
@@ -661,7 +667,8 @@ the same on chats with the slower reference.)
 ### Limits
 
 - `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is much better. That uneven
-  ranks at average 16 lose nothing on HMMT holds to about 2 points: 63 problems and 3 runs per model cannot show less.
+  ranks lose nothing on HMMT holds to about 2 points at average 16 and 4 points at average 12: 63 problems and 3
+  runs per model cannot show less.
 - Uneven ranks are calibrated per model, on the 4B and the 9B so far, and only built for `rebasis`.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
@@ -857,8 +864,10 @@ Things that differ from the paper and may explain part of the gap:
   | Qwen3.5-9B, per-request rank 8, `rebasis`, bf16 | 99.5%, 0.006 | 97.6%, 0.034 |
   | uneven, average 16, `rebasis` (4B) | 99.2%, 0.006 | 98.6%, 0.016 |
   | uneven, average 16, `rebasis`, bf16 (4B) | 99.5%, 0.006 | 98.2%, 0.018 |
+  | uneven, average 12, `rebasis`, bf16 (4B) | 99.5%, 0.007 | 97.9%, 0.022 |
   | uneven, average 8, `rebasis`, bf16 (4B) | 99.5%, 0.006 | 96.8%, 0.039 |
   | Qwen3.5-9B, uneven, average 16, `rebasis`, bf16 | 99.8%, 0.006 | 98.8%, 0.015 |
+  | Qwen3.5-9B, uneven, average 12, `rebasis`, bf16 | 99.6%, 0.005 | 98.4%, 0.019 |
   | Qwen3.5-9B, uneven, average 8, `rebasis`, bf16 | 99.6%, 0.006 | 97.1%, 0.034 |
 
   The last column also shows how close each server stays to the dense model.
