@@ -49,11 +49,12 @@ Per-request state (our follow-up):
   73.6% on GSM8K, and 84.8% instead of 23.4% in reasoning mode.
 - **On answers of up to 81,920 tokens our `rotate` rule fails and ReBasis's rule holds.** On HMMT
   2026, `rotate` loses 11 to 12 points at rank 16 and far more at rank 8, because many answers never
-  end. Our rebuild of ReBasis's rule in the same server is 1 point above to 8 points below dense:
+  end. Our rebuild of ReBasis's rule in the same server loses 3 points at rank 16 and 6 at rank 8:
   [details](#very-long-answers-hmmt-february-2026). **Use `rebasis` for long reasoning.**
 - **ReBasis's rule also works in bfloat16, with a repair step we added.** Rank 16 then takes 6 MiB per
   request and scores within the noise of float32 and of dense on HMMT (4.2 ± 5.5 points below dense
-  over both models). Rank 8 takes 3 MiB, 16x less than dense, but loses 8.7 ± 5.1 points there.
+  over both models). Rank 8 takes 3 MiB, 16x less than dense, but loses 8.5 ± 5.3 points there. That is
+  mostly the rank and not bfloat16: rank 8 in float32 loses 6.4 ± 5.7.
 - **No SVD per token.** An exact SVD after every token works (92.5%) but costs about 19 times
   the dense state update. Two cheap rules replace it: overwrite the weakest stored direction
   (`greedy`), optionally after one round of pairwise rotations (`rotate`). Both run as one
@@ -531,15 +532,16 @@ chats the largest basis error is 1e-5. In bfloat16 it does. We compared four rep
 
 The test of the ReBasis paper: 33 competition problems, 4 answers each, reasoning mode, up to 81,920
 tokens per answer, same sampling settings. The difference from dense is paired by problem, with a
-95% interval. "Cut off" counts answers that reached the token limit.
+95% interval. "Cut off" counts answers that reached the token limit. The `rebasis` rows at rank 8 are the
+mean of two runs with different random seeds, all others are one run.
 
 | state | per request | 4B score | against dense | cut off | 9B score | against dense | cut off |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | dense | 48 MiB | 61.4% | | 22 | 72.0% | | 13 |
 | rank 16, `rebasis` | 12 MiB | 62.1% | +0.8 ± 5.6 | 28 | 65.2% | -6.8 ± 7.8 | 22 |
-| rank 8, `rebasis` | 6 MiB | 60.6% | -0.8 ± 6.1 | 21 | 63.6% | -8.3 ± 6.9 | 26 |
+| rank 8, `rebasis` | 6 MiB | 58.7% | -2.7 ± 6.2 | 21, 22 | 61.7% | -10.2 ± 6.8 | 26, 29 |
 | rank 16, `rebasis`, bf16 | 6 MiB | 59.1% | -2.3 ± 6.8 | 25 | 65.9% | -6.1 ± 7.0 | 15 |
-| rank 8, `rebasis`, bf16 | 3 MiB | 54.5% | -6.8 ± 6.0 | 25 | 61.4% | -10.6 ± 7.7 | 23 |
+| rank 8, `rebasis`, bf16 | 3 MiB | 55.7% | -5.7 ± 5.4 | 25, 23 | 60.6% | -11.4 ± 7.0 | 23, 23 |
 | rank 16, `rotate` | 12 MiB | | | | 59.8% | -12.1 ± 6.7 | 45 |
 | rank 16, `rotate`, bf16 | 6 MiB | 50.0% | -11.4 ± 8.0 | 57 | 61.4% | -10.6 ± 6.7 | 38 |
 | rank 8, `rotate` | 6 MiB | | | | 37.1%* | -34.8 ± 12.7 | 75 |
@@ -553,24 +555,27 @@ of the table: 9B float32, 4B bf16, 9B bf16). They count as cut off and wrong.
 - **bfloat16 is not the cause.** At rank 16 on the 9B it scores the same as float32. At rank 8 its run
   was stopped too early to compare scores; within 24,000 tokens, which every answer of both runs
   reached, 12 answers had ended in bf16 and 10 in float32.
-- **The drop rule is.** On the 9B at rank 8 `rebasis` scores 26.5 ± 11.5 points more than `rotate`, and
-  within 48,000 tokens, which every answer of both runs reached, it has 75 right answers against 34. At
+- **The drop rule is.** On the 9B at rank 8 `rebasis` scores 24.6 ± 11.1 points more than `rotate`, and
+  within 48,000 tokens, which every answer of both runs reached, its first run has 75 right answers against 34. At
   rank 16 the gap in the score, 5.3 ± 7.3, is within the noise, but half as many answers are cut off.
-- **`rebasis` in bfloat16: rank 16 holds, rank 8 loses.** Both models together, paired by problem:
+- **With `rebasis`, rank 16 stays within the noise of dense and rank 8 does not, in float32 or bfloat16.**
+  Both models together, paired by problem:
 
   | `rebasis` | against dense | bf16 against float32 |
   |---|---:|---:|
   | rank 16 | -3.0 ± 3.8 | |
   | rank 16, bf16 | -4.2 ± 5.5 | -1.1 ± 3.6 |
-  | rank 8 | -4.5 ± 5.5 | |
-  | rank 8, bf16 | -8.7 ± 5.1 | -4.2 ± 4.7 |
+  | rank 8 (two runs) | -6.4 ± 5.7 | |
+  | rank 8, bf16 (two runs) | -8.5 ± 5.3 | -2.1 ± 3.3 |
 
-  Rank 8 in bf16 is the only one of these below dense by more than the noise. Whether bfloat16 itself adds
-  to the loss at rank 8 is open: the drift test sees no difference, and one run per model cannot tell.
-  The answers do end (23 to 25 cut off), so this is not how `rotate` fails: at rank 8 in bf16 `rebasis`
-  scores 26.5 ± 11.5 (4B) and 36.4 ± 14.0 (9B) points more.
-- **On the 9B `rebasis` may still lose something**: 5 to 11 points in five runs, where the paper reports
-  no loss at rank 15 (71.2% for both). 33 problems cannot settle a difference of that size. The paper's
+  At rank 8, bfloat16 was 4.2 ± 4.7 points below float32 in the first pair of runs and level with it
+  (0.0 ± 3.7) in the second. So the rank costs more than the rounding: over both number formats rank 8 is
+  3.9 ± 3.5 points below rank 16. Its answers do end (21 to 29 cut off), so this is not how `rotate`
+  fails: in bf16 at rank 8 `rebasis` scores 27.7 ± 11.8 (4B) and 35.6 ± 13.6 (9B) points more.
+- **One run says little.** Repeating a run with other random seeds moved its score by 2 to 4 points; from the
+  spread of the 4 answers per problem we expect up to 4 to 5 (95%). Dense is also a single run per model.
+- **On the 9B `rebasis` loses more**: 5 to 12 points in seven runs, where the paper reports
+  no loss at rank 15 (71.2% for both). At rank 16 that is still within the noise of 33 problems. The paper's
   scores are 62.9% on the 4B at rank 15 (dense 63.6%), and 71.2% / 53.8% on the 9B at rank 15 / 7.
 - `rebasis` here is a rebuild. The paper counts its workspace column in the memory but not in the rank,
   so its r15 has the size of our rank 16 and one direction less. It does not say where its inverse
@@ -594,7 +599,7 @@ The final kernel had no broken state in 4.4 billion updates of made-up states ch
 
 - `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is much better, but
   every version of it scores a little below dense when both models are taken together. 33 problems show a
-  clear loss only for rank 8 in bfloat16; losses of up to 5 points in the others would not show.
+  clear loss only at rank 8; a loss of up to 5 points at rank 16 would not show.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
   the price of the extra prompt work.
