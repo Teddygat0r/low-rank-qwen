@@ -13,6 +13,7 @@
 #                                      # scripts/setup_leapquant.sh
 #   scripts/experiments.sh hmmt        # answers of up to 81,920 tokens, 40 to 60 minutes per job; needs the
 #                                      # file named in `_hmmt` (src/lowrank_qwen/data.py)
+#   scripts/experiments.sh uneven      # calibrate uneven ranks; `uneven run` afterwards for speed and HMMT
 #
 # Every other job is a few minutes on one GPU; the time limits are kept short so that the jobs fit
 # into gaps of a busy queue.
@@ -170,8 +171,29 @@ hmmt)
         done
     done
     ;;
+uneven)
+    # Once `calibrate_ranks` has ended for both models, merge its parts and call this section again with `run`.
+    if [ "${2:-}" != run ]; then
+        for model in Qwen3.5-4B Qwen3.5-9B; do
+            for part in 0 1 2 3; do gpu 00:12:00 scripts/calibrate_ranks.py --model "Qwen/$model" --part $part/4; done
+            echo "then: python scripts/calibrate_ranks.py --model Qwen/$model --merge" >&2
+        done
+        exit
+    fi
+    for config in adaptive-u16-rebasis{,-bf16} adaptive-u8-rebasis-bf16; do
+        sbatch --parsable -p background --time=00:12:00 slurm/compare.sbatch Qwen/Qwen3.5-4B "$config"
+    done
+    for model in Qwen3.5-4B Qwen3.5-9B; do
+        gpu 00:20:00 scripts/direction_drift.py --model "Qwen/$model"
+        for run in adaptive-u{16,8}-rebasis-bf16:hmmt:33: adaptive-u{16,8}-rebasis-bf16:hmmt:33:-run2 adaptive-u16-rebasis-bf16:hmmt25:30:; do
+            IFS=: read -r config benchmark count suffix <<<"$run"
+            LABEL="$config$suffix" MODEL="Qwen/$model" MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
+                bench 01:00:00 "$config" "$benchmark:$count" --out-dir "results/compare/$model"
+        done
+    done
+    ;;
 *)
-    echo "usage: $0 quick|variants|long|throughput|adaptive|chat|spectra|compare|hmmt" >&2
+    echo "usage: $0 quick|variants|long|throughput|adaptive|chat|spectra|compare|hmmt|uneven" >&2
     exit 1
     ;;
 esac

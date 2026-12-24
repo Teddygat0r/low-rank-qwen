@@ -20,12 +20,13 @@ work without the paper's extra machinery?
 
 ## Short answer
 
-All numbers are from 2026-12-21 to 2026-12-23: GSM8K = first 1000 test problems, MMLU = 500
+All numbers are from 2026-12-21 to 2026-12-24: GSM8K = first 1000 test problems, MMLU = 500
 random test questions, one H200 per run.
 
 **A fixed basis does not get this model to rank 16. A basis that follows each request does,
 and it needs no SVD while decoding. For very long answers it has to drop the weakest direction
-almost exactly, as ReBasis does; our own cheaper rule fails there.**
+almost exactly, as ReBasis does; our own cheaper rule fails there. Giving every state the rank it needs,
+16 on average, closes what gap was left to the dense model.**
 
 | state | per request | GSM8K | GSM8K, reasoning mode | decode speed at batch 256 |
 |---|---:|---:|---:|---:|
@@ -37,8 +38,9 @@ almost exactly, as ReBasis does; our own cheaper rule fails there.**
 | per-request, rank 8 | 6 MiB | 91.6% | 84.8% | 1.67x |
 | per-request, rank 16, bf16 | 6 MiB | 92.5% | 84.7% | 1.54x |
 | per-request, rank 8, bf16 | 3 MiB | 91.5% | 85.3% | 1.68x |
+| per-request, uneven ranks (16 on average), `rebasis`, bf16 | 6 MiB | 92.1% | not run | 1.42x |
 
-(Per-request rows use the `rotate` rule; states are float32 unless marked bf16. Reasoning mode
+(The other per-request rows use the `rotate` rule; states are float32 unless marked bf16. Reasoning mode
 samples its tokens; these are the first of two runs each, and single runs for bf16, see
 [Per-request low-rank state](#per-request-low-rank-state).)
 
@@ -48,13 +50,15 @@ Per-request state (our follow-up):
   Rank 8 per request uses the same 6 MiB as a fixed rank-16 basis and scores 91.6% instead of
   73.6% on GSM8K, and 84.8% instead of 23.4% in reasoning mode.
 - **On answers of up to 81,920 tokens our `rotate` rule fails and ReBasis's rule holds.** On HMMT
-  2026, `rotate` loses 11 to 12 points at rank 16 and far more at rank 8, because many answers never
-  end. Our rebuild of ReBasis's rule in the same server loses 3 points at rank 16 and 6 at rank 8:
-  [details](#very-long-answers-hmmt-february-2026). **Use `rebasis` for long reasoning.**
+  2026, `rotate` loses 11 to 13 points at rank 16 and far more at rank 8, because many answers never
+  end. Our rebuild of ReBasis's rule in the same server loses 2 to 3 points at rank 16 and 7 at rank 8:
+  [details](#very-long-answers-hmmt). **Use `rebasis` for long reasoning.**
 - **ReBasis's rule also works in bfloat16, with a repair step we added.** Rank 16 then takes 6 MiB per
-  request and scores within the noise of float32 and of dense on HMMT (4.2 ± 5.5 points below dense
-  over both models). Rank 8 takes 3 MiB, 16x less than dense, but loses 8.5 ± 5.3 points there. That is
-  mostly the rank and not bfloat16: rank 8 in float32 loses 6.4 ± 5.7.
+  request, 8x less than dense, and scores 2.4 ± 3.5 points below dense on HMMT (4B and 9B together).
+  Rank 8 takes 3 MiB but loses 8.9 ± 4.9 points, mostly because of the rank and not of bfloat16.
+- **Uneven ranks give the best result we have: 1.6 ± 3.1 points above dense on HMMT in the same 6 MiB**, 4.0 ±
+  3.1 above rank 16 everywhere. Each state gets a rank by how much its error changes the model's output,
+  and the most demanding ones stay dense. At 3 MiB this does not help: [details](#uneven-ranks).
 - **No SVD per token.** An exact SVD after every token works (92.5%) but costs about 19 times
   the dense state update. Two cheap rules replace it: overwrite the weakest stored direction
   (`greedy`), optionally after one round of pairwise rotations (`rotate`). Both run as one
@@ -528,60 +532,44 @@ chats the largest basis error is 1e-5. In bfloat16 it does. We compared four rep
   updates, but the basis error reached 0.25 (float32 on the same inputs: 0.18). The real chats stay
   far below that.
 
-### Very long answers: HMMT February 2026
+### Very long answers: HMMT
 
-The test of the ReBasis paper: 33 competition problems, 4 answers each, reasoning mode, up to 81,920
-tokens per answer, same sampling settings. The difference from dense is paired by problem, with a
-95% interval. "Cut off" counts answers that reached the token limit. The `rebasis` rows at rank 8 are the
-mean of two runs with different random seeds, all others are one run.
+The test of the ReBasis paper: the 33 problems of HMMT February 2026, 4 answers each, reasoning mode, up to
+81,920 tokens per answer, same sampling settings. We added the 30 problems of 2025. Scores of 2026 are the mean
+of two runs with different random seeds, those marked ¹ and all of 2025 are one run. The difference from dense is
+paired by problem over both years, with a 95% interval.
 
-| state | per request | 4B score | against dense | cut off | 9B score | against dense | cut off |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| dense | 48 MiB | 61.4% | | 22 | 72.0% | | 13 |
-| rank 16, `rebasis` | 12 MiB | 62.1% | +0.8 ± 5.6 | 28 | 65.2% | -6.8 ± 7.8 | 22 |
-| rank 8, `rebasis` | 6 MiB | 58.7% | -2.7 ± 6.2 | 21, 22 | 61.7% | -10.2 ± 6.8 | 26, 29 |
-| rank 16, `rebasis`, bf16 | 6 MiB | 59.1% | -2.3 ± 6.8 | 25 | 65.9% | -6.1 ± 7.0 | 15 |
-| rank 8, `rebasis`, bf16 | 3 MiB | 55.7% | -5.7 ± 5.4 | 25, 23 | 60.6% | -11.4 ± 7.0 | 23, 23 |
-| rank 16, `rotate` | 12 MiB | | | | 59.8% | -12.1 ± 6.7 | 45 |
-| rank 16, `rotate`, bf16 | 6 MiB | 50.0% | -11.4 ± 8.0 | 57 | 61.4% | -10.6 ± 6.7 | 38 |
-| rank 8, `rotate` | 6 MiB | | | | 37.1%* | -34.8 ± 12.7 | 75 |
-| rank 8, `rotate`, bf16 | 3 MiB | 28.0%* | -33.3 ± 12.9 | 90 | 25.0%* | -47.0 ± 14.3 | 99 |
+| state | per request | 4B, 2026 | 4B, 2025 | against dense | 9B, 2026 | 9B, 2025 | against dense | both models |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| dense | 48 MiB | 61.4% | 69.2% | | 72.7% | 80.0% | | |
+| **uneven, average 16, `rebasis`, bf16** | 6 MiB | 66.7% | 70.8% | +3.6 ± 5.3 | 69.7% | 82.5% | -0.4 ± 2.9 | **+1.6 ± 3.1** |
+| rank 16, `rebasis`, bf16 | 6 MiB | 61.0% | 65.8% | -1.8 ± 5.6 | 66.3% | 80.8% | -3.0 ± 4.8 | -2.4 ± 3.5 |
+| rank 16, `rebasis` | 12 MiB | 62.1%¹ | | +0.8 ± 4.9 | 65.2%¹ | | -7.6 ± 6.5 | -3.4 ± 3.0 |
+| rank 15, `rebasis` (the paper's) | 12 MiB | 61.4% | 62.5% | -3.2 ± 5.0 | 64.4% | 75.8% | -6.3 ± 3.3 | -4.8 ± 3.2 |
+| uneven, average 8, `rebasis`, bf16 | 3 MiB | 54.5% | | -6.8 ± 5.2 | 59.5% | | -13.3 ± 7.1 | -10.0 ± 4.6 |
+| rank 8, `rebasis`, bf16 | 3 MiB | 55.7% | | -5.7 ± 4.6 | 60.6% | | -12.1 ± 6.8 | -8.9 ± 4.9 |
+| rank 8, `rebasis` | 6 MiB | 58.7% | | -2.7 ± 5.4 | 61.7% | | -11.0 ± 6.7 | -6.8 ± 5.3 |
+| rank 7, `rebasis` (the paper's) | 6 MiB | | | | 57.6%¹ | 58.3% | -18.3 ± 6.6 | |
+| rank 16, `rotate` | 12 MiB | | | | 59.8%¹ | | -12.9 ± 7.1 | |
+| rank 16, `rotate`, bf16 | 6 MiB | 50.0%¹ | | -11.4 ± 7.9 | 61.4%¹ | | -11.4 ± 6.6 | -11.4 ± 6.2 |
+| rank 8, `rotate` | 6 MiB | | | | 37.1%¹* | | -35.6 ± 12.8 | |
+| rank 8, `rotate`, bf16 | 3 MiB | 28.0%¹* | | -33.3 ± 12.7 | 25.0%¹* | | -47.7 ± 14.3 | -40.5 ± 12.7 |
 
 \* Lower bounds: these runs were stopped early, with 34, 40 and 99 answers still going (in the order
-of the table: 9B float32, 4B bf16, 9B bf16). They count as cut off and wrong.
+of the table: 9B float32, 4B bf16, 9B bf16). They count as wrong.
 
-- **What fails with `rotate` is stopping, not arithmetic.** The text stays coherent, but it keeps
-  checking itself and never ends. Of the answers that do end, 85 to 100% are right (dense: 74 and 80%).
-- **bfloat16 is not the cause.** At rank 16 on the 9B it scores the same as float32. At rank 8 its run
-  was stopped too early to compare scores; within 24,000 tokens, which every answer of both runs
-  reached, 12 answers had ended in bf16 and 10 in float32.
-- **The drop rule is.** On the 9B at rank 8 `rebasis` scores 24.6 ± 11.1 points more than `rotate`, and
-  within 48,000 tokens, which every answer of both runs reached, its first run has 75 right answers against 34. At
-  rank 16 the gap in the score, 5.3 ± 7.3, is within the noise, but half as many answers are cut off.
-- **With `rebasis`, rank 16 stays within the noise of dense and rank 8 does not, in float32 or bfloat16.**
-  Both models together, paired by problem:
-
-  | `rebasis` | against dense | bf16 against float32 |
-  |---|---:|---:|
-  | rank 16 | -3.0 ± 3.8 | |
-  | rank 16, bf16 | -4.2 ± 5.5 | -1.1 ± 3.6 |
-  | rank 8 (two runs) | -6.4 ± 5.7 | |
-  | rank 8, bf16 (two runs) | -8.5 ± 5.3 | -2.1 ± 3.3 |
-
-  At rank 8, bfloat16 was 4.2 ± 4.7 points below float32 in the first pair of runs and level with it
-  (0.0 ± 3.7) in the second. So the rank costs more than the rounding: over both number formats rank 8 is
-  3.9 ± 3.5 points below rank 16. Its answers do end (21 to 29 cut off), so this is not how `rotate`
-  fails: in bf16 at rank 8 `rebasis` scores 27.7 ± 11.8 (4B) and 35.6 ± 13.6 (9B) points more.
-- **One run says little.** Repeating a run with other random seeds moved its score by 2 to 4 points; from the
-  spread of the 4 answers per problem we expect up to 4 to 5 (95%). Dense is also a single run per model.
-- **On the 9B `rebasis` loses more**: 5 to 12 points in seven runs. At rank 16 (float32 and bf16 together)
-  it is 6.4 ± 6.7 below dense, on the 4B 0.8 ± 5.4.
-- **The paper does not contradict this.** It has the same 33 problems and 4 answers each, so the same noise:
-  at rank 15 it reports -0.8 (-6.4 to +4.9) on the 4B and 0.0 (-7.0 to +7.0) on the 9B. On LiveCodeBench,
-  with 131 problems, its 9B at rank 15 does lose: 4.4 points (1.1 to 7.7). At rank 7 its 9B falls from 71.2%
-  to 53.8% on HMMT; our rank 8 keeps one direction more and loses 10 to 11 points.
-- **A small loss at rank 16 is likely and not proven.** 33 problems cannot settle a loss of 4 points: by the
-  spread between problems we expect ± 4.5 with two runs of each format and ± 3.8 with four.
+- **Uneven ranks at average 16 are the only format as good as dense over both models**, and 4.0 ± 3.1 points better than rank 16
+  everywhere in the same memory. That the 4B scores *above* dense must be partly luck: a compressed state holds
+  nothing that the dense one does not.
+- **What fails with `rotate` is stopping, not arithmetic.** The text stays coherent, but it keeps checking
+  itself and never ends: at rank 16, 38 to 57 of 132 answers reach the token limit (dense: 12 to 22).
+- **The drop rule is the cause, not bfloat16.** On the 9B at rank 8 `rebasis` scores 24.6 ± 11.1 points more than
+  `rotate`. And `rebasis` in bf16 is level with float32 at rank 16 (0.0 ± 3.2) and near it at rank 8 (-2.1 ± 3.3).
+- **Against the paper's own numbers.** At rank 7 its 9B falls from 71.2% to 53.8%, ours by 18.3 ± 6.6 points: the
+  same. At rank 15 it reports -0.8 (-6.4 to +4.9) on the 4B and 0.0 (-7.0 to +7.0) on the 9B, where we lose 6.3 ±
+  3.3. With its 33 problems such a loss is easy to miss. On LiveCodeBench, with 131 problems, its
+  9B at rank 15 does lose: 4.4 points (1.1 to 7.7).
+- **One run says little.** Repeating a run with other random seeds moved its score by up to 4 points.
 - `rebasis` here is a rebuild. The paper counts its workspace column in the memory but not in the rank,
   so its r15 has the size of our rank 16 and one direction less. It does not say where its inverse
   iteration starts or how it accepts a new direction; we start from the column that is weakest given
@@ -600,11 +588,81 @@ of the table: 9B float32, 4B bf16, 9B bf16). They count as cut off and wrong.
 
 The final kernel had no broken state in 4.4 billion updates of made-up states chosen to be difficult.
 
+### Do errors build up? The strongest directions over 100,000 tokens
+
+`scripts/direction_drift.py` runs the dense model over one text of 100,000 tokens (two HMMT answers) and follows
+the exact state, its strongest directions, and the low-rank states next to it. `direction_drift_heads.py` splits
+the errors by head. One text per model.
+
+| error of the state, whole text | 4B | 9B |
+|---|---:|---:|
+| best possible at rank 16 | 7.1% | 8.0% |
+| `rebasis`, rank 16 | 8.0% | 9.1% |
+| `rebasis`, rank 16, bf16 | 9.2% | 10.3% |
+| best possible at rank 8 | 12.8% | 14.3% |
+| `rebasis`, rank 8 | 14.1% | 15.8% |
+
+- **The directions change a lot**: in the median head, half of the strongest 16 are others after 512 tokens.
+- **Errors build up only at first.** One token after an exact reset the error is that of the best rank-16
+  state. It grows for some thousand tokens (4B: 7.1%, 7.6% after 256 tokens, 7.9% after 4,096) and then stays
+  (8.0% without any reset).
+- **The important directions are not missed**: at rank 16 one of the true top 4 in at most 0.1% of the cases, of
+  numbers 5 to 8 in 0.8%, of numbers 9 to 16 in 15%. Only at rank 8 are the missed ones mostly built by many small
+  writes (260 to 390 tokens, against 18 for those it holds).
+- **What is left is the rank itself, and it is very uneven**: a quarter of the states makes 86% of the squared
+  error, mostly those that remember for thousands of tokens.
+
+### Uneven ranks
+
+`adaptive-u16-rebasis[-bf16]` takes the memory of rank 16, but gives every state rank 4, 8 or 16, or keeps it
+dense (`src/lowrank_qwen/uneven.py`). A dense 128 x 128 matrix is as large as the factors of rank 64, so there is no point
+in ranks above that, and the fused kernel is slow above 16.
+
+**How the ranks are chosen.** `scripts/calibrate_ranks.py` runs the dense model over 24 texts of 4,096 tokens (long
+chats and worked GSM8K answers, no HMMT) and measures for every state what each rank would cost. The cost is
+the change of the model's next-token distribution (KL divergence, to second order), from one backward pass per
+text. `uneven.allocate` then finds the ranks with the smallest total cost in the given memory. It takes about
+10 minutes on four GPUs, once per model.
+
+| drift from dense (KL), float32 | 4B, chats | 4B, HMMT answers | 9B, chats | 9B, HMMT answers |
+|---|---:|---:|---:|---:|
+| rank 16 everywhere | 0.056 | 0.0101 | 0.062 | 0.0093 |
+| **uneven, average 16** | 0.020 | 0.0060 | 0.024 | 0.0051 |
+| uneven, average 12 | 0.031 | 0.0100 | 0.035 | 0.0095 |
+| rank 8 everywhere | 0.108 | 0.0307 | 0.105 | 0.0286 |
+| uneven, average 8 | 0.062 | 0.0245 | 0.071 | 0.0185 |
+
+(8 texts of 8,192 tokens each, with the fused kernels; the script was not kept. `scripts/fidelity.py` measures
+the same on chats with the slower reference.)
+
+- **What is measured matters.** Ranks chosen by the lost share of the state's energy do not help (4B, average 16:
+  0.067 on chats, 0.0104 on HMMT answers). Ten of the 768 states, all in the first six linear-attention layers, make 75% of the
+  predicted cost, and two of them lose almost no energy.
+- The prediction is too optimistic: it promised a drift more than 10 times smaller, and it became 2 to 3 times
+  smaller. It leaves out how errors feed into each other from token to token and layer to layer.
+- **At average 8 it does not help on HMMT**, although the drift is smaller too: -1.1 ± 3.4 points against rank 8
+  everywhere. Its drift is still twice that of rank 16.
+- Speed on the 4B, tokens per second against dense, one run each:
+
+  | | per request | batch 32 | batch 128 | batch 256 | GSM8K |
+  |---|---:|---:|---:|---:|---:|
+  | uneven, average 16 | 12 MiB | 1.00x | 1.19x | 1.35x | 92.8% |
+  | uneven, average 16, bf16 | 6 MiB | 0.98x | 1.23x | 1.42x | 92.1% |
+  | uneven, average 8, bf16 | 3 MiB | 1.04x | 1.34x | 1.53x | 91.3% |
+
+  At batch 32 it is slower than equal ranks: up to four kernel calls per layer instead of one, and their time
+  hardly depends on the batch size below 256.
+- Two traps in the kernels, both found by timing the server's own code: a program that holds a whole dense state
+  in 32 threads, and addresses that come from a table, which hide from the compiler that they are aligned
+  (rank 16 took 3.9 ms instead of 1.7 ms).
+- **The parts are not new.** FastRebase and SinkState also give states different ranks and keep some dense, by the
+  size of the state's singular values. We have not searched for others who choose ranks by the effect on the output.
+
 ### Limits
 
-- `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is much better, but
-  every version of it scores a little below dense when both models are taken together. 33 problems show a
-  clear loss only at rank 8; a loss of up to 5 points at rank 16 would not show.
+- `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is much better. That uneven
+  ranks at average 16 lose nothing on HMMT holds to about 2 points: 63 problems and 3 runs per model cannot show less.
+- Uneven ranks are calibrated per model, on the 4B and the 9B so far, and only built for `rebasis`.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
   the price of the extra prompt work.
@@ -636,7 +694,7 @@ kernel. It drops the weakest direction almost exactly (three inverse iterations 
 where `rotate` does one cheap round of rotations. It keeps float32 factors, does not discuss errors of
 the basis, and names low rank plus quantisation as future work. It released no code that we know
 of. Our rebuild of its drop rule is tested in
-[Very long answers](#very-long-answers-hmmt-february-2026), where it beats `rotate`; it is **not part of the
+[Very long answers](#very-long-answers-hmmt), where it beats `rotate`; it is **not part of the
 comparison below**, which used `rotate` and answers of up to 4,096 tokens. The paper reports up to 1.61x on Qwen3.5-4B at batch 256 (rank 15,
 in vLLM on an RTX PRO 6000).
 
@@ -761,7 +819,7 @@ Things that differ from the paper and may explain part of the gap:
 
 ## How it is checked
 
-- `tests/` (122 CPU tests, 45 GPU tests; the LeapQuant one needs `.venv-leapquant`).
+- `tests/` (136 CPU tests, 53 GPU tests; the LeapQuant one needs `.venv-leapquant`).
   - Fixed basis: the compact recurrence equals the dense recurrence fed with projected keys;
     chunked and token-by-token kernels agree; a full-rank basis reproduces the dense model;
     SGLang's kernels on compact states match the PyTorch reference for batched prefill and
@@ -778,6 +836,8 @@ Things that differ from the paper and may explain part of the gap:
     its fused kernel matches the PyTorch rule on random tokens and on repeating tokens (the second
     one fails with the kernel that broke on real states). In bfloat16, repairing the columns in turn
     restores the basis and keeps the state.
+  - Uneven ranks: the memory adds up and nothing overlaps; the allocation beats equal ranks; on states scattered
+    over the pool, prompts and decode steps match the reference and touch nothing else.
   - Published methods: every format follows a dense state through 66 decode steps, including a
     request that joins halfway; buffered tokens are exact until the first clean-up; FastRebase's
     clean-up equals its Algorithm 1 and SinkState's equals an exact SVD, in float64.
@@ -795,8 +855,14 @@ Things that differ from the paper and may explain part of the gap:
   | Qwen3.5-9B, per-request rank 8, `rebasis` | 99.7%, 0.006 | 97.7%, 0.033 |
   | Qwen3.5-9B, per-request rank 16, `rebasis`, bf16 | 100.0%, 0.005 | 99.4%, 0.016 |
   | Qwen3.5-9B, per-request rank 8, `rebasis`, bf16 | 99.5%, 0.006 | 97.6%, 0.034 |
+  | uneven, average 16, `rebasis` (4B) | 99.6%, 0.006 | 98.3%, 0.017 |
+  | uneven, average 16, `rebasis`, bf16 (4B) | 99.2%, 0.006 | 98.3%, 0.017 |
+  | uneven, average 8, `rebasis`, bf16 (4B) | 99.4%, 0.007 | 96.8%, 0.039 |
+  | Qwen3.5-9B, uneven, average 16, `rebasis`, bf16 | 99.9%, 0.005 | 98.7%, 0.015 |
+  | Qwen3.5-9B, uneven, average 8, `rebasis`, bf16 | 99.7%, 0.006 | 97.2%, 0.034 |
 
-  The last column also shows how close each server stays to the dense model.
+  The last column also shows how close each server stays to the dense model. The servers with uneven ranks were
+  checked before their kernels were made faster; the tests ran again afterwards.
 - Long chats: the client checks on every turn that the server saw exactly the expected tokens
   and re-read only what the mode says, and dense scores the same in both modes.
 - Serving a rank-128 fixed basis (a pure rotation) through the plug-in gives dense accuracy.
@@ -809,12 +875,13 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/hf_reference.py` | PyTorch reference of both kinds of low-rank state; state recorder for calibration |
 | `src/lowrank_qwen/sglang_ext/gdn_subspace.py` | SGLang plug-in, fixed basis: compact state pool and projecting GDN kernels |
 | `src/lowrank_qwen/adaptive.py` | per-request factors in plain PyTorch: the token step, the four rules, prompt-end compression |
+| `src/lowrank_qwen/uneven.py` | uneven ranks: choosing them from the calibrated costs, and where each state goes in the pool |
 | `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode) and `kernels.py` (fused Triton kernels) |
 | `src/lowrank_qwen/sglang_states.py` | what all per-request plug-ins share: the hooks into SGLang and the `StateStore` interface of a state format |
 | `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |
 | `src/lowrank_qwen/spectra.py`, `formats.py` | recorded singular values, the ranks that follow; size and memory traffic of every format |
 | `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |
-| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `record_spectra`, `check_against_reference`, `fidelity`, reports, `experiments.sh` |
+| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
 | `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
 
 `artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.
