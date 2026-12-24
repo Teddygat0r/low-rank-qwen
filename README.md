@@ -574,9 +574,14 @@ of the table: 9B float32, 4B bf16, 9B bf16). They count as cut off and wrong.
   fails: in bf16 at rank 8 `rebasis` scores 27.7 ± 11.8 (4B) and 35.6 ± 13.6 (9B) points more.
 - **One run says little.** Repeating a run with other random seeds moved its score by 2 to 4 points; from the
   spread of the 4 answers per problem we expect up to 4 to 5 (95%). Dense is also a single run per model.
-- **On the 9B `rebasis` loses more**: 5 to 12 points in seven runs, where the paper reports
-  no loss at rank 15 (71.2% for both). At rank 16 that is still within the noise of 33 problems. The paper's
-  scores are 62.9% on the 4B at rank 15 (dense 63.6%), and 71.2% / 53.8% on the 9B at rank 15 / 7.
+- **On the 9B `rebasis` loses more**: 5 to 12 points in seven runs. At rank 16 (float32 and bf16 together)
+  it is 6.4 ± 6.7 below dense, on the 4B 0.8 ± 5.4.
+- **The paper does not contradict this.** It has the same 33 problems and 4 answers each, so the same noise:
+  at rank 15 it reports -0.8 (-6.4 to +4.9) on the 4B and 0.0 (-7.0 to +7.0) on the 9B. On LiveCodeBench,
+  with 131 problems, its 9B at rank 15 does lose: 4.4 points (1.1 to 7.7). At rank 7 its 9B falls from 71.2%
+  to 53.8% on HMMT; our rank 8 keeps one direction more and loses 10 to 11 points.
+- **A small loss at rank 16 is likely and not proven.** 33 problems cannot settle a loss of 4 points: by the
+  spread between problems we expect ± 4.5 with two runs of each format and ± 3.8 with four.
 - `rebasis` here is a rebuild. The paper counts its workspace column in the memory but not in the rank,
   so its r15 has the size of our rank 16 and one direction less. It does not say where its inverse
   iteration starts or how it accepts a new direction; we start from the column that is weakest given
