@@ -855,14 +855,13 @@ Things that differ from the paper and may explain part of the gap:
   | Qwen3.5-9B, per-request rank 8, `rebasis` | 99.7%, 0.006 | 97.7%, 0.033 |
   | Qwen3.5-9B, per-request rank 16, `rebasis`, bf16 | 100.0%, 0.005 | 99.4%, 0.016 |
   | Qwen3.5-9B, per-request rank 8, `rebasis`, bf16 | 99.5%, 0.006 | 97.6%, 0.034 |
-  | uneven, average 16, `rebasis` (4B) | 99.6%, 0.006 | 98.3%, 0.017 |
-  | uneven, average 16, `rebasis`, bf16 (4B) | 99.2%, 0.006 | 98.3%, 0.017 |
-  | uneven, average 8, `rebasis`, bf16 (4B) | 99.4%, 0.007 | 96.8%, 0.039 |
-  | Qwen3.5-9B, uneven, average 16, `rebasis`, bf16 | 99.9%, 0.005 | 98.7%, 0.015 |
-  | Qwen3.5-9B, uneven, average 8, `rebasis`, bf16 | 99.7%, 0.006 | 97.2%, 0.034 |
+  | uneven, average 16, `rebasis` (4B) | 99.2%, 0.006 | 98.6%, 0.016 |
+  | uneven, average 16, `rebasis`, bf16 (4B) | 99.5%, 0.006 | 98.2%, 0.018 |
+  | uneven, average 8, `rebasis`, bf16 (4B) | 99.5%, 0.006 | 96.8%, 0.039 |
+  | Qwen3.5-9B, uneven, average 16, `rebasis`, bf16 | 99.8%, 0.006 | 98.8%, 0.015 |
+  | Qwen3.5-9B, uneven, average 8, `rebasis`, bf16 | 99.6%, 0.006 | 97.1%, 0.034 |
 
-  The last column also shows how close each server stays to the dense model. The servers with uneven ranks were
-  checked before their kernels were made faster; the tests ran again afterwards.
+  The last column also shows how close each server stays to the dense model.
 - Long chats: the client checks on every turn that the server saw exactly the expected tokens
   and re-read only what the mode says, and dense scores the same in both modes.
 - Serving a rank-128 fixed basis (a pure rotation) through the plug-in gives dense accuracy.
