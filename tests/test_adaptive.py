@@ -324,6 +324,9 @@ def test_configuration_names():
     assert AdaptiveState.parse("state_pca-r16") is None and AdaptiveState.parse("dense") is None
     # Qwen3.5-4B: both factors of 24 x 32 heads are a quarter of the dense 48 MiB at rank 16.
     assert config.state_bytes(layers=24, heads=32, value_dim=128, key_dim=128) == 12 * 2**20
+    # Rank 15 of the ReBasis paper stores its work column too.
+    paper = AdaptiveState.parse("adaptive-r15-rebasis")
+    assert paper.columns == 16 and paper.state_bytes(layers=24, heads=32, value_dim=128, key_dim=128) == 12 * 2**20
     with pytest.raises(ValueError):
         AdaptiveState.parse("adaptive-r16-magic")
     with pytest.raises(ValueError):

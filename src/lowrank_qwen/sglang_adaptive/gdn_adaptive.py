@@ -12,7 +12,7 @@ things for Qwen3.5 (the model weights and everything else stay stock; `lowrank_q
 does the wiring):
 
 * Each request's recurrent-state slot shrinks from `[heads, value_dim, key_dim]` to the two
-  factors of `lowrank_qwen.adaptive`, stacked as `[heads, value_dim + key_dim, rank]`, in
+  factors of `lowrank_qwen.adaptive`, stacked as `[heads, value_dim + key_dim, columns]`, in
   float32 or (configurations named `...-bf16`) bfloat16.
 * Decoding updates the factors directly (`adaptive.step`), one token per request and step;
   every rule but `svd` runs as one fused kernel (`kernels.step`). A prompt is
@@ -58,12 +58,18 @@ def join(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
 
 
 class AdaptiveStore(sglang_states.StateStore):
-    """States as the two factors of `lowrank_qwen.adaptive`; the pool is `[layers, slots, heads, value_dim + key_dim, rank]`."""
+    """States as the two factors of `lowrank_qwen.adaptive`; the pool is `[layers, slots, heads, value_dim + key_dim, columns]`.
 
-    def __init__(self, pool: torch.Tensor, key_heads: int, value_dim: int, rule: str):
+    The rank is the number of columns, or one less (see `AdaptiveState.columns`).
+    """
+
+    def __init__(self, pool: torch.Tensor, key_heads: int, value_dim: int, rule: str, rank: int | None = None):
         super().__init__(pool, key_heads)
         self.value_dim, self.rule = value_dim, rule
-        repairs = adaptive.AdaptiveState(pool.shape[-1], rule, pool.dtype).repairs_in_turn
+        columns = pool.shape[-1]
+        self.rank = rank or columns
+        assert self.rank in (columns, columns - 1), f"no kernel for rank {rank} in {columns} columns"
+        repairs = adaptive.AdaptiveState(self.rank, rule, pool.dtype).repairs_in_turn
         self.turn = torch.zeros(1, dtype=torch.int32, device=pool.device) if repairs else None
 
     def before_decode(self):
@@ -73,7 +79,8 @@ class AdaptiveStore(sglang_states.StateStore):
     def decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out):
         states = self.pool[layer]
         if self.rule != "svd":
-            kernels.step(mixed, a, b, A_log, dt_bias, states, slots, out, self.key_heads, self.rule, self.turn)
+            spare = self.rank < states.shape[-1]
+            kernels.step(mixed, a, b, A_log, dt_bias, states, slots, out, self.key_heads, self.rule, self.turn, spare)
             return
 
         # The svd rule calls a solver, so it runs as separate PyTorch operations.
@@ -102,13 +109,14 @@ class AdaptiveStore(sglang_states.StateStore):
         out.copy_(output)
 
     def _stored(self, factors: torch.Tensor) -> torch.Tensor:
+        factors = F.pad(factors, (0, self.pool.shape[-1] - factors.shape[-1]))
         return adaptive.round_factors(factors, self.pool.dtype).to(self.pool.dtype)
 
     def expand(self, layers, slots):
         return adaptive.expand(*split(self.pool[layers, slots].float(), self.value_dim))
 
     def compress(self, layers, slots, dense):
-        factors = adaptive.factor(dense, self.pool.shape[-1], orthonormal=kernels.gram_schmidt)
+        factors = adaptive.factor(dense, self.rank, orthonormal=kernels.gram_schmidt)
         self.pool[layers, slots] = self._stored(join(*factors))
 
 
@@ -119,13 +127,13 @@ def _factored_cache_params(config: Qwen3_5TextConfig):
     """State-pool layout holding both factors of every recurrent state."""
     params = _dense_cache_params(config)
     heads, value_dim, key_dim = params.shape.temporal  # the kernels store a state as [head, value, key]
-    factored = dataclasses.replace(params.shape, temporal=(heads, value_dim + key_dim, CONFIG.rank))
+    factored = dataclasses.replace(params.shape, temporal=(heads, value_dim + key_dim, CONFIG.columns))
     dtype = dataclasses.replace(params.dtype, temporal=CONFIG.dtype)
     return dataclasses.replace(params, shape=factored, dtype=dtype)
 
 
 def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> AdaptiveStore:
-    return AdaptiveStore(pool, config.linear_num_key_heads, config.linear_value_head_dim, CONFIG.rule)
+    return AdaptiveStore(pool, config.linear_num_key_heads, config.linear_value_head_dim, CONFIG.rule, CONFIG.rank)
 
 
 Qwen3_5TextConfig.mamba2_cache_params = property(_factored_cache_params)

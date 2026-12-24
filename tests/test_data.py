@@ -96,6 +96,8 @@ def test_extract_boxed(reply, expected):
         ("20,460", "20460", True),
         ("3^{2024}", "3^{2025}", False),
         (r"\text{no such line}", "18", False),
+        (r"\frac{-1 \pm \sqrt{17}}{2}", r"\frac{-1+\sqrt{17}}{2}, \frac{-1-\sqrt{17}}{2}", True),
+        (r"\frac{-1+\sqrt{17}}{2}", r"\frac{-1+\sqrt{17}}{2}, \frac{-1-\sqrt{17}}{2}", False),
     ],
 )
 def test_same_formula(extracted, answer, same):

@@ -77,6 +77,16 @@ class AdaptiveState:
         return f"adaptive-r{self.rank}-{self.rule}" + ("-bf16" if self.dtype == torch.bfloat16 else "")
 
     @property
+    def columns(self) -> int:
+        """Columns a state takes in the SGLang pool: the kernels need a power of two.
+
+        Ranks 15 and 7 are those of the ReBasis paper. It stores the column that the new direction
+        goes into along with the state, so its rank 15 takes the memory of our rank 16. We leave
+        the last column empty for them.
+        """
+        return 1 << (self.rank - 1).bit_length()
+
+    @property
     def repairs_in_turn(self) -> bool:
         """Whether `step` has to repair one column per token.
 
@@ -87,7 +97,7 @@ class AdaptiveState:
 
     def state_bytes(self, layers: int, heads: int, value_dim: int, key_dim: int) -> int:
         """Bytes of recurrent state per request: both factors of every head."""
-        return layers * heads * (value_dim + key_dim) * self.rank * self.dtype.itemsize
+        return layers * heads * (value_dim + key_dim) * self.columns * self.dtype.itemsize
 
 
 def empty(batch_shape: tuple[int, ...], value_dim: int, key_dim: int, rank: int, device=None):

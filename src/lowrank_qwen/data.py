@@ -185,6 +185,8 @@ def same_formula(extracted: str, answer: str) -> bool:
     """Whether two LaTeX answers have the same value, such as 7/\\sqrt{3} and \\frac{7}{3}\\sqrt{3}."""
     from math_verify import parse, verify
 
+    if r"\pm" in extracted:  # short for both values, which `verify` compares as a set
+        extracted = ", ".join(extracted.replace(r"\pm", sign) for sign in "+-")
     return bool(verify(*(parse(rf"\boxed{{{formula}}}") for formula in (answer, extracted))))
 
 
@@ -231,20 +233,20 @@ def _aime(limit: int) -> Benchmark:
     return Benchmark(problems, True, 16384, extract_number, same_number)
 
 
-HMMT_FILE = Path("artifacts/benchmarks/hmmt_feb_2026.parquet")
+HMMT_FILE = "artifacts/benchmarks/hmmt_feb_{year}.parquet"
 HMMT_SAMPLES = 4
 
 
-def _hmmt(limit: int) -> Benchmark:
-    """HMMT February 2026 like in the ReBasis paper (arXiv 2612.27979): four samples of each of the 33 problems.
+def _hmmt(limit: int, year: int) -> Benchmark:
+    """HMMT February like in the ReBasis paper (arXiv 2612.27979), which uses 2026: four samples of each problem.
 
-    The id is `<problem>/<sample>`. Fetch the file once with
+    2026 has 33 problems, 2025 has 30. The id is `<problem>/<sample>`. Fetch each file once with
     curl -L --create-dirs -o artifacts/benchmarks/hmmt_feb_2026.parquet \\
       https://huggingface.co/datasets/MathArena/hmmt_feb_2026/resolve/main/data/train-00000-of-00001.parquet
     """
     import pyarrow.parquet
 
-    rows = pyarrow.parquet.read_table(HMMT_FILE).to_pylist()[:limit]
+    rows = pyarrow.parquet.read_table(HMMT_FILE.format(year=year)).to_pylist()[:limit]
     problems = [
         Problem(
             f"{row['problem_idx']}/{sample}",
@@ -267,7 +269,8 @@ BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
     # AIME 2022-2024, newest first; long reasoning chains.
     "aime": _aime,
     # 33 competition problems, four samples each; very long reasoning chains.
-    "hmmt": _hmmt,
+    "hmmt": lambda limit: _hmmt(limit, 2026),
+    "hmmt25": lambda limit: _hmmt(limit, 2025),
 }
 
 
