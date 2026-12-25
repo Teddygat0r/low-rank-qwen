@@ -12,7 +12,8 @@ The pool is read as rows of `value_dim + key_dim` numbers, and a state is a few 
 * `period` rows `write | key`, one for every token since the last fold.
 
 A fold works on `columns + period` rows, padded to a power of two, and takes about 3 times as long for 32
-rows as for 16. So the ranks to choose from depend on the period (`uneven.ranks_for`).
+rows as for 16. So the ranks to choose from depend on the period (`uneven.ranks_for`), unless `-r16` in the name of
+the configuration asks for rank 16.
 
 `totals` `[layers, slots, heads, period]` goes with the buffer: the sum of all log forget gates
 since the last fold, up to and including each token, and +inf where no token was written. What
