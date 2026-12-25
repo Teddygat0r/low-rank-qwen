@@ -6,6 +6,8 @@
 #   scripts/experiments.sh variants    # follow-ups at rank 16/32; also needs artifacts/stats/mixed.pt
 #   scripts/experiments.sh long        # GSM8K with reasoning and AIME, a few configurations
 #   scripts/experiments.sh throughput  # decode speed
+#   scripts/experiments.sh speed [CONFIG...]  # decode speed at batch 1 to 512 and 128 to 65,536 prompt tokens, against
+#                                      # the fastest other kernels; vllm-* needs scripts/setup_engines.sh
 #   scripts/experiments.sh adaptive    # per-request low-rank factors; needs no statistics
 #   scripts/experiments.sh chat        # long multi-turn chats, state kept between turns or not
 #   scripts/experiments.sh spectra     # ranks the states of three model sizes need
@@ -76,6 +78,19 @@ throughput)
     for config in dense state_pca-r32 state_pca-r16; do
         sbatch --parsable -p background --time=00:06:00 slurm/throughput.sbatch "$config"
     done
+    ;;
+speed)
+    export GRID=1 MAX_BATCH=512 MEM_FRACTION=0.85 GSM8K=200
+    # ATTENTION=flashinfer: another kernel for the attention layers, up to 1.15x as fast with long prompts.
+    if [ -n "${ATTENTION:-}" ]; then export SGLANG_ARGS="${SGLANG_ARGS:-} --decode-attention-backend $ATTENTION"; fi
+    configs=("${@:2}")
+    [ $# -gt 1 ] || configs=(dense{,-bf16,-flashinfer-bf16,-replay-bf16} vllm-replay-bf16 leapquant adaptive-u16-rebasis-bf16-w8)
+    for config in "${configs[@]}"; do
+        LABEL="$config${ATTENTION:++attention-$ATTENTION}" \
+            sbatch --parsable -p background --time=00:16:00 slurm/throughput.sbatch "$config" \
+            --repeats 2 --batch-sizes 1 8 32 128 256 512 --contexts 128 4096 16384 65536
+    done
+    echo "afterwards: python scripts/speed_table.py results/speed"
     ;;
 variants)
     # Unit-length keys and queries after the projection.
@@ -203,7 +218,7 @@ code)
     done
     ;;
 *)
-    echo "usage: $0 quick|variants|long|throughput|adaptive|chat|spectra|compare|hmmt|code|uneven" >&2
+    echo "usage: $0 quick|variants|long|throughput|speed|adaptive|chat|spectra|compare|hmmt|code|uneven" >&2
     exit 1
     ;;
 esac
