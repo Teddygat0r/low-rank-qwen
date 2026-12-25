@@ -5,11 +5,13 @@
 
 Milliseconds per token for all linear-attention layers of Qwen3.5-4B on random inputs, outside any server. As
 in the server, a decode step is a recorded CUDA graph and what a method does every few tokens runs after it.
-The ranks are those that each method chooses for this model.
+The ranks are those that each method chooses for this model. `average-12` and `average-16` are ours in bf16 and int8,
+`average-12-r16` and `average-16-r16` the same with rank 16 allowed.
 """
 
 import argparse
 import os
+import statistics
 import time
 
 import torch
@@ -47,8 +49,8 @@ def own_ranks(sizes=(4, 8, 16, 32, 64)) -> torch.Tensor:
     return torch.tensor(sizes)[torch.bucketize(ranks, torch.tensor(sizes))]
 
 
-def int8_store(batch: int, average: int, period: int) -> DelayedStore:
-    columns = uneven_ranks(average, (4, 8))
+def int8_store(batch: int, average: int, period: int, ranks=(4, 8)) -> DelayedStore:
+    columns = uneven_ranks(average, ranks)
     rows = average + period + 1
     pool = torch.zeros(LAYERS, batch + 1, HEADS, INT8_ROW, rows, device="cuda", dtype=torch.bfloat16)
     return DelayedStore(pool, KEY_HEADS, DIM, DIM, columns, period, int8=True)
@@ -71,13 +73,14 @@ def stores(method: str, batch: int, periods: list[int]):
                 f"ours, bf16, every {period}",
                 delayed_store(batch, uneven_ranks(12, uneven.ranks_for(period)), period, "rebasis"),
             )
-        elif method in ("average-12", "average-16") and period <= 8:
-            average = int(method[-2:])
+        elif method.startswith("average-") and period <= 8:
+            average, more = int(method.split("-")[1]), method.endswith("-r16")
+            ranks, name = uneven.ranks_for(period, more), f"average {average}{' with rank 16' * more}"
             yield (
-                f"average {average}, bf16, every {period}",
-                delayed_store(batch, uneven_ranks(average, (4, 8)), period, "rebasis"),
+                f"{name}, bf16, every {period}",
+                delayed_store(batch, uneven_ranks(average, ranks), period, "rebasis"),
             )
-            yield f"average {average}, int8, every {period}", int8_store(batch, average, period)
+            yield f"{name}, int8, every {period}", int8_store(batch, average, period, ranks)
         elif method == "fastrebase":
             for ranks in ((4, 8), (4, 8, 16)):
                 name = f"FastRebase's update at our ranks {ranks}, bf16, every {period}"
@@ -113,6 +116,7 @@ def main() -> None:
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[32, 128, 256])
     parser.add_argument("--periods", type=int, nargs="+", default=[4, 8, 16])
     parser.add_argument("--methods", nargs="+", required=True)
+    parser.add_argument("--rounds", type=int, default=5, help="the times are medians over so many")
     args = parser.parse_args()
     for batch in args.batch_sizes:
         bench = Bench(batch)
@@ -121,8 +125,8 @@ def main() -> None:
                 bench.fill(store)
                 layers = recorded(lambda bench=bench, store=store: bench.layers(store))
                 bench.fill(store)
-                parts = []
-                for timed in ("", "all", "decode only"):  # the first round compiles
+                times = {"all": [], "decode only": []}
+                for timed in ("", *("all", "decode only") * args.rounds):  # the first round compiles
                     torch.cuda.synchronize()
                     started = time.perf_counter()
                     for _ in range(STEPS):
@@ -133,9 +137,9 @@ def main() -> None:
                         elif hasattr(store, "steps"):
                             store.steps += 1
                     torch.cuda.synchronize()
-                    parts.append((time.perf_counter() - started) / STEPS * 1e3)
-                _, total, decode = parts
-                print(f"batch {batch}: {total:.2f} ms, {decode:.2f} without writing back | {name}", flush=True)
+                    times.setdefault(timed, []).append((time.perf_counter() - started) / STEPS * 1e3)
+                total, decode = (statistics.median(times[timed]) for timed in ("all", "decode only"))
+                print(f"batch {batch}: {total:.3f} ms, {decode:.3f} without writing back | {name}", flush=True)
                 del store, layers
 
 

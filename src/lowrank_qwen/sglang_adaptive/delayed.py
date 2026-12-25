@@ -12,7 +12,8 @@ The pool is read as rows of `value_dim + key_dim` numbers, and a state is a few 
 * `period` rows `write | key`, one for every token since the last fold.
 
 A fold works on `columns + period` rows, padded to a power of two, and takes about 3 times as long for 32
-rows as for 16. So the ranks to choose from depend on the period (`uneven.ranks_for`).
+rows as for 16. So the ranks to choose from depend on the period (`uneven.ranks_for`), unless `-r16` in the name of
+the configuration asks for rank 16.
 
 `totals` `[layers, slots, heads, period]` goes with the buffer: the sum of all log forget gates
 since the last fold, up to and including each token, and +inf where no token was written. What
@@ -543,8 +544,6 @@ class DelayedStore(StateStore):
         assert rule in ("rebasis", "fastrebase"), rule
         self.rule, self.int8 = rule, int8
         assert not int8 or (pool.dtype == torch.bfloat16 and rule == "rebasis" and period <= 8)
-        # A strip of the fold is then 32 columns, all under one scale.
-        assert not int8 or columns[columns != uneven.DENSE].max() <= 8
         assert value_dim * key_dim == uneven.DENSE * (value_dim + key_dim) and value_dim == key_dim
         assert period in (4, 8, 16), period
         self.value_dim, self.key_dim, self.columns, self.period = value_dim, key_dim, columns.cpu(), period
@@ -655,7 +654,9 @@ class DelayedStore(StateStore):
             rebase = self.rule == "fastrebase"
             rows = 1 << (size + self.period - 1).bit_length()
             kept = 1 << (max(size, 8 if rebase else 4) - 1).bit_length()
-            sizes |= dict(R=size, N=rows, KEPT=kept, STRIP=8, OUT=32 if rows <= 16 else 16, REBASE=rebase)
+            # In int8 the 32 columns that share a scale are made at once, though that is slow for 32 rows.
+            out = 32 if rows <= 16 or self.int8 else 16
+            sizes |= dict(R=size, N=rows, KEPT=kept, STRIP=8, OUT=out, REBASE=rebase)
             _fold_kernel[(programs,)](*inputs, **sizes, num_warps=FOLD_WARPS.get(rows, 1))
 
     def _rows(self, first_rows: torch.Tensor, count: int, slots: torch.Tensor) -> torch.Tensor:
