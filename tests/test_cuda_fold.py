@@ -3,6 +3,8 @@
 `LOWRANK_QWEN_CUDA=fold pytest tests/test_delayed.py -k rebasis` tests the same kernels on states like real ones.
 """
 
+import itertools
+
 import pytest
 import torch
 
@@ -116,3 +118,33 @@ def test_fold_of_unusual_states(case, int8, period):
         )
         # The margins are 0.1% of the largest state on average and 1% at most. False for NaN too.
         assert cuda.mean() < 1.2 * triton.mean() + 0.001 and cuda.max() < 1.2 * triton.max() + 0.01
+
+
+@pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
+def test_rows_gigabytes_apart(int8, monkeypatch):
+    """A state may sit in another layer than its buffer, with many requests more than 2^31 bytes away."""
+    from lowrank_qwen.sglang_adaptive.cuda import fold
+    from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore, pack_int8
+
+    sizes, period = torch.tensor([4, 8, 8, uneven.DENSE, 4, 8, 4, 4] * (HEADS // 8)), 8
+    shape = (INT8_ROW, 16 + period + 1) if int8 else (2 * DIM, 16 + period)
+    slots, everything, folded = torch.tensor([5, 0, 7], dtype=torch.int32, device="cuda"), slice(0, LAYERS), []
+    for slots_in_pool in (SLOTS, 11_000):
+        monkeypatch.setattr(fold, "_seeds", itertools.count(1))  # the same rounding
+        generator = torch.Generator("cuda").manual_seed(0)
+        pool = torch.zeros(LAYERS, slots_in_pool, HEADS, *shape, dtype=torch.bfloat16, device="cuda")
+        store = DelayedStore(pool, 16, DIM, DIM, torch.stack([sizes, sizes.flip(0)]), period, "rebasis", int8)
+        state = torch.randn(LAYERS, len(slots), HEADS, DIM, DIM, generator=generator, device="cuda")
+        store.compress(everything, slots, state * 0.7 ** torch.arange(DIM, device="cuda"))
+        tokens = torch.randn(LAYERS, HEADS, len(slots), period, 2 * DIM, generator=generator, device="cuda")
+        for first_rows, layer in zip(store.buffer_rows, tokens, strict=True):
+            index = store._rows(first_rows, period, slots)
+            store.pool.view(-1, store.row)[index] = pack_int8(layer) if int8 else layer.bfloat16()
+        store.totals[:, slots.long()] = 0.0
+        fold.fold(store, slots)
+        store.reset(slots)
+        folded.append(store.expand(everything, slots))
+        distance = int((store.buffer_rows - store.first_rows).abs().max()) * store.row * (1 if int8 else 2)
+        del pool, store
+    assert distance > 2**31 and folded[0].isfinite().all()
+    assert torch.equal(*folded)
