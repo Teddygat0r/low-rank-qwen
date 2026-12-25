@@ -788,7 +788,19 @@ Since then `lowrank_qwen.calibrate` takes the geometric mean over the texts. KL 
 
 - The geometric mean is level with the shipped ranks on chats and 16 to 25% closer to dense on math. Two halves of the draws
   give the same rank to 94% (4B) and 96% (9B) of the states, against 56% and 87% with the mean.
-- **The shipped ranks are still the first ones**, because all HMMT and LiveCodeBench scores were measured with them.
+- **On HMMT the new ranks are at least as good as the shipped ones.** Average 16, bf16, written back at every token, both on
+  SGLang 1.0.1, problems and settings of [the section above](#very-long-answers-hmmt), two runs for 2026 and one for 2025;
+  dense is from SGLang 0.5.10:
+
+  | | 4B, 2026 | 4B, 2025 | 9B, 2026 | 9B, 2025 | against dense, both |
+  |---|---:|---:|---:|---:|---:|
+  | dense | 61.4% | 69.2% | 72.7% | 80.0% | |
+  | shipped ranks | 65.5% | 66.7% | 67.8% | 81.7% | -0.4 ± 3.5 |
+  | geometric mean | 65.5% | 75.0% | 70.8% | 83.3% | +2.8 ± 3.0 |
+
+  The new ranks are 3.2 ± 3.2 points above the shipped ones in these runs, and 2.2 ± 2.7 when the earlier runs of the
+  shipped ranks are counted too. So a gain is likely but not certain. They were not tested on LiveCodeBench.
+- **The shipped ranks are still the first ones**: the other scores in this file were measured with them.
 
 | drift from dense (KL), float32 | 4B, chats | 4B, HMMT answers | 9B, chats | 9B, HMMT answers |
 |---|---:|---:|---:|---:|
