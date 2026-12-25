@@ -266,7 +266,7 @@ FN void fold_low_rank_int8(const Pool& pool) {
         }
         const float scale = side ? 0.25f : 4 * weights.stored * to_unit;
         u32 top[4];
-        UNROLL for (int k = 0; k < 4; k++) {  // the numbers have 8 bits, so a decay very close to 1 is lost here as well
+        UNROLL for (int k = 0; k < 4; k++) {  // these have 8 bits, so a decay very close to 1 would be lost here too
             const int at = 4 * (k >> 1) + (k & 1);
             top[k] = round_factors(x[at] * scale, x[at + 2] * scale, random.next());
         }
@@ -489,7 +489,8 @@ FN void fold_dense_int8(const Pool& pool) {
             u32 more[4];
             UNROLL for (int k = 0; k < 4; k++) more[k] = step(more_noise, FACTOR_B);
             const float to[2] = {scale_for(low_f16(both) * unit), scale_for(high_f16(both) * unit)};
-            const u32 by = round_factors(unit * STEP * reciprocal(to[0]), unit * STEP * reciprocal(to[1]), random.next());
+            const u32 by = round_factors(unit * STEP * reciprocal(to[0]), unit * STEP * reciprocal(to[1]),
+                                         random.next());
             UNROLL for (int n = 0; n < 2; n++) {
                 const u32 factors = bytes(by, 0, n ? 0x3232 : 0x1010);
                 new_scales[n][h] = bits(to[n]);

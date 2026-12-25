@@ -58,7 +58,8 @@ def test_fold_of_unusual_states(case, int8, period):
         here[1:] = False
     elif case == "cancelling tokens":
         half = period // 2
-        writes[..., half:, :], keys[..., half:, :], log_decays = -writes[..., :half, :], keys[..., :half, :], 0 * log_decays
+        writes[..., half:, :], keys[..., half:, :] = -writes[..., :half, :], keys[..., :half, :]
+        log_decays = 0 * log_decays
     elif case == "wiped out":
         log_decays[..., period // 2] = -100
     elif case == "zero writes":
