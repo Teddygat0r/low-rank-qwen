@@ -919,8 +919,9 @@ uneven ranks answered each problem twice, the others once; "/" separates the two
 
 The 27B has 48 linear-attention layers with 48 heads, three times as many states as the 4B and 9B (24 x 32).
 `adaptive-u16-rebasis-int8-w8` (uneven ranks 4, 8 or dense, average 16, written back every 8 tokens) with the kernels
-in CUDA runs there without a change to the kernels. **Its speed is valid, but the setup itself is being replaced:**
-on HMMT it loses points on the 4B and 9B, most likely because rank 16 is missing, and GSM8K is too easy to show that.
+in CUDA runs there without a change to the kernels. **Its successor is `adaptive-u16-rebasis-int8-w8-r16`,** which may
+also give a state rank 16: without that it loses points on HMMT on the 4B and 9B, which GSM8K is too easy to show. The
+successor is as fast (second table); its accuracy on the 27B is untested beyond 200 GSM8K problems.
 
 Tokens per second on one H200, median of 2 runs, `src/` as of commit `f7e3033`. The last three rows use
 `--decode-attention-backend flashinfer`:
@@ -942,7 +943,17 @@ Tokens per second on one H200, median of 2 runs, `src/` as of commit `f7e3033`. 
 Runs in one server differ by at most 2.4%, except ours with FlashInfer attention at 256 requests (8607 and 8955).
 Each server was started once. Larger batches with long prompts, and 64k prompts, were left out.
 
-Milliseconds per decode step at 256 chats:
+With rank 16 (`-r16`), tokens per second with 128-token prompts, median of 3 runs, commit `d524133`:
+
+| requests at once | 32 | 128 | 256 | state per request |
+|---|---:|---:|---:|---:|
+| average 16, without rank 16 | 2074 | 6471 | 8843 | 15 MiB |
+| average 16, with rank 16 | 2072 | 6460 | 8803 | 15 MiB |
+| average 20, with rank 16 | 2068 | 6409 | 8757 | 17 MiB |
+
+Another server with the second setup gave 2072, 6316 and 8783. It solves 195 of 200 GSM8K problems, dense 194.
+
+Milliseconds per decode step at 256 chats, without rank 16:
 
 | | state, every token | state, writing back | attention | rest | GPU idle | step |
 |---|---:|---:|---:|---:|---:|---:|
@@ -967,7 +978,8 @@ Estimated change of the output (KL divergence per token, `scripts/calibrate_rank
   text is better: 0.0032 against 0.0058.
 
 To repeat it: `scripts/experiments.sh 27b ranks`, `speed`, `profile` and `code CONFIG...` (LiveCodeBench, with answers cut
-at 49,152 tokens to fit into jobs of 30 minutes).
+at 49,152 tokens to fit into jobs of 30 minutes; dense solves 96 of 131, with 21 answers cut off). `hmmt CONFIG...` is
+prepared but has not been run.
 
 ### Limits
 

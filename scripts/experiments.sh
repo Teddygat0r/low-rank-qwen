@@ -17,7 +17,7 @@
 #                                      # file named in `_hmmt` (src/lowrank_qwen/data.py)
 #   scripts/experiments.sh code        # LiveCodeBench on the 9B; src/lowrank_qwen/livecodebench.py says how to fetch it
 #   scripts/experiments.sh uneven      # calibrate uneven ranks; `uneven run` afterwards for speed and HMMT
-#   scripts/experiments.sh 27b ranks|speed|profile|code  # the same on Qwen3.5-27B, with the kernels in CUDA
+#   scripts/experiments.sh 27b ranks|speed|profile|code|hmmt  # the same on Qwen3.5-27B, with the kernels in CUDA
 #
 # Every other job is a few minutes on one GPU; the time limits are kept short so that the jobs fit
 # into gaps of a busy queue.
@@ -268,8 +268,21 @@ code)
             echo "then: python scripts/bench.py --merge --label $config-49k --max-tokens 49152 --out-dir results/compare/Qwen3.5-27B livecodebench:131" >&2
         done
         ;;
+    hmmt)
+        : "${3:?which configurations? For example: dense adaptive-u16-rebasis-int8-w8-r16}"
+        # An answer of 45,000 tokens takes 2.7 GiB of cache, so only a third of the 132 fits at once: 44 hold up to about
+        # 1.1 million tokens together. SGLang would drop what does not fit and read it again later, which also makes our
+        # states anew. A third takes about 45 minutes. $RUN, for example `-run2`, names a repetition.
+        for config in "${@:3}"; do
+            for part in 1 2 3; do
+                LABEL=$config${RUN:-} MAX_BATCH=44 MEM_FRACTION=0.90 bench 00:58:00 $config hmmt:33 --part $part/3 \
+                    --out-dir results/compare/Qwen3.5-27B
+            done
+            echo "then: python scripts/bench.py --merge --label $config${RUN:-} --out-dir results/compare/Qwen3.5-27B hmmt:33" >&2
+        done
+        ;;
     *)
-        echo "usage: $0 27b ranks|speed|profile|code CONFIG..." >&2
+        echo "usage: $0 27b ranks|speed|profile|code CONFIG...|hmmt CONFIG..." >&2
         exit 1
         ;;
     esac
