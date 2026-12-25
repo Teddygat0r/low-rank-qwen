@@ -22,7 +22,7 @@ def twin(store):
 
 
 def exact_output(states, mixed, a, b, A_log, dt_bias):
-    """What a token `[requests, ...]` should give on dense `states`, in float64, and how large the numbers in its sum are."""
+    """What a token `[requests, ...]` should give on dense `states`, in float64, and what its errors are relative to."""
     mixed, a, b, A_log, dt_bias = (x.double() for x in (mixed, a, b, A_log, dt_bias))
     queries, keys, values = mixed.split([KEY_HEADS * DIM, KEY_HEADS * DIM, HEADS * DIM], dim=-1)
     query, key = (
@@ -33,7 +33,10 @@ def exact_output(states, mixed, a, b, A_log, dt_bias):
     decay = (-A_log.exp() * torch.nn.functional.softplus(a + dt_bias)).exp()[..., None]
     at_query, at_key = (decay * (states.double() @ x[..., None])[..., 0] for x in (query, key))
     added = b.sigmoid()[..., None] * (values.view(-1, HEADS, DIM) - at_key) * (query * key).sum(-1, keepdim=True)
-    return at_query + added, at_query.norm(dim=-1) + added.norm(dim=-1)
+    # The two parts of the output may cancel. And a query may miss the state almost completely, which 16 bits of it
+    # (int8) cannot tell to better than 1e-5 of the state's size.
+    size = at_query.norm(dim=-1) + added.norm(dim=-1)
+    return at_query + added, size + 5e-3 * DIM**-0.5 * states.double().flatten(-2).norm(dim=-1)
 
 
 @pytest.mark.parametrize("period", [4, 8])
@@ -83,8 +86,7 @@ def test_same_as_triton(int8, period, bias_dtype):
             assert (out[batch < 0] == 0).all()
             here = batch >= 0
             exact, scale = exact_output(states[layer], mixed[here], a[here], b[here], A_log, dt_bias)
-            # Relative to the two parts of the output, which may cancel. Half the last digit of bfloat16 is at most 4e-3
-            # of a number, and on average over a row less.
+            # Half the last digit of bfloat16 is at most 4e-3 of a number, and on average over a row less.
             for size in columns[layer].unique().tolist():
                 chosen = (columns[layer] == size).to("cuda")
                 off, off_triton = (
