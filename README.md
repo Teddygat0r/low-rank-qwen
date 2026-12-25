@@ -119,16 +119,45 @@ speed of Qwen3.5-4B on one H200, tokens per second, one run each:
 
 | | state per request | batch 32 | batch 128 | batch 256 | GSM8K |
 |---|---:|---:|---:|---:|---:|
-| dense | 48 MiB | 7173 | 15749 | 18997 | |
+| dense | 48 MiB | 7173 | 15749 | 18997 | 91.9% |
 | dense, bf16 | 24 MiB | 7913 | 19400 | 24297 | |
 | dense, buffered | 48 MiB + buffer | 6818 | 17307 | 21769 | |
 | dense, bf16, buffered | 24 MiB + buffer | 7209 | 19241 | 25319 | |
 | uneven, average 16, `rebasis`, bf16 | 6 MiB | 7100 | 20516 | 28116 | 92.8% |
 | uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 7253 | 21142 | 29087 | 92.5% |
+| the same, cut back every 8 tokens (`-w8`) | 7.5 MiB | **8539** | **23587** | **30993** | 92.1% |
+| the same, cut back every 16 tokens (`-w16`) | 10.5 MiB | 8341 | 22445 | 28823 | 92.5% |
+| SinkState (our rebuild) | | 7460 | 18107 | 22857 | 92.1% |
+| FastRebase (our rebuild) | | 7358 | 17892 | 22444 | 92.9% |
 
 - At batch 256 uneven ranks are 1.48x and 1.53x as fast as dense, as before, and 1.11x and 1.15x as fast as the
-  best dense setup. **At batch 32 plain dense bf16 is the fastest.**
+  best dense setup. At batch 32 plain dense bf16 is faster than both; only `-w8` and `-w16` beat it.
+- 16 tokens is the best buffer length for SGLang's own method. At batch 256 in bf16 it reaches 25157 with 8
+  tokens, 23839 with 32 and 20395 with 64.
 - LeapQuant's environment (`scripts/setup_leapquant.sh`) still belongs to SGLang 0.5.10 and was not ported.
+
+### Cutting back every few tokens
+
+SGLang's buffer works for low-rank states too. A token then only reads the stored factors and the buffered tokens
+and appends itself; that is exact. Every 4, 8 or 16 tokens a *fold* adds the buffer to the factors and cuts them back
+to their rank (`sglang_adaptive/delayed.py`). Milliseconds per token for the 24 layers of the 4B, uneven ranks,
+average 12, bf16 (`scripts/delay_speed.py`):
+
+| batch | every token | every 4 | every 8 | every 16 |
+|---|---:|---:|---:|---:|
+| 32 | 0.92 | 0.37 | **0.34** | 0.43 |
+| 128 | 1.45 | 0.95 | **0.87** | 1.13 |
+| 256 | 2.26 | 1.72 | **1.57** | 2.09 |
+
+- **8 tokens is the best choice.** A fold works on rank + period rows, padded to a power of two, and 32 rows cost
+  about 3 times as much as 16. So up to 8 tokens the ranks to choose from are 4, 8 and dense, without 16. By the
+  calibration this costs more accuracy per MiB (0.23 instead of 0.13 of the cost of rank 16 everywhere).
+- With rank 16 everywhere it does not pay at 4 or 8 tokens (0.6x and 0.9x at batch 256); 16 tokens give 1.24x.
+- A fold loses 0.01% of the state in float32 and 0.1% in bf16 on top of the best possible cut, on average over the
+  random states of `tests/test_delayed.py`.
+- Greedy decoding on the server picks the same token as the PyTorch reference 99.2% of the time.
+- A dense state is updated by 8 GPU programs per token. They may only read tokens of earlier steps: the first of them
+  may have stored this one already. The test caught this as rare errors of up to 5 times the state.
 
 ## How to run
 
@@ -929,12 +958,12 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/sglang_ext/gdn_subspace.py` | SGLang plug-in, fixed basis: compact state pool and projecting GDN kernels |
 | `src/lowrank_qwen/adaptive.py` | per-request factors in plain PyTorch: the token step, the four rules, prompt-end compression |
 | `src/lowrank_qwen/uneven.py` | uneven ranks: choosing them from the calibrated costs, and where each state goes in the pool |
-| `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode) and `kernels.py` (fused Triton kernels) |
+| `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode), `kernels.py` (fused Triton kernels) and `delayed.py` (the same with a buffer) |
 | `src/lowrank_qwen/sglang_states.py` | what all per-request plug-ins share: the hooks into SGLang and the `StateStore` interface of a state format |
 | `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |
 | `src/lowrank_qwen/spectra.py`, `formats.py` | recorded singular values, the ranks that follow; size and memory traffic of every format |
 | `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |
-| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
+| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
 | `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
 
 `artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.
