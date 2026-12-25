@@ -82,3 +82,7 @@ makes its rule work in bf16 and choosing uneven ranks by their effect on the mod
 [SPARE](https://arxiv.org/abs/2611.07552) (one fixed basis), [SinkState](https://arxiv.org/abs/2611.14246),
 [FastRebase](https://arxiv.org/abs/2612.28739) (both rebuilt from their papers) and
 [LeapQuant](https://arxiv.org/abs/2609.38166) (its authors' kernels).
+
+## License
+
+[MIT](LICENSE). SGLang and LeapQuant are installed separately and keep their own license, Apache-2.0.
