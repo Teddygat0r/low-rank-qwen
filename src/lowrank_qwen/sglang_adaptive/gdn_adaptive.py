@@ -32,6 +32,7 @@ solver, which cannot be recorded into a CUDA graph: add `--disable-cuda-graph` f
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 
 import torch
@@ -43,7 +44,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
 
 from lowrank_qwen import adaptive, sglang_states, uneven
 from lowrank_qwen.adaptive import AdaptiveState
-from lowrank_qwen.sglang_adaptive import kernels
+from lowrank_qwen.sglang_adaptive import cuda, kernels
 from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
 
 CONFIG_ENV = "LOWRANK_QWEN_ADAPTIVE"
@@ -225,6 +226,7 @@ def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> sglang_states.
     else:
         columns = torch.full(shape, CONFIG.rank)
     if CONFIG.period > 1:
+        logging.getLogger(__name__).info("Kernels in plain CUDA: %s", ", ".join(sorted(cuda.ENABLED)) or "none")
         return DelayedStore(pool, *sizes, columns, CONFIG.period, CONFIG.rule, int8=CONFIG.dtype == torch.int8)
     if CONFIG.uneven:
         return UnevenStore(pool, *sizes, columns)
