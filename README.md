@@ -48,7 +48,8 @@ that come with the package for the 4B and the 9B.
 
 ### Your own model
 
-For another model, or a fine-tuned one, measure it once on a GPU:
+For another model, or a fine-tuned one, measure it once on a GPU (4 minutes for the 0.8B, 6 for the 4B, 12 for the 27B on an
+H200):
 
 ```bash
 uv run python -m lowrank_qwen.calibrate --model-path my-org/my-qwen3.5 --out my-ranks.pt
