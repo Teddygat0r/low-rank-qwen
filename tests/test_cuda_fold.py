@@ -13,12 +13,13 @@ from lowrank_qwen import uneven
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need a GPU")
 pytest.importorskip("lowrank_qwen.sglang_states")
 
-HEADS, DIM, LAYERS, SLOTS = 32, 128, 2, 9
+DIM, LAYERS, SLOTS = 128, 2, 9
 SIZES = (4, 8, uneven.DENSE)
 
 
 @pytest.mark.parametrize("period", [4, 8])
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
+@pytest.mark.parametrize("HEADS", [32, 48])  # of Qwen3.5-4B and 9B, and of the 27B
 @pytest.mark.parametrize(
     "case",
     [
@@ -27,7 +28,7 @@ SIZES = (4, 8, uneven.DENSE)
         "zero keys", "huge", "tiny",
     ],
 )  # fmt: skip
-def test_fold_of_unusual_states(case, int8, period):
+def test_fold_of_unusual_states(case, HEADS, int8, period):
     from lowrank_qwen.sglang_adaptive.cuda.fold import fold
     from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore, pack_int8
 
@@ -121,7 +122,8 @@ def test_fold_of_unusual_states(case, int8, period):
 
 
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
-def test_rows_gigabytes_apart(int8, monkeypatch):
+@pytest.mark.parametrize("HEADS, LAYERS, many", [(32, 2, 11_000), (48, 48, 513)], ids=["two layers", "27B"])
+def test_rows_gigabytes_apart(HEADS, LAYERS, many, int8, monkeypatch):
     """A state may sit in another layer than its buffer, with many requests more than 2^31 bytes away."""
     from lowrank_qwen.sglang_adaptive.cuda import fold
     from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore, pack_int8
@@ -129,11 +131,12 @@ def test_rows_gigabytes_apart(int8, monkeypatch):
     sizes, period = torch.tensor([4, 8, 8, uneven.DENSE, 4, 8, 4, 4] * (HEADS // 8)), 8
     shape = (INT8_ROW, 16 + period + 1) if int8 else (2 * DIM, 16 + period)
     slots, everything, folded = torch.tensor([5, 0, 7], dtype=torch.int32, device="cuda"), slice(0, LAYERS), []
-    for slots_in_pool in (SLOTS, 11_000):
+    for slots_in_pool in (SLOTS, many):
         torch.manual_seed(0)  # the same states, and the same rounding of both kinds
         monkeypatch.setattr(fold, "_seeds", itertools.count(1))
         pool = torch.zeros(LAYERS, slots_in_pool, HEADS, *shape, dtype=torch.bfloat16, device="cuda")
-        store = DelayedStore(pool, 16, DIM, DIM, torch.stack([sizes, sizes.flip(0)]), period, "rebasis", int8)
+        columns = torch.stack([sizes, sizes.flip(0)] * (LAYERS // 2))
+        store = DelayedStore(pool, 16, DIM, DIM, columns, period, "rebasis", int8)
         state = torch.randn(LAYERS, len(slots), HEADS, DIM, DIM, device="cuda")
         store.compress(everything, slots, state * 0.7 ** torch.arange(DIM, device="cuda"))
         tokens = torch.randn(LAYERS, HEADS, len(slots), period, 2 * DIM, device="cuda")
