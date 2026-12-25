@@ -4,6 +4,7 @@
 // One warp folds one low-rank state. It reads the rows twice, once for their overlaps and once to form the new
 // rows, because the two products want them in different places; the second time they come from a cache.
 #include "cut.h"
+#include "half.h"
 
 constexpr int DIM = 128;                      // numbers in `left` and in `right`
 constexpr int ROW = 2 * DIM * 2;              // bytes of a row in bfloat16
@@ -42,7 +43,7 @@ FN void store(char* to, const u32* from) { *(uint4*)to = make_uint4(from[0], fro
 
 struct LowRankSpace {
     CutSpace cut;
-    float to[2][16][8];
+    Coefficients to;
     float weight[16];
 };
 
@@ -94,16 +95,16 @@ FN void fold_low_rank(const Pool& pool) {
     const int old[4] = {2 * l, 2 * l + 1, 2 * l + 8, 2 * l + 9};
     u32 x[2][4][8];
     UNROLL for (int n = 0; n < 4; n++) {
-        const char* from = row(old[n]) + 32 * g;
+        const char* from = row(old[n]) + 16 * g;
         const bool here = present(old[n]);
         UNROLL for (int side = 0; side < 2; side++)
-            UNROLL for (int k = 0; k < 8; k += 4) load(&x[side][n][k], from + side * 2 * DIM + 4 * k, here);
+            UNROLL for (int k = 0; k < 8; k += 4) load(&x[side][n][k], from + side * 2 * DIM + 32 * k, here);
     }
     UNROLL for (int side = 0; side < 2; side++) {
         // The weights as sums of two bfloat16 numbers.
         u32 upper[4], lower[4];
         UNROLL for (int n = 0; n < 4; n++) {
-            const float to = sm.to[side][old[n]][g] * (side ? 1.f : sm.weight[old[n]]);
+            const float to = sm.to[g][side][old[n]] * (side ? 1.f : sm.weight[old[n]]);
             upper[n] = bits(to) & 0xffff0000;
             lower[n] = bits(to - real(upper[n])) + 0x8000;
         }
@@ -122,7 +123,7 @@ FN void fold_low_rank(const Pool& pool) {
         UNROLL for (int n = 0; n < 2; n++)
             if (2 * l + n < R)
                 UNROLL for (int k = 0; k < 8; k += 4)
-                    store(first + (2 * l + n) * ROW + side * 2 * DIM + 32 * g + 4 * k, &made[n][k]);
+                    store(first + (2 * l + n) * ROW + side * 2 * DIM + 16 * g + 32 * k, &made[n][k]);
     }
 }
 
@@ -177,14 +178,14 @@ FN void fold_dense(const Pool& pool) {
         UNROLL for (int k = 0; k < 16; k += 4) store(line[s] + 16 * k, &state[s][k]);
 }
 
-// The same for int8. Products of rows are exact integer products, for each group of 32 columns with its own scales.
-// The first row, the strongest direction, is in bfloat16: here it becomes two rows of int8, `upper + lower / 256`.
-struct Int8Space {
+// The same for int8, in f16. The rows are scaled so that no number is above 1 / 4 and `left right^T` changes by one
+// factor only, `unit`. The first row, the strongest direction, is in bfloat16 in the pool.
+struct alignas(16) Int8Space {
     CutSpace cut;
-    float to[2][16][8];
-    float scale[17][8];  // of every row and group, with the weights; row 16 is `lower`
-    u32 first[2][64];    // `upper` and `lower`
-    float top[256];      // the new first row
+    Coefficients to;
+    u16 factor[2][4][16];     // f16 [side][group of 32 columns][row]: from bytes to scaled numbers; 0 for no row
+    u32 top[2][64];           // the first row in f16: columns 16 n + 4 k + (0, 2) and + (1, 3)
+    u16 scales[8][2][4];      // of the new rows
 };
 
 template <int R, int P>
@@ -198,227 +199,279 @@ FN void fold_low_rank_int8(const Pool& pool) {
     char* strongest = pool.rows + (pool.strongest_rows[member] + base) * INT8_ROW;
     auto row = [&](int n) { return n < R || n >= R + P ? first + (n < R ? n : 0) * INT8_ROW : buffer + (n - R) * INT8_ROW; };
 
-    // A row that does not exist gets the scales 0, whatever is read for its numbers.
-    float overlap[2];  // of the first row with itself
+    float unit;
     {
-        const int n = (t + R) & 15;
-        const Weights<P> weights(pool.totals + (pool.states[member] + (int64_t)slot * pool.heads) * P, n - R);
-        if (t < 16 && n > 0) {
-            const float weight = n < R ? weights.stored : n < R + P ? weights.token : 0.f;
-            u32 s[4];
-            load(s, row(n) + 2 * DIM, n < R || weight > 0);
-            UNROLL for (int side = 0; side < 2; side++) {
-                const float w = side ? 1.f : weight;
-                *(float4*)&sm.scale[n][4 * side] = {real(s[2 * side] << 16) * w, real(s[2 * side] & 0xffff0000) * w,
-                                                    real(s[2 * side + 1] << 16) * w, real(s[2 * side + 1] & 0xffff0000) * w};
-            }
+        const int side = t >> 4, me = t & 15, n = (t + R) & 15;
+        const Weights<P> weights(pool.totals + (pool.states[member] + (int64_t)slot * pool.heads) * P, me);
+        const float weight = n == 0 ? 0.f : n < R ? weights.stored : n < R + P ? weights.token : 0.f;
+        const uint2 pairs = *(const uint2*)(row(n) + 2 * DIM + 8 * side);
+        const uint4 numbers = *(const uint4*)((side ? strongest : first) + 16 * me);
+        const bool here = weight > 0;
+        const float s[4] = {here ? real(pairs.x << 16) : 0.f, here ? real(pairs.x & 0xffff0000) : 0.f,
+                            here ? real(pairs.y << 16) : 0.f, here ? real(pairs.y & 0xffff0000) : 0.f};
+        const float x[8] = {real(numbers.x << 16), real(numbers.x & 0xffff0000), real(numbers.y << 16), real(numbers.y & 0xffff0000),
+                            real(numbers.z << 16), real(numbers.z & 0xffff0000), real(numbers.w << 16), real(numbers.w & 0xffff0000)};
+        // `right` gets a power of two for each row, whose inverse goes to `left`.
+        const float most = fmaxf(larger(s[0], s[1], s[2], s[3]), 1e-20f);
+        const float mine = inverse_power_above(most) * (LARGEST_FACTOR / BYTE);
+        const float row_unit = __shfl_sync(ALL, mine, me + 16);
+        const float strongest_left = fmaxf(larger(x[0], x[1], x[2], x[3]), larger(x[4], x[5], x[6], x[7])) * weights.stored;
+        const float strength = side ? 0.f : fmaxf(most * weight * reciprocal(row_unit), strongest_left * (4 / 128.f));
+        const u32 largest = __reduce_max_sync(ALL, bits(fmaxf(strength, 1e-30f)));
+        const float to_unit = inverse_power_above(real(largest)) * (LARGEST_FACTOR / BYTE);
+        unit = reciprocal(to_unit);
+        const float factor = BYTE * (side ? mine : weight * to_unit * reciprocal(row_unit));
+        UNROLL for (int q = 0; q < 4; q += 2) {
+            const u32 both = to_f16(s[q] * factor, s[q + 1] * factor);
+            sm.factor[side][q][n] = both, sm.factor[side][q + 1][n] = both >> 16;
         }
-        // Columns 8 t to 8 t + 7 of the first row.
-        u32 pairs[4], split[8];
-        float x[8], square = 0;
-        load(pairs, (t < 16 ? first : strongest) + 16 * (t & 15));
-        UNROLL for (int k = 0; k < 8; k++) x[k] = real(k & 1 ? pairs[k / 2] & 0xffff0000 : pairs[k / 2] << 16), square += x[k] * x[k];
-        float largest = fmaxf(larger(x[0], x[1], x[2], x[3]), larger(x[4], x[5], x[6], x[7]));
-        largest = fmaxf(largest, __shfl_sync(ALL, largest, t ^ 1));
-        largest = fmaxf(largest, __shfl_sync(ALL, largest, t ^ 2));
-        const float scale = fmaxf(largest, 1e-30f) * (1 / 126.f), factor = 256 * reciprocal(scale);
-        UNROLL for (int k = 0; k < 8; k++) split[k] = bits(fmaf(x[k], factor, INTEGER + 128));
-        UNROLL for (int k = 0; k < 2; k++) {
-            const u32 a = bytes(split[4 * k], split[4 * k + 1], 0x5140), b = bytes(split[4 * k + 2], split[4 * k + 3], 0x5140);
-            sm.first[0][2 * t + k] = bytes(a, b, 0x7632), sm.first[1][2 * t + k] = bytes(a, b, 0x5410) ^ 0x80808080;
-        }
-        const float w = t < 16 ? weights.stored : 1.f;
-        if (l == 0) sm.scale[0][g] = scale * w, sm.scale[16][g] = scale * w * (1 / 256.f);
-        square *= w * w;
-        UNROLL for (int k = 1; k < 16; k *= 2) square += __shfl_sync(ALL, square, t ^ k);
-        overlap[0] = __shfl_sync(ALL, square, 0), overlap[1] = __shfl_sync(ALL, square, 16);
+        const float scale = side ? 0.25f : 4 * weights.stored * to_unit;
+        const u32 top[4] = {to_f16(x[0] * scale, x[2] * scale), to_f16(x[1] * scale, x[3] * scale),
+                            to_f16(x[4] * scale, x[6] * scale), to_f16(x[5] * scale, x[7] * scale)};
+        store((char*)&sm.top[side][4 * me], top);
         __syncwarp();
     }
 
+    // The overlaps of the rows. A thread has 16 columns of every 64.
+    const Unpack unpack;
+    constexpr int HALVES = R + P > 8 ? 2 : 1;
     Gram G[2] = {};
     {
-        uint2 x[2][8], lower[8];
-        UNROLL for (int s = 0; s < 2; s++) {
-            const char* from = row(g + 8 * s) + 8 * l;
-            UNROLL for (int q = 0; q < 8; q++) {
-                x[s][q] = *(const uint2*)(from + 32 * q);
-                if (g + 8 * s == 0) x[s][q] = *(const uint2*)&sm.first[0][8 * q + 2 * l];
-            }
+        u32 raw[2][2][2][4] = {};
+        UNROLL for (int s = 0; s < HALVES; s++) {
+            const char* from = row(g + 8 * s) + 16 * l;
+            UNROLL for (int side = 0; side < 2; side++)
+                UNROLL for (int h = 0; h < 2; h++) load(raw[side][s][h], from + side * DIM + 64 * h);
         }
-        UNROLL for (int q = 0; q < 8; q++) lower[q] = g == 0 ? *(const uint2*)&sm.first[1][8 * q + 2 * l] : make_uint2(0, 0);
-        UNROLL for (int q = 0; q < 8; q++) {
-            int c[3][4];
-            UNROLL for (int k = 0; k < 12; k++) c[k / 4][k % 4] = INTEGER_BITS;
-            const uint2 a = x[0][q], b = x[1][q];
-            mma_s8(c[0], a.x, b.x, a.y, b.y, a.x, a.y);
-            mma_s8(c[1], a.x, b.x, a.y, b.y, b.x, b.y);
-            mma_s8(c[2], a.x, b.x, a.y, b.y, lower[q].x, lower[q].y);
-            UNROLL for (int s = 0; s < 2; s++) {
-                const float scale = sm.scale[g + 8 * s][q];
-                UNROLL for (int k = 0; k < 4; k++) {
-                    float sum = real(c[k / 2][2 * s + k % 2]) - INTEGER;
-                    if (k == 0) sum += (real(c[2][2 * s]) - INTEGER) * (1 / 256.f);  // column 0, and 0 in all others
-                    G[q / 4].at[s][k] += sum * (scale * sm.scale[2 * l + k % 2 + 8 * (k / 2)][q]);
+        UNROLL for (int side = 0; side < 2; side++) {
+            u32 x[2][16] = {};
+            UNROLL for (int s = 0; s < HALVES; s++)
+                UNROLL for (int h = 0; h < 2; h++) {
+                    const u32 factor = sm.factor[side][2 * h + (l >> 1)][g + 8 * s];
+                    const Scale scale(factor | factor << 16);
+                    UNROLL for (int k = 0; k < 4; k++) {
+                        x[s][8 * h + 2 * k] = scale(unpack.even(raw[side][s][h][k]));
+                        x[s][8 * h + 2 * k + 1] = scale(unpack.odd(raw[side][s][h][k]));
+                    }
                 }
+            if (g == 0) UNROLL for (int k = 0; k < 16; k += 4) load(&x[0][k], (const char*)&sm.top[side][8 * (l + 4 * (k >> 3)) + (k & 4)]);
+            UNROLL for (int half = 0; half < HALVES; half++) {
+                float c[4] = {0, 0, 0, 0};
+                UNROLL for (int k = 0; k < 16; k += 2) mma_f16(c, x[0][k], x[1][k], x[0][k + 1], x[1][k + 1], x[half][k], x[half][k + 1]);
+                UNROLL for (int s = 0; s < 2; s++)
+                    UNROLL for (int k = 0; k < 2; k++) G[side].at[s][2 * half + k] = c[2 * s + k];
             }
-        }
-        UNROLL for (int side = 0; side < 2; side++) {  // `lower` is in column 0 but not yet in row 0
-            float mirrored[4];
-            UNROLL for (int k = 0; k < 4; k++) mirrored[k] = __shfl_sync(ALL, G[side].at[k / 2][0], 4 * (2 * l + k % 2));
-            if (t == 0) mirrored[0] = overlap[side];
-            if (g == 0) UNROLL for (int k = 0; k < 4; k++) G[side].at[0][k] = mirrored[k];
         }
     }
 
     cut<R, P, true>(sm.cut, G[0], G[1], sm.to, t);
 
-    // The new rows. A thread has columns 4 g to 4 g + 3 of every group, of 4 old rows and then of 2 new ones.
+    // The new rows, 2 l and 2 l + 1 in the lower and upper half of a register. A thread has 16 columns of each side.
+    const int old[2] = {2 * l, 2 * l + 8};
+    const u32 pick_low = l == 0 ? 0x7610 : 0x7654, pick_high = l == 0 ? 0x7632 : 0x7654;  // the first row is not in int8
+    u32 raw[2][2][2][4] = {};
+    UNROLL for (int n = 0; n < HALVES; n++)
+        UNROLL for (int i = 0; i < 2; i++) {
+            const char* from = row(old[n] + i) + 16 * g;
+            UNROLL for (int side = 0; side < 2; side++) load(raw[side][n][i], from + side * DIM);
+        }
     Random random = {pool.seed ^ (blockIdx.y * 0x85ebca6b + blockIdx.x * 0xc2b2ae35 + t) * 0x27d4eb2f};
-    u32 old[8][5], new_scales[2][8];
-    UNROLL for (int n = 0; n < 4; n++) {
-        const char* from = row(4 * l + n) + 4 * g;
-        UNROLL for (int q = 0; q < 8; q++) old[q][n] = *(const u32*)(from + 32 * q);
-    }
-    UNROLL for (int q = 0; q < 8; q++) {
-        old[q][4] = l == 0 ? sm.first[1][8 * q + g] : 0;
-        if (l == 0) old[q][0] = sm.first[0][8 * q + g];
-    }
-    UNROLL for (int q = 0; q < 8; q++) {
-        // The weights of the old rows in new row g, as integers of 16 bits.
-        float weight[4], sum = 0;
-        UNROLL for (int n = 0; n < 4; n++) weight[n] = sm.to[q / 4][4 * l + n][g] * sm.scale[4 * l + n][q], sum += fabsf(weight[n]);
-        sum += __shfl_sync(ALL, sum, t ^ 1);
-        sum += __shfl_sync(ALL, sum, t ^ 2);
-        sum = fmaxf(sum, 1e-30f);
-        const float factor = 32640 * reciprocal(sum);  // then the results stay below 2^22
-        u32 w[5];
-        UNROLL for (int n = 0; n < 4; n++) w[n] = bits(fmaf(weight[n], factor, INTEGER));
-        w[4] = l == 0 ? bits(fmaf(weight[0], factor * (1 / 256.f), INTEGER)) : 0;
-        const u32 w01 = bytes(w[0], w[1], 0x5140), w23 = bytes(w[2], w[3], 0x5140);
-        const u32 low = bytes(w01, w23, 0x5410), high = bytes(w01, w23, 0x7632);
-
-        const u32* x = old[q];
-        const u32 x01 = bytes(x[0], x[1], 0x5140), x23 = bytes(x[2], x[3], 0x5140);
-        const u32 y01 = bytes(x[0], x[1], 0x7362), y23 = bytes(x[2], x[3], 0x7362);
-        const u32 a[4] = {bytes(x01, x23, 0x5410), bytes(x01, x23, 0x7632), bytes(y01, y23, 0x5410), bytes(y01, y23, 0x7632)};
-        float made[2][4];
-        UNROLL for (int k = 0; k < 4; k += 2) {
-            const u32 a2 = (x[4] >> (8 * k)) & 0xff, a3 = (x[4] >> (8 * k + 8)) & 0xff;
-            int c[4] = {0, 0, 0, 0};
-            mma_s8(c, a[k], a[k + 1], a2, a3, high, (w[4] >> 8) & 0xff);
-            UNROLL for (int i = 0; i < 4; i++) c[i] = (c[i] << 8) + INTEGER_BITS;
-            mma_s8u8(c, a[k], a[k + 1], a2, a3, low, w[4] & 0xff);
-            UNROLL for (int i = 0; i < 4; i++) made[i % 2][k + i / 2] = real(c[i]) - INTEGER;
+    u32 noise[4] = {random.next()}, more_noise = random.next();
+    UNROLL for (int k = 1; k < 4; k++) noise[k] = noise[k - 1], step(noise[k], FACTOR_A);
+    UNROLL for (int side = 0; side < 2; side++) {
+        u32 upper[2], lower[2];
+        UNROLL for (int n = 0; n < HALVES; n++) {
+            const float2 to = *(const float2*)&sm.to[g][side][old[n]];
+            upper[n] = to_f16(to.x, to.y);
+            lower[n] = to_f16(to.x - low_f16(upper[n]), to.y - high_f16(upper[n]));
+        }
+        u32 top[8], c[2][8];
+        load(top, (const char*)&sm.top[side][8 * g]), load(top + 4, (const char*)&sm.top[side][8 * g + 4]);
+        u32 a[2][2][8];  // [old rows][columns + 0 or + 2]
+        UNROLL for (int n = 0; n < HALVES; n++) {
+            const Scale scale(*(const u32*)&sm.factor[side][g >> 1][old[n]]);
+            UNROLL for (int k = 0; k < 4; k++) {
+                const u32 x = bytes(raw[side][n][0][k], raw[side][n][1][k], 0x5410), y = bytes(raw[side][n][0][k], raw[side][n][1][k], 0x7632);
+                a[n][0][2 * k] = scale(unpack.even(x)), a[n][0][2 * k + 1] = scale(unpack.odd(x));
+                a[n][1][2 * k] = scale(unpack.even(y)), a[n][1][2 * k + 1] = scale(unpack.odd(y));
+            }
+        }
+        UNROLL for (int k = 0; k < 8; k++) {
+            a[0][0][k] = bytes(top[k], a[0][0][k], pick_low), a[0][1][k] = bytes(top[k], a[0][1][k], pick_high);
+            c[0][k] = c[1][k] = 0;
+            if (HALVES == 2) {
+                mma_f16(c[0][k], c[1][k], a[0][0][k], a[0][1][k], a[1][0][k], a[1][1][k], lower[0], lower[1]);
+                mma_f16(c[0][k], c[1][k], a[0][0][k], a[0][1][k], a[1][0][k], a[1][1][k], upper[0], upper[1]);
+            } else {
+                mma_f16(c[0][k], c[1][k], a[0][0][k], a[0][1][k], lower[0]);
+                mma_f16(c[0][k], c[1][k], a[0][0][k], a[0][1][k], upper[0]);
+            }
+        }
+        u32 most = 0;
+        UNROLL for (int n = 0; n < 2; n++) {
+            const u32 some = larger_f16(larger_f16(larger_f16(c[n][0], c[n][1]), larger_f16(c[n][2], c[n][3])),
+                                        larger_f16(larger_f16(c[n][4], c[n][5]), larger_f16(c[n][6], c[n][7])));
+            most = n ? larger_f16(most, some) : some;
+        }
+        most = larger_f16(most, __shfl_sync(ALL, most, t ^ 4));
+        const float in_unit = side ? 1.f : unit;
+        const float scale[2] = {scale_for(low_f16(most) * in_unit), scale_for(high_f16(most) * in_unit)};
+        const u32 factors = to_f16(in_unit * STEP * reciprocal(scale[0]), in_unit * STEP * reciprocal(scale[1]));
+        if (!(g & 1)) UNROLL for (int n = 0; n < 2; n++) sm.scales[2 * l + n][side][g >> 1] = bits(scale[n]) >> 16;
+        u32 made[2][4];
+        UNROLL for (int k = 0; k < 4; k++) {
+            const u32 more = step(more_noise, FACTOR_B);
+            u32 i[2];
+            UNROLL for (int n = 0; n < 2; n++)
+                i[n] = bytes(round_f16(c[n][2 * k], factors, noise[2 * n], more), round_f16(c[n][2 * k + 1], factors, noise[2 * n + 1], more), 0x6240);
+            made[0][k] = bytes(i[0], i[1], 0x5410), made[1][k] = bytes(i[0], i[1], 0x7632);
         }
         UNROLL for (int n = 0; n < 2; n++) {
             const int to = 2 * l + n;
-            const float unit = __shfl_sync(ALL, sum, 4 * to) * (1 / 32640.f);
-            float largest = larger(made[n][0], made[n][1], made[n][2], made[n][3]);
-            UNROLL for (int k = 4; k < 32; k *= 2) largest = fmaxf(largest, __shfl_sync(ALL, largest, t ^ k));
-            const float scale = scale_for(largest * unit);
-            const u32 rounded = round_four(made[n], unit * reciprocal(scale), random.next());
-            new_scales[n][q] = bits(scale);
-            if (to > 0 && to < R) *(u32*)(first + to * INT8_ROW + 32 * q + 4 * g) = rounded;
-            if (n == 0 && l == 0)
-                *(float4*)&sm.top[32 * q + 4 * g] = {made[0][0] * unit, made[0][1] * unit, made[0][2] * unit, made[0][3] * unit};
+            if (to > 0 && to < R) store(first + to * INT8_ROW + side * DIM + 16 * g, made[n]);
+        }
+        if (l == 0) UNROLL for (int k = 0; k < 8; k += 4) {
+            u32 row0[4];
+            UNROLL for (int i = 0; i < 4; i++) row0[i] = bytes(c[0][k + i], c[1][k + i], 0x5410);
+            store((char*)&sm.top[side][8 * g + k], row0);
         }
     }
     __syncwarp();
-    if (g == 0) UNROLL for (int n = 0; n < 2; n++)
-        if (2 * l + n > 0 && 2 * l + n < R) {
-            u32 pairs[4];
-            UNROLL for (int k = 0; k < 4; k++) pairs[k] = bytes(new_scales[n][2 * k], new_scales[n][2 * k + 1], 0x7632);
-            store(first + (2 * l + n) * INT8_ROW + 2 * DIM, pairs);
-        }
-    u32 pairs[4];
-    UNROLL for (int k = 0; k < 4; k++) pairs[k] = round_pair(sm.top[8 * t + 2 * k], sm.top[8 * t + 2 * k + 1], random.next());
-    store((t < 16 ? first : strongest) + 16 * (t & 15), pairs);
+    if (t > 0 && t < R) {
+        u32 pairs[4];
+        load(pairs, (const char*)sm.scales[t]), store(first + t * INT8_ROW + 2 * DIM, pairs);
+    }
+    // The first new row.
+    const int side = t >> 4, me = t & 15;
+    const float in_unit = side ? 1.f : unit;
+    u32 x[4], pairs[4];
+    load(x, (const char*)&sm.top[side][4 * me]);
+    UNROLL for (int k = 0; k < 4; k += 2) {
+        pairs[k] = round_pair(low_f16(x[k]) * in_unit, low_f16(x[k + 1]) * in_unit, random.next());
+        pairs[k + 1] = round_pair(high_f16(x[k]) * in_unit, high_f16(x[k + 1]) * in_unit, random.next());
+    }
+    store((side ? strongest : first) + 16 * me, pairs);
 }
 
-// Two numbers in int8, bytes 0 and 2 of `x`, as bfloat16: (128 + the low 7 bits) - (128, or 256 for a negative one).
-FN u32 int8_to_bf16(u32 x) {
-    u32 y;
-    asm("sub.bf16x2 %0, %1, %2;" : "=r"(y) : "r"((x & 0x007f007f) | 0x43004300), "r"((x & 0x00800080) | 0x43004300));
-    return y;
-}
-
+// A dense state in int8, 32 of its 128 lines per block, in f16. Two lines share a row of the pool.
 template <int P>
 FN void fold_dense_int8(const Pool& pool) {
-    __shared__ float weight[8];
     const int t = threadIdx.x, g = t >> 2, l = t & 3;
-    const int member = blockIdx.y, slot = pool.slots[blockIdx.x], lines = 16 * blockIdx.z;
+#ifndef BX
+#define BX x
+#define BY y
+#define BZ z
+#endif
+    const int lines = 32 * blockIdx.BX, slot = pool.slots[blockIdx.BY], member = blockIdx.BZ;
     const int64_t base = (int64_t)slot * pool.slot_rows;
     char* first = pool.rows + (pool.first_rows[member] + base) * INT8_ROW;
     const char* buffer = pool.rows + (pool.buffer_rows[member] + base) * INT8_ROW;
     const Weights<P> weights(pool.totals + (pool.states[member] + (int64_t)slot * pool.heads) * P, t);
-    if (t < 8) weight[t] = weights.token;
-    __syncwarp();
-    Random random = {pool.seed ^ (blockIdx.y * 0x85ebca6b + blockIdx.x * 0xc2b2ae35 + lines * 32 + t) * 0x27d4eb2f};
 
-    // Tokens 2 l and 2 l + 1: `left` at lines g and g + 8 with the weights, and `right` in the columns of this group.
-    float left[2][2] = {}, right_scale[2][4] = {};
-    uint2 right[2][4] = {};
+    // This thread has lines g + 8 i of the block, and of every 64 columns those from 16 l on.
+    char *line[4], *line_scales[4];
+    uint2 old_scales[4];
+    u32 state[4][2][4];
+    UNROLL for (int i = 0; i < 4; i++) {
+        const int at = lines + g + 8 * i;
+        char* row = first + (at >> 1) * INT8_ROW;
+#ifdef ALIGN
+        row = (char*)((uint64_t)row & ~(uint64_t)(ALIGN - 1));
+#endif
+        line[i] = row + (at & 1) * DIM + 16 * l, line_scales[i] = row + 2 * DIM + (at & 1) * 8;
+        old_scales[i] = *(const uint2*)line_scales[i];
+        UNROLL for (int h = 0; h < 2; h++) load(state[i][h], line[i] + 64 * h);
+    }
+
+    // Tokens 2 l and 2 l + 1: `left` at these lines, and `right` in 16 columns of every 64.
+    int left[2][4];
+    u32 right[2][2][4];
+    float left_scale[2], right_scale[2][2];
+    const u32 upper_group = g & 4 ? 0x3244 : 0x1044;  // picks the scale of the upper 32 columns of 64, or the lower
     UNROLL for (int n = 0; n < 2; n++) {
         const int token = 2 * l + n;
-        if (token < P && weight[token] > 0) {
-            const char* from = buffer + token * INT8_ROW;
-            const float scale = real((u32) * (const u16*)(from + 2 * DIM + 2 * (lines / 32)) << 16) * weight[token];
-            UNROLL for (int s = 0; s < 2; s++) left[s][n] = (float)*(const signed char*)(from + lines + g + 8 * s) * scale;
-            const uint2 scales = *(const uint2*)(from + 2 * DIM + 8);
-            right_scale[n][0] = real(scales.x << 16), right_scale[n][1] = real(scales.x & 0xffff0000);
-            right_scale[n][2] = real(scales.y << 16), right_scale[n][3] = real(scales.y & 0xffff0000);
-            UNROLL for (int q = 0; q < 4; q++) right[n][q] = *(const uint2*)(from + DIM + 32 * q + 8 * (g >> 1));
+        const float weight = token < P ? __shfl_sync(ALL, weights.token, token) : 0.f;
+        const char* from = buffer + (token < P ? token : 0) * INT8_ROW;
+        // `right` in units of a power of two above its largest scale, which goes to `left`.
+        const uint2 s = *(const uint2*)(from + 2 * DIM + 8);
+        const float r = larger(real(s.x << 16), real(s.x & 0xffff0000), real(s.y << 16), real(s.y & 0xffff0000));
+        const float inverse = weight > 0 ? inverse_power_above(fmaxf(r, 1e-30f)) : 0.f;
+        left_scale[n] = weight > 0 ? real((u32) * (const u16*)(from + 2 * DIM + 2 * blockIdx.BX) << 16) * weight * reciprocal(inverse) : 0.f;
+        right_scale[n][0] = real(bytes(s.x, 0, upper_group)) * inverse * (LARGEST_FACTOR / BYTE);
+        right_scale[n][1] = real(bytes(s.y, 0, upper_group)) * inverse * (LARGEST_FACTOR / BYTE);
+        UNROLL for (int i = 0; i < 4; i++) left[n][i] = *(const signed char*)(from + lines + g + 8 * i);
+        UNROLL for (int h = 0; h < 2; h++) load(right[n][h], from + DIM + 64 * h + 16 * (g >> 1));
+    }
+
+    // Everything in units in which no term is above 1 / 4.
+    const u32 upper_half = l & 2 ? 0x3244 : 0x1044;
+    float largest = fmaxf(left_scale[0], left_scale[1]) * 128, old_scale[4][2];
+    UNROLL for (int i = 0; i < 4; i++) {
+        old_scale[i][0] = real(bytes(old_scales[i].x, 0, upper_half)) * weights.stored;
+        old_scale[i][1] = real(bytes(old_scales[i].y, 0, upper_half)) * weights.stored;
+        largest = fmaxf(largest, fmaxf(old_scale[i][0], old_scale[i][1]));
+    }
+    largest = real(__reduce_max_sync(ALL, bits(fmaxf(largest, 1e-30f))));
+    const float to_unit = inverse_power_above(largest) * (LARGEST_FACTOR / BYTE), unit = reciprocal(to_unit);
+
+    const Unpack unpack;
+    const u32 pick = g & 1 ? 0x6622 : 0x4400;
+    u32 a[4], b[2][8];
+    UNROLL for (int i = 0; i < 4; i++)
+        a[i] = to_f16((float)left[0][i] * (left_scale[0] * to_unit * (BYTE / LARGEST_FACTOR)),
+                      (float)left[1][i] * (left_scale[1] * to_unit * (BYTE / LARGEST_FACTOR)));
+    UNROLL for (int h = 0; h < 2; h++) {
+        const Scale scale(right_scale[0][h], right_scale[1][h]);
+        UNROLL for (int k = 0; k < 4; k++) {
+            const u32 x = right[0][h][k], y = right[1][h][k];
+            b[h][2 * k] = scale(unpack.even(bytes(x, y, pick)));
+            b[h][2 * k + 1] = scale(unpack.even(bytes(x, y, pick + 0x1111)));
         }
     }
 
-    // Lines g and g + 8 of the block, columns 8 l to 8 l + 7 of every 32. Two lines share a row.
-    char *line[2], *line_scales[2];
-    uint2 state[2][4], old_scales[2];
-    UNROLL for (int s = 0; s < 2; s++) {
-        const int i = lines + g + 8 * s;
-        char* at = first + (i >> 1) * INT8_ROW;
-        line[s] = at + (i & 1) * DIM + 8 * l, line_scales[s] = at + 2 * DIM + (i & 1) * 8;
-        old_scales[s] = *(const uint2*)line_scales[s];
-        UNROLL for (int q = 0; q < 4; q++) state[s][q] = *(const uint2*)(line[s] + 32 * q);
-    }
-    u32 new_scales[2][4];
-    UNROLL for (int q = 0; q < 4; q++) {
-        u32 a[4];
-        float scale[2], made[2][8];
-        UNROLL for (int s = 0; s < 2; s++) {
-            const float x = left[s][0] * right_scale[0][q], y = left[s][1] * right_scale[1][q];
-            const u32 x1 = bits(x) & 0xffff0000, y1 = bits(y) & 0xffff0000;
-            a[s] = bytes(x1, y1, 0x7632), a[2 + s] = bytes(bits(x - real(x1)) + 0x8000, bits(y - real(y1)) + 0x8000, 0x7632);
-            const u32 pair = q < 2 ? old_scales[s].x : old_scales[s].y;
-            scale[s] = real(q & 1 ? pair & 0xffff0000 : pair << 16) * weights.stored;
-        }
-        UNROLL for (int k = 0; k < 4; k++) {
-            const u32 x = k < 2 ? right[0][q].x : right[0][q].y, y = k < 2 ? right[1][q].x : right[1][q].y;
-            const u32 b = int8_to_bf16(k & 1 ? (g & 1 ? bytes(x, y, 0x0703) : bytes(x, y, 0x0602))
-                                             : (g & 1 ? bytes(x, y, 0x0501) : bytes(x, y, 0x0400)));
-            // Adds `scale * number` with the number in byte 1 of a float, where it reads 32768 + 128 + number.
-            float c[4] = {-32896 * scale[0], -32896 * scale[0], -32896 * scale[1], -32896 * scale[1]};
-            mma_bf16(c, a[0], a[1], a[2], a[3], b, b);
-            UNROLL for (int s = 0; s < 2; s++) {
-                const u32 four = (k < 2 ? state[s][q].x : state[s][q].y) ^ 0x80808080;
-                const u32 v = k & 1 ? bytes(four, 0x47000000, 0x7424) : bytes(four, 0x47000000, 0x7404);
-                const u32 w = k & 1 ? bytes(four, 0x47000000, 0x7434) : bytes(four, 0x47000000, 0x7414);
-                made[s][2 * k] = fmaf(real(v), scale[s], c[2 * s]), made[s][2 * k + 1] = fmaf(real(w), scale[s], c[2 * s + 1]);
+    Random random = {pool.seed ^ (blockIdx.z * 0x85ebca6b + blockIdx.y * 0xc2b2ae35 + lines * 32 + t) * 0x27d4eb2f};
+    u32 noise[4] = {random.next()}, more_noise = random.next();
+    UNROLL for (int k = 1; k < 4; k++) noise[k] = noise[k - 1], step(noise[k], FACTOR_A);
+    UNROLL for (int i = 0; i < 4; i += 2) {
+        u32 new_scales[2][2];
+        UNROLL for (int h = 0; h < 2; h++) {
+            u32 c[2][8], most[2];
+            const Scale scale0(old_scale[i][h] * to_unit, old_scale[i][h] * to_unit);
+            const Scale scale1(old_scale[i + 1][h] * to_unit, old_scale[i + 1][h] * to_unit);
+            UNROLL for (int k = 0; k < 4; k++) {
+                c[0][2 * k] = scale0(unpack.even(state[i][h][k])), c[0][2 * k + 1] = scale0(unpack.odd(state[i][h][k]));
+                c[1][2 * k] = scale1(unpack.even(state[i + 1][h][k])), c[1][2 * k + 1] = scale1(unpack.odd(state[i + 1][h][k]));
+            }
+            UNROLL for (int k = 0; k < 8; k++) mma_f16(c[0][k], c[1][k], a[i], a[i + 1], b[h][k]);
+            UNROLL for (int n = 0; n < 2; n++) {
+                most[n] = larger_f16(larger_f16(larger_f16(c[n][0], c[n][1]), larger_f16(c[n][2], c[n][3])),
+                                     larger_f16(larger_f16(c[n][4], c[n][5]), larger_f16(c[n][6], c[n][7])));
+            }
+            u32 both = larger_f16(bytes(most[0], most[1], 0x5410), bytes(most[0], most[1], 0x7632));
+            both = larger_f16(both, __shfl_sync(ALL, both, t ^ 1));
+            u32 more[4];
+            UNROLL for (int k = 0; k < 4; k++) more[k] = step(more_noise, FACTOR_B);
+            UNROLL for (int n = 0; n < 2; n++) {
+                const float to = scale_for((n ? high_f16(both) : low_f16(both)) * unit);
+                const float factor = unit * STEP * reciprocal(to);
+                const u32 factors = to_f16(factor, factor);
+                new_scales[n][h] = bits(to);
+                u32 made[4];
+                UNROLL for (int k = 0; k < 4; k++)
+                    made[k] = bytes(round_f16(c[n][2 * k], factors, noise[2 * n], more[k]),
+                                    round_f16(c[n][2 * k + 1], factors, noise[2 * n + 1], more[k]), 0x6240);
+#ifdef NOWRITE
+                if (made[0] == 0x12345678)
+#endif
+                store(line[i + n] + 64 * h, made);
             }
         }
-        UNROLL for (int s = 0; s < 2; s++) {
-            const float* x = made[s];
-            float largest = fmaxf(larger(x[0], x[1], x[2], x[3]), larger(x[4], x[5], x[6], x[7]));
-            largest = fmaxf(largest, __shfl_sync(ALL, largest, t ^ 1));
-            largest = fmaxf(largest, __shfl_sync(ALL, largest, t ^ 2));
-            const float to = scale_for(largest), factor = reciprocal(to);
-            new_scales[s][q] = bits(to);
-            const u32 low = round_four(x, factor, random.next()), high = round_four(x + 4, factor, random.next());
-            *(uint2*)(line[s] + 32 * q) = make_uint2(low, high);
+        UNROLL for (int n = 0; n < 2; n++) {
+            const u32 mine = bytes(new_scales[n][0], new_scales[n][1], 0x7632);  // of columns 32 (l / 2) and + 64
+            const u32 others = __shfl_sync(ALL, mine, t ^ 2);
+            if (l == 0) *(uint2*)line_scales[i + n] = make_uint2(bytes(mine, others, 0x5410), bytes(mine, others, 0x7632));
         }
     }
-    if (l == 0) UNROLL for (int s = 0; s < 2; s++)
-        *(uint2*)line_scales[s] = make_uint2(bytes(new_scales[s][0], new_scales[s][1], 0x7632), bytes(new_scales[s][2], new_scales[s][3], 0x7632));
 }
 
 #define ARGUMENTS                                                                                                   \

@@ -94,8 +94,9 @@ FN u32 round_four(const float* x, float factor, u32 random) {
     return bytes(bytes(a, b, 0x0051), bytes(c, d, 0x0051), 0x5410);
 }
 
-// The scale for numbers of which `largest` is the largest, as `delayed._store_int8` has it, in bfloat16.
-FN float scale_for(float largest) { return real((bits(fmaxf(largest * (1 / 126.5f), 1e-30f)) + 0x8000) & 0xffff0000); }
+// The scale for numbers of which `largest` is the largest, in bfloat16. `delayed._store_int8` has 126.5 here; what
+// rounding adds, 1 / 256 for the scale and a little for numbers in f16, must not lead beyond 127.
+FN float scale_for(float largest) { return real((bits(fmaxf(largest * (1 / 126.25f), 1e-30f)) + 0x8000) & 0xffff0000); }
 
 FN float larger(float a, float b, float c, float d) {
     return fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d)));
