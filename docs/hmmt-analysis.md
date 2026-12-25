@@ -93,20 +93,21 @@ would pick a different next token.
 | the 16 / 64 states that the rank file calls worst full | 0.0072 / 0.0050 |
 | every state full, bf16 / int8 | 0.0003 / 0.0021 |
 
-**Chats are harder than HMMT** (16 long chats, 8,192 tokens, jobs 25423 and 25479; ± over the chats):
+**Chats are harder than HMMT** (16 long chats, 8,192 tokens, jobs 25423, 25479, 25480; ± over the chats):
 
 | KL, every 8, with size 16 | 4B | 9B |
 |---|---|---|
 | now, average 16 | 0.022 ± 0.007 | 0.024 ± 0.007 |
 | weighted cut, average 16 (section 3) | 0.009 ± 0.003 | 0.009 ± 0.003 |
-| weighted cut, average 12 | @@CHAT12@@ | 0.014 ± 0.004 |
+| weighted cut, average 12 | 0.014 ± 0.005 | 0.014 ± 0.004 |
 
 - The worst 1% of the tokens hold two thirds of the drift. 5% of the tokens continue a piece of 8 or more tokens that stood
   in the text before, such as the chorus of a song. They hold about half of it.
 - Where dense is sure of such a repeated token (more than 90%), ours prefers another one 11 times in 1,000 on 4B and 18
   times on 9B; for new text it is 0.3 and 0.6 times. The weighted cut brings 11 and 18 down to 6 and 6.
-- Two or three of the 16 chats have most of these cases, so the numbers are rough. But the drift of every one of the 16
-  chats falls with the weighted cut, on 9B also at average 12.
+- Two or three of the 16 chats have most of these cases, so the averages are rough. Chat by chat it is clear: with the
+  weighted cut every one of the 16 chats drifts less than today, on both models. The drift is 0.38 times today's at average
+  16 and 0.6 times at average 12 (± 0.1).
 - HMMT answers repeat themselves even more often (11% to 15% of the tokens), and there we lose nothing of the kind. So HMMT
   does not test this. A test in which the model must repeat a given text would.
 
@@ -161,7 +162,7 @@ worth less than a point on HMMT: the gain is memory and speed, not points.
 How this was simulated: around the real kernels, by scaling the rows before a cut and back after it. The int8 rounding is
 simulated too; without weights it gives 0.0074 where the real int8 kernels give 0.0076 (4B, 12,288 tokens, job 25456).
 
-Weights and sizes come from two chats and three texts of worked GSM8K problems, no HMMT. "Wait" goes back to 0.986 ± 0.025
+Weights and sizes come from two chats and three or four texts of worked GSM8K problems, no HMMT. "Wait" goes back to 0.986 ± 0.025
 of dense's probability without size 16, and 0.993 ± 0.012 with it.
 
 The rank files can be better too: they judge a cut by the next token only (`scripts/calibrate_ranks.py`), and most of the
