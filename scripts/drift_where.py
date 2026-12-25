@@ -14,8 +14,9 @@ the name of a configuration may stand changes, each after a `+`:
   `layers=0-5` (of the linear-attention layers), or `top=32`, the most costly ones at the size they have;
 * `weighted`: a cut counts every coordinate of the values and of the keys with a weight per head, from `--weights`
   (`scripts/cut_lab.py`). Simulated around the kernels, by scaling the rows before a cut and back after it;
-* `int8`: also round as the int8 kernels do, in the scaled coordinates if `weighted`. For a configuration in fp32;
-* `costs:WAY`: sizes from the costs that `scripts/cut_lab.py` measured in `--weights` for a WAY to cut.
+* `int8`: also round as the int8 kernels do, for a configuration in fp32. `int8scaled`: round the scaled rows instead;
+* `costs:WAY`: sizes from the costs that `scripts/cut_lab.py` measured in `--weights` for a WAY to cut. With `costs:WAY:even`
+  every text counts the same; otherwise a few tokens of one chat, where the model is very sensitive, can decide alone.
 
 Per token it saves the KL divergence, how likely each model finds the token that follows, the first choice of each and
 its probability, the entropy of the dense model, and how much the two distributions that a server samples from
@@ -86,11 +87,18 @@ def choose(text: str, columns: torch.Tensor, cost: torch.Tensor) -> torch.Tensor
 
 
 def costs_from_lab(lab: dict, way: str) -> torch.Tensor:
-    """The predicted KL divergence `[states, 129]` at ranks 4, 8 and 16, averaged over the texts; elsewhere it is 0."""
-    cost = torch.zeros(next(iter(lab["runs"].values()))["cost"].shape[1], 129)
-    for rank in (4, 8, 16):
-        found = [run["cost"][64:].mean(0) for (_, kind, size), run in lab["runs"].items() if (kind, size) == (way, rank)]
-        cost[:, rank] = torch.stack(found).mean(0)
+    """The predicted KL divergence `[states, 129]` at ranks 4, 8 and 16, averaged over the texts; elsewhere it is 0.
+
+    With `way` as `WAY:even`, each text is scaled to a total of 1 at rank 8 first.
+    """
+    way, _, even = way.partition(":")
+    assert even in ("", "even"), even
+    means = {(text, rank): run["cost"][64:].mean(0) for (text, kind, rank), run in lab["runs"].items() if kind == way}
+    texts = dict.fromkeys(text for text, _ in means)
+    cost = torch.zeros(len(means[next(iter(means))]), 129)
+    for text in texts:
+        for rank in (4, 8, 16):
+            cost[:, rank] += means[text, rank] / (means[text, 8].sum() if even else 1) / len(texts)
     return cost
 
 
@@ -119,13 +127,17 @@ def strongest_first(rows: torch.Tensor) -> torch.Tensor:
     return rows - 2 * normal @ (normal.mT @ rows)
 
 
-def change_store(store, weights: torch.Tensor, int8: bool) -> None:
-    """Make `store` (one layer, not in int8) keep low-rank states in coordinates scaled with `weights` `[heads, 256]`.
+def change_store(store, weights: torch.Tensor, int8: str | None = None) -> None:
+    """Make the folds of `store` (one layer, not in int8) weight the coordinates with `weights` `[heads, 256]`.
 
-    The rows are scaled before a fold and scaled back after it, which gives what a kernel would that has them scaled all
-    the time. With `int8` they are also rounded while they are scaled, as the int8 kernels round: every new row at once,
-    and the stored ones after a fold, the strongest direction in bfloat16. Full-size states are rounded but never scaled.
+    The rows are scaled before a fold and scaled back after it. A kernel would not need to: the rows it keeps are sums of
+    the old ones, so it is enough to put the weights into the overlaps from which it chooses.
+
+    With `int8` the rows are also rounded as the int8 kernels do it: every new one at once, and the stored ones after a
+    fold, the strongest direction in bfloat16. `"int8"` rounds the rows as they are, `"int8scaled"` the scaled ones, for a
+    kernel that stores those. Full-size states are rounded but never scaled.
     """
+    assert int8 in (None, "int8", "int8scaled"), int8
     assert not store.int8 and (not int8 or store.pool.dtype == torch.float32)
     slots = torch.arange(store.pool.shape[1], device=store.pool.device)
     columns, rows = store.columns[0].to(store.pool.device), store.pool.view(-1, store.row)
@@ -138,12 +150,14 @@ def change_store(store, weights: torch.Tensor, int8: bool) -> None:
     buffers = store.pool.view(len(slots), store.slot_rows, store.row)[:, -store.heads * store.period :]
     fold, after_decode = store.fold, store.after_decode
 
-    def rounded(x: torch.Tensor) -> torch.Tensor:
-        return unpack_int8(pack_int8(x)).to(x.dtype)
+    def rounded(x: torch.Tensor, scale) -> torch.Tensor:
+        if int8 == "int8":
+            return unpack_int8(pack_int8(x))
+        return unpack_int8(pack_int8(x * scale)) / scale
 
     def after_decode_rounded(slots):
         new = buffers[:, store.steps % store.period :: store.period]  # [requests, heads, 256]
-        new.copy_(rounded(new * weights) / weights)
+        new.copy_(rounded(new, weights))
         after_decode(slots)
 
     def fold_scaled(slots):
@@ -154,15 +168,17 @@ def change_store(store, weights: torch.Tensor, int8: bool) -> None:
         fold(slots)  # empties the buffers
         for size, index, scale in stored:
             kept = rows[index].float()
-            if int8 and size == uneven.DENSE:
-                kept = rounded(kept)
-            elif int8:
-                kept = strongest_first(kept)
-                first = adaptive.round_factors(kept[..., :1, :], torch.bfloat16).float()
-                kept = torch.cat([first, rounded(kept[..., 1:, :])], dim=-2)
-            elif size == uneven.DENSE:
+            if size == uneven.DENSE:
+                if int8:
+                    rows[index] = rounded(kept, 1.0)
                 continue
-            rows[index] = (kept / scale).to(rows.dtype)
+            if int8:
+                kept = strongest_first(kept)
+            kept = kept / scale
+            if int8:
+                first = adaptive.round_factors(kept[..., :1, :], torch.bfloat16).float()
+                kept = torch.cat([first, rounded(kept[..., 1:, :], scale)], dim=-2)
+            rows[index] = kept.to(rows.dtype)
 
     store.fold = fold_scaled
     if int8:
@@ -175,7 +191,7 @@ def setup(text: str, model: str, shape: tuple[int, int], lab: dict | None = None
     config, full = parse(name)
     cost, average = torch.load(uneven.cost_file(model), weights_only=True)["costs"]["output"], config.rank
     ranks = uneven.ranks_for(config.period, config.rank_16)
-    kernels, final, weights, int8 = frozenset(), [], None, False
+    kernels, final, weights, int8 = frozenset(), [], None, None
     columns = torch.full(shape, uneven.DENSE) if full else None
     for change in changes:
         kind, _, value = change.partition(":")
@@ -187,8 +203,8 @@ def setup(text: str, model: str, shape: tuple[int, int], lab: dict | None = None
             average = int(value)
         elif kind == "weighted":
             weights = weights_from_lab(lab, shape)
-        elif kind == "int8":
-            int8 = True
+        elif kind in ("int8", "int8scaled"):
+            int8 = kind
         elif kind == "costs":
             cost = costs_from_lab(lab, value)
         elif kind == "sizes":

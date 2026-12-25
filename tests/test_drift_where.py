@@ -54,7 +54,7 @@ def write_tokens(store: DelayedStore, slots: torch.Tensor) -> torch.Tensor:
     return exact
 
 
-@pytest.mark.parametrize("int8", [False, True])
+@pytest.mark.parametrize("int8", [None, "int8", "int8scaled"])
 def test_a_scaled_fold_is_the_best_weighted_cut(int8):
     torch.manual_seed(0)
     weights = torch.rand(COLUMNS.shape[1], 256) + 0.3
@@ -88,3 +88,13 @@ def test_strongest_first():
     energy = turned[..., :128].norm(dim=-1)
     strongest = torch.linalg.matrix_norm(rows[..., :128], ord=2)
     torch.testing.assert_close(energy[:, 0], strongest, rtol=1e-3, atol=0)
+
+
+def test_costs_can_count_every_text_the_same():
+    a, b = torch.rand(100, 6), torch.rand(100, 6)
+    runs = {(text, "energy", r): {"cost": x / r} for text, x in (("a", a), ("b", 1000 * b)) for r in (4, 8, 16)}
+    plain = drift_where.costs_from_lab({"runs": runs}, "energy")
+    even = drift_where.costs_from_lab({"runs": runs}, "energy:even")
+    a, b = a[64:].mean(0), b[64:].mean(0)
+    torch.testing.assert_close(plain[:, 4], (a + 1000 * b) / 8)
+    torch.testing.assert_close(even[:, 16], (a / a.sum() + b / b.sum()) / 4)

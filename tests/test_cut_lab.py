@@ -92,3 +92,12 @@ def test_states_that_are_not_finite_are_an_error():
     left[4, 0, 0] = float("inf")
     with pytest.raises(ValueError, match=r"states \[4\]"):
         cut_lab.cut(torch.ones_like(left), left, 8)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU"))])
+def test_a_matrix_that_the_gpu_solver_failed_on(device):
+    """Layer 19, head 11 of Qwen3.5-9B: the overlaps of 8 orthonormal rows and 8 keys. PyTorch called it ill-conditioned."""
+    x = torch.load(Path(__file__).parent / "data/eigh_failure.pt", weights_only=True).to(device)
+    values, vectors = cut_lab.eigh(x.expand(768, -1, -1).contiguous())
+    assert values[0, -1] / values[0, 0] < 250  # it is not
+    torch.testing.assert_close((vectors * values[:, None]) @ vectors.mT, x.expand(768, -1, -1), atol=1e-12, rtol=0)
