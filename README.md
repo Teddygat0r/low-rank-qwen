@@ -39,12 +39,29 @@ This is a normal SGLang server. Options it does not know go to `sglang.launch_se
 
 | `--state` | what it does | models |
 |---|---|---|
-| `adaptive-u16-rebasis-bf16` | default: uneven ranks, 16 on average | 4B, 9B |
-| `adaptive-u16-rebasis-bf16-w8` | the same, cut back every 8 tokens only: faster, but worse on very long answers | 4B, 9B |
+| `adaptive-u16-rebasis-bf16` | default: uneven ranks, 16 on average | 4B, 9B, [your own](#your-own-model) |
+| `adaptive-u16-rebasis-bf16-w8` | the same, cut back every 8 tokens only: faster, but worse on very long answers | the same |
 | `adaptive-r16-rebasis-bf16` | rank 16 for every state, needs no calibration | any Qwen3.5 with Gated DeltaNet layers |
 
-*Uneven* means that every state gets the rank it needs, and the most demanding ones stay dense. The ranks for the 4B and
-the 9B come with the package. For another model, `scripts/calibrate_ranks.py` measures them.
+*Uneven* means that every state gets the rank it needs, and the most demanding ones stay dense. The measurements for
+that come with the package for the 4B and the 9B.
+
+### Your own model
+
+For another model, or a fine-tuned one, measure it once on a GPU:
+
+```bash
+uv run python -m lowrank_qwen.calibrate --model-path my-org/my-qwen3.5 --out my-ranks.pt
+uv run python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ranks.pt
+```
+
+- It works for dense models with the architecture of Qwen3.5 (`qwen3_5_text`), at any size. Mixture-of-experts models
+  such as 35B-A3B are refused.
+- The file holds what every state costs at every rank. The server picks the ranks from it, so the same file serves every
+  average rank and every `-w` setting.
+- By default it reads 24 texts: long chats and worked math problems. With `--texts my-texts.jsonl` it reads yours, one
+  `{"text": ...}` per line. Use texts like those the model will serve: ranks chosen on chats alone do clearly worse on math.
+- From Python: `lowrank_qwen.calibrate.calibrate(model_path, texts)` returns the path of the file.
 
 ## How it works
 

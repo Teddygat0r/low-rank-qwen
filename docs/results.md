@@ -757,11 +757,21 @@ the errors by head. One text per model.
 dense (`src/lowrank_qwen/uneven.py`). A dense 128 x 128 matrix is as large as the factors of rank 64, so there is no point
 in ranks above that, and the fused kernel is slow above 16.
 
-**How the ranks are chosen.** `scripts/calibrate_ranks.py` runs the dense model over 24 texts of 4,096 tokens (long
+**How the ranks are chosen.** `python -m lowrank_qwen.calibrate` runs the dense model over 24 texts of 4,096 tokens (long
 chats and worked GSM8K answers, no HMMT) and measures for every state what each rank would cost. The cost is
 the change of the model's next-token distribution (KL divergence, to second order), from one backward pass per
-text. `uneven.allocate` then finds the ranks with the smallest total cost in the given memory. It takes about
-10 minutes on four GPUs, once per model.
+text. `uneven.allocate` then finds the ranks with the smallest total cost in the given memory. It is done
+once per model. (The math answers are the dense 4B's own, to problems of the GSM8K *test* set, so for uneven ranks our
+GSM8K scores are not fully independent of the calibration. HMMT and LiveCodeBench are.)
+
+The texts matter. Estimated error on one kind of text, relative to rank 16 everywhere, at average 16:
+
+| | chosen on both | on chats | on math |
+|---|---:|---:|---:|
+| 4B, error on chats | 0.06 | 0.05 | 0.19 |
+| 4B, error on math | 0.34 | 0.40 | 0.22 |
+| 9B, error on chats | 0.07 | 0.06 | 0.12 |
+| 9B, error on math | 0.09 | 0.14 | 0.07 |
 
 | drift from dense (KL), float32 | 4B, chats | 4B, HMMT answers | 9B, chats | 9B, HMMT answers |
 |---|---:|---:|---:|---:|
@@ -1045,13 +1055,14 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/sglang_ext/gdn_subspace.py` | SGLang plug-in, fixed basis: compact state pool and projecting GDN kernels |
 | `src/lowrank_qwen/adaptive.py` | per-request factors in plain PyTorch: the token step, the four rules, prompt-end compression |
 | `src/lowrank_qwen/serve.py` | starts SGLang with per-request states |
+| `src/lowrank_qwen/calibrate.py`, `calibration/` | measures the costs that uneven ranks are chosen by, for any dense Qwen3.5-type model; its math texts |
 | `src/lowrank_qwen/uneven.py`, `ranks/` | uneven ranks: choosing them from the calibrated costs, and where each state goes in the pool; the costs of the 4B and the 9B |
 | `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode), `kernels.py` (fused Triton kernels) and `delayed.py` (the same with a buffer) |
 | `src/lowrank_qwen/sglang_states.py` | what all per-request plug-ins share: the hooks into SGLang and the `StateStore` interface of a state format |
 | `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |
 | `src/lowrank_qwen/spectra.py`, `formats.py` | recorded singular values, the ranks that follow; size and memory traffic of every format |
 | `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |
-| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `buffer_speed`, `kernel_profile` and `ncu_report` (Nsight Compute), `server_profile`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
+| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `buffer_speed`, `kernel_profile` and `ncu_report` (Nsight Compute), `server_profile`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (`lowrank_qwen.calibrate` in parts), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
 | `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
 
 `artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.
