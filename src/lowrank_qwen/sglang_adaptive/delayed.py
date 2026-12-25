@@ -23,9 +23,8 @@ several may work on one state.
 
 from __future__ import annotations
 
-import os
-
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -35,25 +34,44 @@ from lowrank_qwen.sglang_baselines.kernels import _inverse_cholesky, _matmul
 from lowrank_qwen.sglang_states import StateStore
 
 EMPTY = float("inf")  # in `totals`
-# Experiment: round these parts to int8 (`stored` directions, `dense` states, `buffer`), but still keep them in bfloat16.
-INT8_ENV = "LOWRANK_QWEN_INT8"
-SHARED = 32  # numbers that share a scale
+
+# In int8 every `SHARED` numbers share a scale. A row of 256 numbers takes `INT8_ROW` bfloat16 numbers of the pool:
+# 256 int8 numbers and then 8 scales. A dense state is 64 such rows, with two of its lines in each.
+SHARED, INT8_ROW = 32, 136
 
 
-def round_int8(x: torch.Tensor) -> torch.Tensor:
-    """`x` as it reads back from int8 with one scale per `SHARED` numbers, rounded at random but right on average."""
-    groups = x.unflatten(-1, (-1, SHARED))
-    scale = groups.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 127
-    return ((groups / scale + torch.rand_like(groups)).floor() * scale).flatten(-2)
+def pack_int8(x: torch.Tensor) -> torch.Tensor:
+    """`[..., 256]` as `[..., INT8_ROW]` bfloat16 numbers, rounded at random but right on average."""
+    groups = x.float().unflatten(-1, (-1, SHARED))
+    # The largest is 126.5 and not 127, as the scale itself is rounded.
+    scale = (groups.abs().amax(-1) / 126.5).clamp_min(1e-30).bfloat16()
+    numbers = (groups / scale.float()[..., None] + torch.rand_like(groups)).floor().to(torch.int8)
+    return torch.cat([numbers.flatten(-2).contiguous().view(torch.bfloat16), scale], dim=-1)
+
+
+def unpack_int8(rows: torch.Tensor) -> torch.Tensor:
+    numbers = rows[..., : INT8_ROW - 256 // SHARED].contiguous().view(torch.int8).float()
+    return numbers * rows[..., INT8_ROW - 256 // SHARED :].float().repeat_interleave(SHARED, dim=-1)
 
 
 @triton.jit
-def _round_int8(x, seed, ROWS: tl.constexpr, COLUMNS: tl.constexpr, SHARED: tl.constexpr):
-    """`round_int8` for `[ROWS, COLUMNS]`."""
-    groups = tl.reshape(x, [ROWS * COLUMNS // SHARED, SHARED])
-    scale = tl.maximum(tl.max(tl.abs(groups), axis=1), 1e-30)[:, None] / 127.0
-    noise = (((groups.to(tl.int32, bitcast=True) ^ seed) * -1640531535) >> 8) & 0xFFFF
-    return tl.reshape(tl.floor(groups / scale + noise.to(tl.float32) / 65536.0) * scale, [ROWS, COLUMNS])
+def _load_int8(pool, rows, columns, mask, INT8_ROW: tl.constexpr):
+    """`columns` `[M]` of the packed `rows` `[N]`, as float32 `[N, M]`."""
+    p_rows = pool + rows[:, None] * INT8_ROW
+    numbers = tl.load(p_rows.to(tl.pointer_type(tl.int8)) + columns[None, :], mask=mask, other=0)
+    scales = tl.load(p_rows + 128 + columns[None, :] // 32, mask=mask, other=0.0)
+    return numbers.to(tl.float32) * scales.to(tl.float32)
+
+
+@triton.jit
+def _store_int8(p_rows, columns, x, seed, mask):
+    """Pack `x` `[N, 32]`: each of its rows gets one scale. `columns` `[N]` is where it starts in the row at `p_rows` `[N]`."""
+    scale = tl.maximum(tl.max(tl.abs(x), axis=1) / 126.5, 1e-30).to(tl.bfloat16)
+    noise = (((x.to(tl.int32, bitcast=True) ^ seed) * -1640531535) >> 8) & 0xFFFF
+    numbers = tl.floor(x / scale.to(tl.float32)[:, None] + noise.to(tl.float32) / 65536.0)
+    p_numbers = p_rows.to(tl.pointer_type(tl.int8)) + columns
+    tl.store(p_numbers[:, None] + tl.arange(0, 32)[None, :], numbers.to(tl.int32).to(tl.int8), mask=mask[:, None])
+    tl.store(p_rows + 128 + columns // 32, scale, mask=mask)
 
 
 @triton.jit
@@ -92,6 +110,7 @@ def _append_kernel(
     scale,
     slot_rows,
     buffer_row,
+    strongest_row,
     MEMBERS: tl.constexpr,
     KEY_HEADS: tl.constexpr,
     HEADS: tl.constexpr,
@@ -102,6 +121,7 @@ def _append_kernel(
     ROWS: tl.constexpr,
     CHUNK: tl.constexpr,
     INT8: tl.constexpr,
+    INT8_ROW: tl.constexpr,
 ):
     """One token: read the state, append `write | key`. For `ROWS` of the `V` value rows of a state per program."""
     i_state, i_rows = tl.program_id(0) // (V // ROWS), tl.program_id(0) % (V // ROWS)
@@ -123,25 +143,46 @@ def _append_kernel(
 
         first_row = tl.load(first_rows + i_member) + slot * slot_rows
         if DENSE:
-            stored = tl.load(pool + first_row * (V + K) + o_v[:, None] * K + o_k[None, :]).to(tl.float32)
+            if INT8:  # two lines per row
+                p_line = pool + (first_row + o_v[:, None] // 2) * INT8_ROW
+                half = (o_v[:, None] % 2) * K
+                stored = tl.load(p_line.to(tl.pointer_type(tl.int8)) + half + o_k[None, :]).to(tl.float32)
+                stored *= tl.load(p_line + 128 + (half + o_k[None, :]) // 32).to(tl.float32)
+            else:
+                stored = tl.load(pool + first_row * (V + K) + o_v[:, None] * K + o_k[None, :]).to(tl.float32)
             at_query, at_key = tl.sum(stored * query[None, :], axis=1), tl.sum(stored * key[None, :], axis=1)
         else:
             at_query, at_key = tl.zeros([ROWS], dtype=tl.float32), tl.zeros([ROWS], dtype=tl.float32)
+            if INT8:  # the first row is in bfloat16, in two places
+                left_0 = tl.load(pool + first_row * INT8_ROW + o_v).to(tl.float32)
+                right_0 = tl.load(pool + (strongest_row + i_head + slot * slot_rows) * INT8_ROW + o_k).to(tl.float32)
+                at_query += left_0 * tl.sum(right_0 * query, axis=0)
+                at_key += left_0 * tl.sum(right_0 * key, axis=0)
             for start in range(0, tl.load(ranks + i_member), CHUNK):
-                p_rows = pool + (first_row + start + o_c)[:, None] * (V + K)
-                right = tl.load(p_rows + V + o_k[None, :]).to(tl.float32)
-                left = tl.load(p_rows + o_v[None, :]).to(tl.float32)
+                if INT8:
+                    others = (start + o_c > 0)[:, None]
+                    right = _load_int8(pool, first_row + start + o_c, V + o_k, others, INT8_ROW)
+                    left = _load_int8(pool, first_row + start + o_c, o_v, others, INT8_ROW)
+                else:
+                    p_rows = pool + (first_row + start + o_c)[:, None] * (V + K)
+                    right = tl.load(p_rows + V + o_k[None, :]).to(tl.float32)
+                    left = tl.load(p_rows + o_v[None, :]).to(tl.float32)
                 at_query += tl.sum(left * tl.sum(right * query[None, :], axis=1)[:, None], axis=0)
                 at_key += tl.sum(left * tl.sum(right * key[None, :], axis=1)[:, None], axis=0)
         at_query *= tl.exp(before)
         at_key *= tl.exp(before)
 
-        p_buffer = pool + (buffer_row + slot * slot_rows + i_head * PERIOD) * (V + K)
+        first_token = buffer_row + slot * slot_rows + i_head * PERIOD
         for start in range(0, filled, CHUNK):
-            p_rows = p_buffer + (start + o_c)[:, None] * (V + K)
             weight = tl.exp(before - tl.load(p_totals + start + o_c, mask=start + o_c < filled, other=float("inf")))
-            right = tl.load(p_rows + V + o_k[None, :]).to(tl.float32)
-            left = tl.load(p_rows + o_v[None, :]).to(tl.float32)
+            if INT8:
+                written = (start + o_c < filled)[:, None]
+                right = _load_int8(pool, first_token + start + o_c, V + o_k, written, INT8_ROW)
+                left = _load_int8(pool, first_token + start + o_c, o_v, written, INT8_ROW)
+            else:
+                p_rows = pool + (first_token + start + o_c)[:, None] * (V + K)
+                right = tl.load(p_rows + V + o_k[None, :]).to(tl.float32)
+                left = tl.load(p_rows + o_v[None, :]).to(tl.float32)
             at_query += tl.sum(left * (weight * tl.sum(right * query[None, :], axis=1))[:, None], axis=0)
             at_key += tl.sum(left * (weight * tl.sum(right * key[None, :], axis=1))[:, None], axis=0)
 
@@ -149,13 +190,19 @@ def _append_kernel(
         write = beta * (value - decay * at_key)
         output = decay * at_query + write * tl.sum(key * query)
         tl.store(p_out, output.to(out.dtype.element_ty))
-        p_row = p_buffer + filled * (V + K)
         if INT8:
-            write = tl.reshape(_round_int8(tl.reshape(write, [1, ROWS]), 0, 1, ROWS, min(ROWS, 32)), [ROWS])
-            key = tl.reshape(_round_int8(tl.reshape(key, [1, K]), 0, 1, K, 32), [K])
-        tl.store(p_row + o_v, write.to(pool.dtype.element_ty))
+            p_row = pool + (first_token + filled) * INT8_ROW
+            o_left, o_right = tl.arange(0, ROWS // 32), tl.arange(0, K // 32)
+            values = tl.reshape(write, [ROWS // 32, 32])
+            _store_int8(p_row + 0 * o_left, i_rows * ROWS + o_left * 32, values, 0, o_left >= 0)
+            if i_rows == 0:
+                _store_int8(p_row + 0 * o_right, V + o_right * 32, tl.reshape(key, [K // 32, 32]), 0, o_right >= 0)
+        else:
+            p_row = pool + (first_token + filled) * (V + K)
+            tl.store(p_row + o_v, write.to(pool.dtype.element_ty))
+            if i_rows == 0:
+                tl.store(p_row + V + o_k, key.to(pool.dtype.element_ty))
         if i_rows == 0:
-            tl.store(p_row + V + o_k, key.to(pool.dtype.element_ty))
             tl.store(p_totals + filled, before + tl.log(tl.maximum(decay, 1e-30)))
     else:
         tl.store(p_out, tl.zeros([ROWS], dtype=out.dtype.element_ty))
@@ -251,6 +298,26 @@ def _turn_towards_new(left_gram, right_gram, R: tl.constexpr, N: tl.constexpr, K
 
 
 @triton.jit
+def _load_strip(pool, p_first, rows, start, o_strip, present, N: tl.constexpr, INT8_ROW: tl.constexpr):
+    """Columns `start + o_strip` of the packed `rows`, all under one scale; row 0 comes from `p_first`."""
+    is_first = (tl.arange(0, N) == 0)[:, None]
+    p_rows = pool + rows * INT8_ROW
+    p_numbers = p_rows.to(tl.pointer_type(tl.int8))[:, None] + start + o_strip[None, :]
+    numbers = tl.load(p_numbers, mask=present & ~is_first, other=0).to(tl.float32)
+    scales = tl.load(p_rows + 128 + start // 32, mask=tl.arange(0, N) >= 0)[:, None].to(tl.float32)
+    first = tl.load(p_first + start + o_strip).to(tl.float32)
+    return tl.where(is_first, first[None, :], tl.where(present, numbers * scales, 0.0))
+
+
+@triton.jit
+def _store_rows(p_rows, x, seed, mask, BF16: tl.constexpr):
+    if BF16:
+        tl.store(p_rows, _round_randomly(x, seed), mask=mask[:, None])
+    else:
+        tl.store(p_rows, x, mask=mask[:, None])
+
+
+@triton.jit
 def _fold_kernel(
     pool,
     totals,
@@ -258,6 +325,7 @@ def _fold_kernel(
     states,
     first_rows,
     buffer_rows,
+    strongest_rows,
     n_slots,
     slot_rows,
     HEADS: tl.constexpr,
@@ -272,6 +340,7 @@ def _fold_kernel(
     BF16: tl.constexpr,
     REBASE: tl.constexpr,
     INT8: tl.constexpr,
+    INT8_ROW: tl.constexpr,
 ):
     """Cut `R + PERIOD` rows back to `R`.
 
@@ -288,8 +357,13 @@ def _fold_kernel(
     weight = tl.where(is_stored, stored_weight, new_weight)
     first_row = tl.load(first_rows + i_member) + slot * slot_rows
     buffer_row = tl.load(buffer_rows + i_member) + slot * slot_rows
-    p_rows = pool + tl.where(is_stored, first_row + o_n, buffer_row + (o_n - R))[:, None] * (V + K)
+    rows = tl.where(is_stored, first_row + o_n, buffer_row + (o_n - R))
     present = (is_stored | (is_new & (weight > 0)))[:, None]
+    # Where the first row is, which int8 keeps in bfloat16: its left half in its own place, the right half elsewhere.
+    p_left_0 = pool + first_row * INT8_ROW
+    p_right_0 = pool + (tl.load(strongest_rows + i_member) + slot * slot_rows) * INT8_ROW - V
+    if not INT8:
+        p_rows = pool + rows[:, None] * (V + K)
     # The state is `sum_n weight_n left_n right_n^T`. The weights go to the side that is no basis: a basis must
     # survive a token that wipes the state out.
     ones = tl.where(o_n >= 0, 1.0, 0.0)
@@ -301,10 +375,16 @@ def _fold_kernel(
     left_gram, right_gram = tl.zeros([N, N], dtype=tl.float32), tl.zeros([N, N], dtype=tl.float32)
     o_strip = tl.arange(0, STRIP)
     for start in range(0, V, STRIP):
-        strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
+        if INT8:
+            strip = _load_strip(pool, p_left_0, rows, start, o_strip, present, N, INT8_ROW)
+        else:
+            strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
         left_gram += _matmul(strip, tl.trans(strip))
     for start in range(V, V + K, STRIP):
-        strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
+        if INT8:
+            strip = _load_strip(pool, p_right_0, rows, start, o_strip, present, N, INT8_ROW)
+        else:
+            strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
         right_gram += _matmul(strip, tl.trans(strip))
     left_gram *= left_weight[:, None] * left_weight[None, :]
     right_gram *= right_weight[:, None] * right_weight[None, :]
@@ -317,30 +397,38 @@ def _fold_kernel(
         to_left, to_right = _strongest_first(to_left, to_right, left_gram, KEPT)
     to_left, to_right = to_left * left_weight[None, :], to_right * right_weight[None, :]
 
-    is_kept = (tl.arange(0, KEPT) < R)[:, None]
-    p_kept = pool + (first_row + tl.arange(0, KEPT))[:, None] * (V + K)
+    o_r = tl.arange(0, KEPT)
+    is_kept = o_r < R
     seed = tl.sum(weight, axis=0).to(tl.int32, bitcast=True)
-    o_out = tl.arange(0, OUT)[None, :]
+    o_out = tl.arange(0, OUT)
     for start in range(0, V, OUT):
-        old = tl.load(p_rows + start + o_out, mask=present, other=0.0).to(tl.float32)
+        if INT8:
+            old = _load_strip(pool, p_left_0, rows, start, o_out, present, N, INT8_ROW)
+        else:
+            old = tl.load(p_rows + start + o_out[None, :], mask=present, other=0.0).to(tl.float32)
         new = _matmul(to_left, old)
         tl.debug_barrier()  # some of the rows just read are overwritten here
         if INT8:
-            new = tl.where((tl.arange(0, KEPT) == 0)[:, None], new, _round_int8(new, seed, KEPT, OUT, OUT))
-        if BF16:
-            tl.store(p_kept + start + o_out, _round_randomly(new, seed), mask=is_kept)
+            tl.store(
+                p_left_0 + start + o_out, _round_randomly(tl.sum(tl.where(o_r[:, None] == 0, new, 0.0), axis=0), seed)
+            )
+            _store_int8(pool + (first_row + o_r) * INT8_ROW, start + 0 * o_r, new, seed, is_kept & (o_r > 0))
         else:
-            tl.store(p_kept + start + o_out, new, mask=is_kept)
+            _store_rows(pool + (first_row + o_r)[:, None] * (V + K) + start + o_out[None, :], new, seed, is_kept, BF16)
     for start in range(V, V + K, OUT):
-        old = tl.load(p_rows + start + o_out, mask=present, other=0.0).to(tl.float32)
+        if INT8:
+            old = _load_strip(pool, p_right_0, rows, start, o_out, present, N, INT8_ROW)
+        else:
+            old = tl.load(p_rows + start + o_out[None, :], mask=present, other=0.0).to(tl.float32)
         new = _matmul(to_right, old)
         tl.debug_barrier()
         if INT8:
-            new = tl.where((tl.arange(0, KEPT) == 0)[:, None], new, _round_int8(new, seed, KEPT, OUT, OUT))
-        if BF16:
-            tl.store(p_kept + start + o_out, _round_randomly(new, seed), mask=is_kept)
+            tl.store(
+                p_right_0 + start + o_out, _round_randomly(tl.sum(tl.where(o_r[:, None] == 0, new, 0.0), axis=0), seed)
+            )
+            _store_int8(pool + (first_row + o_r) * INT8_ROW, start + 0 * o_r, new, seed, is_kept & (o_r > 0))
         else:
-            tl.store(p_kept + start + o_out, new, mask=is_kept)
+            _store_rows(pool + (first_row + o_r)[:, None] * (V + K) + start + o_out[None, :], new, seed, is_kept, BF16)
 
 
 @triton.jit
@@ -351,6 +439,7 @@ def _fold_dense_kernel(
     states,
     first_rows,
     buffer_rows,
+    strongest_rows,
     n_slots,
     slot_rows,
     HEADS: tl.constexpr,
@@ -361,6 +450,7 @@ def _fold_dense_kernel(
     ROWS: tl.constexpr,
     BF16: tl.constexpr,
     INT8: tl.constexpr,
+    INT8_ROW: tl.constexpr,
 ):
     i_state, i_rows = tl.program_id(0) // (V // ROWS), tl.program_id(0) % (V // ROWS)
     i_member, i_slot = i_state // n_slots, i_state % n_slots
@@ -369,18 +459,33 @@ def _fold_dense_kernel(
     o_n, o_k, o_v = tl.arange(0, N), tl.arange(0, K), i_rows * ROWS + tl.arange(0, ROWS)
     is_token = o_n < PERIOD
     stored_weight, new_weight = _weights(totals + (state + slot * HEADS) * PERIOD, o_n, is_token)
-    p_rows = pool + (tl.load(buffer_rows + i_member) + slot * slot_rows + o_n)[:, None] * (V + K)
-    left = tl.load(p_rows + o_v[None, :], mask=is_token[:, None], other=0.0).to(tl.float32) * new_weight[:, None]
-    right = tl.load(p_rows + V + o_k[None, :], mask=is_token[:, None], other=0.0).to(tl.float32)
-    p_stored = pool + (tl.load(first_rows + i_member) + slot * slot_rows) * (V + K) + o_v[:, None] * K + o_k[None, :]
-    stored = tl.load(p_stored).to(tl.float32) * stored_weight + _matmul(tl.trans(left), right)
+    rows, present = tl.load(buffer_rows + i_member) + slot * slot_rows + o_n, is_token[:, None]
+    first_row, seed = tl.load(first_rows + i_member) + slot * slot_rows, tl.sum(new_weight, axis=0)
+    seed = seed.to(tl.int32, bitcast=True)
     if INT8:
-        seed = tl.sum(new_weight, axis=0).to(tl.int32, bitcast=True)
-        stored = _round_int8(stored, seed, ROWS, K, 32)
-    if BF16:
-        tl.store(p_stored, _round_randomly(stored, tl.sum(new_weight, axis=0).to(tl.int32, bitcast=True)))
+        left = _load_int8(pool, rows, o_v, present & (new_weight[:, None] > 0), INT8_ROW) * new_weight[:, None]
+        right = _load_int8(pool, rows, V + o_k, present & (new_weight[:, None] > 0), INT8_ROW)
+        p_lines, half = pool + (first_row + o_v // 2) * INT8_ROW, (o_v % 2) * K
+        p_numbers = p_lines.to(tl.pointer_type(tl.int8))[:, None] + half[:, None] + o_k[None, :]
+        stored = tl.load(p_numbers).to(tl.float32)
+        stored *= tl.load(p_lines[:, None] + 128 + (half[:, None] + o_k[None, :]) // 32).to(tl.float32)
+        stored = stored * stored_weight + _matmul(tl.trans(left), right)
+        tl.debug_barrier()  # the scales are shared between threads
+        o_group = tl.arange(0, ROWS * K // 32)
+        line, group = i_rows * ROWS + o_group // (K // 32), o_group % (K // 32)
+        p_line = pool + (first_row + line // 2) * INT8_ROW
+        groups = tl.reshape(stored, [ROWS * K // 32, 32])
+        _store_int8(p_line, (line % 2) * K + group * 32, groups, seed, o_group >= 0)
     else:
-        tl.store(p_stored, stored)
+        p_rows = pool + rows[:, None] * (V + K)
+        left = tl.load(p_rows + o_v[None, :], mask=present, other=0.0).to(tl.float32) * new_weight[:, None]
+        right = tl.load(p_rows + V + o_k[None, :], mask=present, other=0.0).to(tl.float32)
+        p_stored = pool + first_row * (V + K) + o_v[:, None] * K + o_k[None, :]
+        stored = tl.load(p_stored).to(tl.float32) * stored_weight + _matmul(tl.trans(left), right)
+        if BF16:
+            tl.store(p_stored, _round_randomly(stored, seed))
+        else:
+            tl.store(p_stored, stored)
 
 
 # 4 is the most that divides every rank. One warp (32 threads) per program lets the GPU hold the most programs.
@@ -410,29 +515,39 @@ class DelayedStore(StateStore):
     """
 
     def __init__(
-        self, pool: torch.Tensor, key_heads: int, value_dim: int, key_dim: int, columns, period: int, rule="rebasis"
+        self,
+        pool: torch.Tensor,
+        key_heads: int,
+        value_dim: int,
+        key_dim: int,
+        columns,
+        period: int,
+        rule="rebasis",
+        int8=False,
     ):
         super().__init__(pool, key_heads)
         assert rule in ("rebasis", "fastrebase"), rule
-        self.rule = rule
-        self.int8 = frozenset(filter(None, os.environ.get(INT8_ENV, "").split(",")))
-        assert self.int8 <= {"stored", "dense", "buffer"} and not (self.int8 and rule == "fastrebase"), self.int8
-        if self.int8:
-            print(f"states rounded to int8: {sorted(self.int8)}, average {columns.float().mean():.1f} rows", flush=True)
+        self.rule, self.int8 = rule, int8
+        assert not int8 or (pool.dtype == torch.bfloat16 and rule == "rebasis" and period <= 8)
+        # A strip of the fold is then 32 columns, all under one scale.
+        assert not int8 or columns[columns != uneven.DENSE].max() <= 8
         assert value_dim * key_dim == uneven.DENSE * (value_dim + key_dim) and value_dim == key_dim
         assert period in (4, 8, 16), period
         self.value_dim, self.key_dim, self.columns, self.period = value_dim, key_dim, columns.cpu(), period
         (layers, slots), heads, device = pool.shape[:2], columns.shape[1], pool.device
-        self.heads, self.row = heads, value_dim + key_dim
+        self.heads, self.row = heads, INT8_ROW if int8 else value_dim + key_dim
         self.slot_rows = pool[0, 0].numel() // self.row
-        stored_rows = self.slot_rows - heads * period  # per layer and slot, before the buffers
+        # Per layer and slot: the stored rows, in int8 a row per state for its strongest direction, and the buffers.
+        buffers = self.slot_rows - heads * period
+        stored_rows = buffers - heads if int8 else buffers
         places = uneven.places(self.columns, stored_rows)
         # The first row of every state and of its buffer in slot 0, `[layers, heads]`.
         self.first_rows = (places[..., 0] * slots * self.slot_rows + places[..., 1]).to(device)
-        self.layer_buffers = [layer * slots * self.slot_rows + stored_rows for layer in range(layers)]
+        self.layer_buffers = [layer * slots * self.slot_rows + buffers for layer in range(layers)]
         self.buffer_rows = torch.tensor(self.layer_buffers, device=device)[:, None] + torch.arange(
             0, heads * period, period, device=device
         )
+        self.strongest_rows = self.buffer_rows[:, :1] - heads + torch.arange(heads, device=device)
         self.states = torch.arange(layers, device=device)[:, None] * slots * heads + torch.arange(heads, device=device)
         self.totals = torch.full((layers, slots, heads, period), EMPTY, device=device)
         self.steps = 0
@@ -447,9 +562,9 @@ class DelayedStore(StateStore):
             ]
             for layer in range(layers)
         ]
+        tables = (self.states, self.first_rows, self.buffer_rows, self.strongest_rows)
         self.fold_groups = [
-            (size, *(x[(self.columns == size).to(device)] for x in (self.states, self.first_rows, self.buffer_rows)))
-            for size in self.columns.unique().tolist()
+            (size, *(x[(self.columns == size).to(device)] for x in tables)) for size in self.columns.unique().tolist()
         ]
 
     def _table(self, layer: int, mask: torch.Tensor):
@@ -472,10 +587,12 @@ class DelayedStore(StateStore):
         requests, heads, value_dim = out.shape
         assert mixed.is_contiguous() and a.is_contiguous() and b.is_contiguous()
         for dense, members, first_rows, ranks in self.append_groups[layer]:
-            rows = DENSE_ROWS if dense else value_dim
+            # In int8 a program holds all values that share a scale, on two warps to keep its registers.
+            rows = (SHARED if self.int8 else DENSE_ROWS) if dense else value_dim
             _append_kernel[(requests * len(members) * (value_dim // rows),)](
                 *(mixed, a, b, A_log, dt_bias, out, self.pool, self.totals[layer], slots, self.position),
                 *(members, first_rows, ranks, self.key_dim**-0.5, self.slot_rows, self.layer_buffers[layer]),
+                self.layer_buffers[layer] - self.heads,
                 MEMBERS=len(members),
                 KEY_HEADS=self.key_heads,
                 HEADS=heads,
@@ -485,29 +602,27 @@ class DelayedStore(StateStore):
                 DENSE=dense,
                 ROWS=rows,
                 CHUNK=CHUNK,
-                INT8="buffer" in self.int8,
-                num_warps=APPEND_WARPS,
+                INT8=self.int8,
+                INT8_ROW=INT8_ROW,
+                num_warps=2 if dense and self.int8 else APPEND_WARPS,
             )
 
     def fold(self, slots: torch.Tensor) -> None:
         """Fold the buffers of the requests in `slots` into their states, in all layers."""
         for size, *table in self.fold_groups:
             sizes = dict(HEADS=self.heads, K=self.key_dim, V=self.value_dim, PERIOD=self.period)
-            sizes["BF16"] = self.pool.dtype == torch.bfloat16
+            sizes |= dict(BF16=self.pool.dtype == torch.bfloat16, INT8=self.int8, INT8_ROW=INT8_ROW)
             inputs = (self.pool, self.totals, slots, *table, len(slots), self.slot_rows)
             programs = len(table[0]) * len(slots)
             if size == uneven.DENSE:
                 programs *= self.value_dim // DENSE_ROWS
                 rows = max(self.period, 8)  # the least that Triton multiplies
-                _fold_dense_kernel[(programs,)](
-                    *inputs, **sizes, N=rows, ROWS=DENSE_ROWS, INT8="dense" in self.int8, num_warps=1
-                )
+                _fold_dense_kernel[(programs,)](*inputs, **sizes, N=rows, ROWS=DENSE_ROWS, num_warps=1)
             else:
                 rebase = self.rule == "fastrebase"
                 rows = 1 << (size + self.period - 1).bit_length()
                 kept = 1 << (max(size, 8 if rebase else 4) - 1).bit_length()
                 sizes |= dict(R=size, N=rows, KEPT=kept, STRIP=8, OUT=32 if rows <= 16 else 16, REBASE=rebase)
-                sizes["INT8"] = "stored" in self.int8
                 _fold_kernel[(programs,)](*inputs, **sizes, num_warps=FOLD_WARPS.get(rows, 1))
         self.reset(slots)
 
@@ -521,21 +636,30 @@ class DelayedStore(StateStore):
         for size in self.columns[layers].unique().tolist():
             yield size, *(x.to(self.pool.device) for x in (self.columns[layers] == size).nonzero(as_tuple=True))
 
+    def _read(self, index: torch.Tensor) -> torch.Tensor:
+        """The rows `index`, `[*index.shape, value_dim + key_dim]`."""
+        rows = self.pool.view(-1, self.row)[index]
+        return unpack_int8(rows) if self.int8 else rows.float()
+
     def expand(self, layers, slots):
-        rows = self.pool.view(-1, self.row)
         shape = (*self.columns[layers].shape, len(slots), self.value_dim, self.key_dim)
         dense = torch.empty(shape, device=self.pool.device)  # [layers, heads, requests, ...]
         for size, layer, head in self._members(layers):
-            stored = rows[self._rows(self.first_rows[layers][layer, head], size, slots)].float()
+            index = self._rows(self.first_rows[layers][layer, head], size, slots)
+            stored = self._read(index)
             if size == uneven.DENSE:
                 dense[layer, head] = stored.reshape(*stored.shape[:2], self.value_dim, self.key_dim)
             else:
+                if self.int8:
+                    strongest = self._rows(self.strongest_rows[layers][layer, head], 1, slots)[..., 0]
+                    halves = [self.pool.view(-1, self.row)[i][..., : self.key_dim] for i in (index[..., 0], strongest)]
+                    stored[..., 0, :] = torch.cat(halves, dim=-1).float()
                 dense[layer, head] = stored[..., : self.value_dim].mT @ stored[..., self.value_dim :]
         totals = self.totals[layers][:, slots.long()].transpose(1, 2)  # [layers, heads, requests, period]
         last = totals.amin(-1, keepdim=True).clamp_max(0)
         for i, buffer_rows in enumerate(self.buffer_rows[layers]):
-            tokens = rows[self._rows(buffer_rows, self.period, slots)].float()
             weights = (last[i] - totals[i]).exp()[..., None]
+            tokens = self._read(self._rows(buffer_rows, self.period, slots)).where(weights > 0, 0.0)
             dense[i] *= last[i].exp()[..., None]
             dense[i] += (tokens[..., : self.value_dim] * weights).mT @ tokens[..., self.value_dim :]
         return dense.transpose(1, 2)
@@ -549,15 +673,20 @@ class DelayedStore(StateStore):
                     left, right = _with_full_basis(states, size)
                 else:
                     left, right = adaptive.factor(states, size, orthonormal=gram_schmidt)
-                if "stored" in self.int8:
+                if self.int8:
                     turn = torch.linalg.eigh(left.float().mT @ left.float())[1].flip(-1)  # strongest first
                     left, right = left.float() @ turn, right.float() @ turn
-                states = torch.cat([left, right], dim=-2).mT.contiguous()
-                if "stored" in self.int8:
-                    states[..., 1:, :] = round_int8(states[..., 1:, :])
-            elif "dense" in self.int8:
-                states = round_int8(states.float())
-            stored = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)
+                states = torch.cat([left, right], dim=-2).mT
             index = self._rows(self.first_rows[layers][layer, head], size, slots)
-            rows[index] = stored.reshape(*index.shape, self.row)
+            if not self.int8:
+                stored = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)
+                rows[index] = stored.reshape(*index.shape, self.row)
+                continue
+            states = states.reshape(*index.shape, self.value_dim + self.key_dim)
+            rows[index] = pack_int8(states)
+            if size != uneven.DENSE:
+                first = adaptive.round_factors(states[..., 0, :].float(), torch.bfloat16).bfloat16()
+                strongest = self._rows(self.strongest_rows[layers][layer, head], 1, slots)[..., 0]
+                for place, half in zip((index[..., 0], strongest), first.split(self.key_dim, dim=-1), strict=True):
+                    rows[place] = F.pad(half, (0, self.row - self.key_dim))
         self.totals[layers, slots.long()] = EMPTY
