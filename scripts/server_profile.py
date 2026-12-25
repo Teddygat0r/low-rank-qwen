@@ -26,7 +26,7 @@ GROUPS = [  # the first match counts
         "state: write back",
         r"_fold_kernel|_fold_dense|_rebase_|_small_svd|_local_svd|flush|replay.*(write|commit|fold|materiali)",
     ),
-    ("state: read and append", r"_append|gated_delta|gdn|_step_kernel|rebasis|kstep|replayssm|uneven|_low_rank"),
+    ("state: read and append", r"_append|gated_delta|gdn|step_kernel|rebasis|kstep|replayssm|uneven|_low_rank"),
     ("attention", r"flash|attn|attention|sdpa|scaled_dot|kv_?cache"),
     ("copies", r"^Memcpy|^Memset|copy|fill"),
 ]
