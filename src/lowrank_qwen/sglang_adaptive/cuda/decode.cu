@@ -284,9 +284,18 @@ __device__ __forceinline__ void store_half(char* row, int half, int lane, const 
 
 // ---- what a token brings ----
 
+#if BIAS_BF16
+typedef uint16_t Bias;
+__device__ __forceinline__ float bias(Bias x) { return low_bf16(x); }
+#else
+typedef float Bias;
+__device__ __forceinline__ float bias(Bias x) { return x; }
+#endif
+
 struct Inputs {
     const uint16_t *__restrict__ mixed, *__restrict__ a, *__restrict__ b;
-    const float *__restrict__ A_log, *__restrict__ dt_bias;
+    const float* __restrict__ A_log;
+    const Bias* __restrict__ dt_bias;
     const int *__restrict__ slots, *__restrict__ position;
     int requests;
     float query_scale;
@@ -332,7 +341,7 @@ struct Decay {
 
 __device__ __forceinline__ Decay load_decay(const Inputs& in, int request, int head) {
     const int i = request * HEADS + head;
-    const float x = low_bf16(in.a[i]) + in.dt_bias[head], speed = in.A_log[head], strength = low_bf16(in.b[i]);
+    const float x = low_bf16(in.a[i]) + bias(in.dt_bias[head]), speed = in.A_log[head], strength = low_bf16(in.b[i]);
     const float softplus = x <= 20 ? fast_log(1 + fast_exp(x)) : x;
     const float logarithm = -fast_exp(speed) * softplus;
     return {logarithm, fast_exp(logarithm), inverse(1 + fast_exp(-strength))};
@@ -550,7 +559,7 @@ __device__ __forceinline__ void full_size(Full& shared, const Place& at, const I
 
 extern "C" __global__ void decode(const uint16_t* __restrict__ mixed, const uint16_t* __restrict__ a,
                                   const uint16_t* __restrict__ b, const float* __restrict__ A_log,
-                                  const float* __restrict__ dt_bias, uint16_t* __restrict__ out, char* __restrict__ pool,
+                                  const Bias* __restrict__ dt_bias, uint16_t* __restrict__ out, char* __restrict__ pool,
                                   float* __restrict__ totals, const int* __restrict__ slots,
                                   const int* __restrict__ position, float query_scale, int requests,
                                   const Layer layer) {

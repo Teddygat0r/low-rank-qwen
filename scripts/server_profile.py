@@ -24,9 +24,9 @@ from throughput import SGLang, decode, prompts
 GROUPS = [  # the first match counts
     (
         "state: write back",
-        r"_fold_kernel|_fold_dense|_rebase_|_small_svd|_local_svd|flush|replay.*(write|commit|fold|materiali)",
+        r"^(low_rank|dense)_(bf16|int8)$|_fold_kernel|_fold_dense|_rebase_|_small_svd|_local_svd|flush|replay.*(write|commit|fold|materiali)",
     ),
-    ("state: read and append", r"_append|gated_delta|gdn|step_kernel|rebasis|kstep|replayssm|uneven|_low_rank"),
+    ("state: read and append", r"^decode$|_append|gated_delta|gdn|step_kernel|rebasis|kstep|replayssm|uneven|_low_rank"),
     ("attention", r"flash|attn|attention|sdpa|scaled_dot|kv_?cache"),
     ("copies", r"^Memcpy|^Memset|copy|fill"),
 ]
