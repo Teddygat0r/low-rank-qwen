@@ -223,6 +223,56 @@ GPU can sustain:
 - **Folding low-rank states is limited by scratch memory**, where the matrix products exchange rows between threads.
   Smaller stored numbers would not speed it up; fewer or smaller products would.
 
+### Other engines, small batches and long prompts
+
+Decode speed of Qwen3.5-4B on one H200, tokens per second (`scripts/experiments.sh speed`, then
+`scripts/speed_table.py`). All servers get the same limits (512 requests, 8192 prompt tokens per step, 85% of the
+memory); each number is the median of 2 to 4 runs. Runs in one server mostly differ by 0.1% (vLLM once by 2.7%), two
+starts of the same server by up to 1.9%, so read differences below 2% as a tie.
+The first six rows decode one token per step.
+
+| prompt tokens | 128 | 128 | 128 | 128 | 128 | 128 | 4k | 4k | 4k | 4k | 4k | 4k | 16k | 16k | 16k | 16k | 64k | 64k | 64k |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **requests at once** | **1** | **8** | **32** | **128** | **256** | **512** | **1** | **8** | **32** | **128** | **256** | **512** | **1** | **8** | **32** | **128** | **1** | **8** | **32** |
+| SGLang as shipped | 320 | 2292 | 7204 | 15959 | 19373 | 20901 | 315 | 2132 | 5911 | 10476 | 11685 | 12193 | 304 | 1772 | 3713 | 4947 | 271 | 1046 | 1440 |
+| SGLang, bf16 | 322 | 2389 | 7945 | 19805 | 25168 | 27710 | 316 | 2216 | 6398 | 11926 | 13428 | 14176 | 306 | 1834 | 3889 | 5245 | 273 | 1053 | 1459 |
+| **SGLang, bf16, FlashInfer kernel** | **328** | **2425** | 8115 | 20251 | 25803 | 28687 | **325** | **2246** | 6553 | 12149 | 13700 | 14382 | **312** | **1856** | 3896 | 5268 | **280** | 1056 | 1465 |
+| vLLM 0.35, bf16, buffered | 305 | 2325 | 8177 | 20143 | 24665 | 27548 | 301 | 2163 | 6504 | 12578 | 14161 | 14634 | 292 | 1800 | 3975 | **5435** | 261 | **1060** | **1505** |
+| LeapQuant | 302 | 2286 | 8115 | 22211 | 29340 | 32995 | 297 | 2127 | 6470 | 12698 | 14428 | 15181 | 287 | 1768 | 3911 | 5297 | 258 | 1044 | 1446 |
+| ours, average 16, bf16, `-w8` | 311 | 2358 | **8523** | **23702** | **31392** | **35203** | 307 | 2190 | **6770** | **13196** | **14924** | **15748** | 296 | 1818 | **4043** | 5413 | 265 | **1060** | 1464 |
+| SGLang, bf16, guessing 3 tokens ahead | 734 | 5295 | 14366 | 24824 | 26040 | | | | | | | | | | | | | | |
+
+- **The advantage shrinks with the prompt**, because the attention layers read 32 KiB per prompt token at every step and
+  no state format changes that. Over dense bf16 at 128 requests: 1.20x, 1.11x and 1.03x with 128, 4k and 16k prompt tokens;
+  at 32 requests 1.07x, 1.06x, 1.04x and, with 64k, 1.00x.
+- **With 1 or 8 requests ours is 2 to 6% slower** than dense bf16 with SGLang's FlashInfer kernel (level at 8 x 64k).
+- **Guessing ahead is far better up to 32 requests** and still 5% ahead of ours at 128. The model has a small extra head that
+  guesses the next tokens, and the server then checks several at once ("speculative decoding"). These answers are easy
+  to guess (3.2 to 3.7 new tokens per check, of 4 possible); other text probably gains less. Our plug-in does not
+  support it. Not measured with long prompts.
+- **With 16k tokens or more, change the attention kernel** (`--decode-attention-backend flashinfer`): 1.13x to 1.15x
+  for dense and ours at 128 x 16k and 32 x 64k. Dense with FlashInfer's state kernel against ours: 4125 and 4240 (32 x
+  16k), 5973 and 6225 (128 x 16k), 1108 and 1102 (8 x 64k), 1653 and 1668 (32 x 64k). With one request it is 1 to 2%
+  slower.
+- GSM8K, 200 problems: every row solves 182 to 187, which is within chance. LeapQuant's answers begin like the dense ones in
+  89 to 100% of the cases from 32 requests on, ours in 67 to 81%.
+- Slower at every batch size tried: TensorRT-LLM 1.3.0 (22329 at 256 requests), LMDeploy 0.18.0 (6376 at 32), and
+  Modular MAX 26.8.0 from 32 requests on (4934 at 32, 17096 at 256; level with SGLang at one request).
+
+**What to compare with from now on:** `dense-flashinfer-bf16` everywhere (the other exact setups are at most 4%
+faster anywhere), with the FlashInfer attention kernel on both sides from 16k prompt tokens on; LeapQuant from 128
+requests on; and guessing ahead for claims about 128 requests or fewer.
+
+```bash
+scripts/setup_engines.sh                                             # once, for the vLLM rows
+scripts/experiments.sh speed                                         # the table, about 10 minutes per row
+scripts/experiments.sh speed adaptive-u16-rebasis-bf16-w8            # one row
+ATTENTION=flashinfer scripts/experiments.sh speed dense-flashinfer-bf16 adaptive-u16-rebasis-bf16-w8
+GRID=1 MAX_BATCH=256 MEM_FRACTION=0.6 GSM8K=200 LABEL=dense-bf16+mtp SGLANG_ARGS="--speculative-algorithm NEXTN \
+    --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4" sbatch -p background \
+    --time=00:08:00 slurm/throughput.sbatch dense-bf16 --repeats 2 --batch-sizes 1 8 32 128 256 --contexts 128
+```
+
 ## How to run
 
 ```bash
