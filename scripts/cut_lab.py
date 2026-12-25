@@ -17,7 +17,7 @@ gradients. The ways to cut:
 
 * `energy`: the best low-rank approximation of the state, what the kernels do (nearly);
 * `keys`, `values`, `both`: the best one after weighting with the means of `|g|^2 F` and of `g g^T` for each head, measured on
-  other texts; `both-diagonal` with their diagonals only;
+  other texts; `both-diagonal` with their diagonals only, so with one number per coordinate;
 * `future`: weighted with the true `F_t` of this very text, which no real method can know: the most there is to gain.
 """
 
@@ -209,7 +209,8 @@ def single_cuts(r: dict, length: int, starts: list[int], on_values, on_keys) -> 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", default="Qwen/Qwen3.5-4B")
-    parser.add_argument("--transcripts", nargs="+", required=True)
+    parser.add_argument("--transcripts", nargs="+", help="HMMT results; without it, the texts for the weights are replayed")
+    parser.add_argument("--others", type=int, nargs=2, default=(2, 4), help="chats and GSM8K texts for the weights")
     parser.add_argument("--reasoning", required=True, help="GSM8K answers in reasoning mode, to measure the weights on")
     parser.add_argument("--texts", type=int, default=2)
     parser.add_argument("--length", type=int, default=8192)
@@ -221,17 +222,16 @@ def main() -> None:
     model, tokenizer = load_model(args.model)
     model.requires_grad_(False)
 
-    prompts_and_answers = []
+    chats, count = args.others
+    others, ids = list(text_sequences(tokenizer, "longchat", chats, 4096, seed=0, split="train")), []
     with open(args.reasoning) as file:
-        ids = []
         for answer in json.load(file)["problems"]:
             ids += tokenizer(answer["response"] + "<|im_end|>\n", add_special_tokens=False).input_ids
             if len(ids) >= 4096:
-                prompts_and_answers.append(torch.tensor(ids[:4096]))
+                others.append(torch.tensor(ids[:4096]))
                 ids = []
-            if len(prompts_and_answers) == 4:
+            if len(others) == chats + count:
                 break
-    others = list(text_sequences(tokenizer, "longchat", 2, 4096, seed=0, split="train")) + prompts_and_answers
     started = time.time()
     values = keys = 0.0
     for text in others:
@@ -244,7 +244,10 @@ def main() -> None:
     on_values, on_keys = metric(values, args.ridge), metric(keys, args.ridge)
     diagonal = [torch.diag_embed(x.diagonal(dim1=-2, dim2=-1)) for x in (on_values, on_keys)]
 
-    tokens, _, _, names = answers(tokenizer, args.transcripts, args.texts, args.length, 0)
+    if args.transcripts:
+        tokens, _, _, names = answers(tokenizer, args.transcripts, args.texts, args.length, 0)
+    else:
+        tokens, names = [x[: args.length] for x in others], [f"other text {n}" for n in range(len(others))]
     file_cost = torch.load(uneven.cost_file(args.model), weights_only=True)["costs"]["output"]
     saved = {"names": names, "tokens": tokens, "runs": {}, "single": {}, "weights": (values.cpu(), keys.cpu())}
     for text, name in zip(tokens, names, strict=True):
@@ -261,7 +264,7 @@ def main() -> None:
                 exact.append(output.permute(2, 0, 1))
             exact = torch.cat(exact)
             size = exact.square().sum((0, 2)).cpu()
-            futures = {t: metric(f, args.ridge).half() for t, f in later_reads(r, True, 8)}
+            futures = {t: metric(f, args.ridge).half() for t, f in later_reads(r, True, 8)} if args.transcripts else None
             ways = {
                 "energy": (8, None, None, None),
                 "energy-every-token": (1, None, None, None),
@@ -271,6 +274,8 @@ def main() -> None:
                 "both-diagonal": (8, *diagonal, None),
                 "future": (8, on_values, None, futures),
             }
+            if not args.transcripts:
+                ways = {way: ways[way] for way in ("energy", "both-diagonal")}
             for way, (period, a, b, f) in ways.items():
                 for rank in RANKS:
                     started = time.time()
@@ -281,7 +286,8 @@ def main() -> None:
                         f"read error {(run['error'] / size).mean():.4f}, {time.time() - started:.0f} s",
                         flush=True,
                     )
-            saved["single"][name] = single_cuts(r, args.length, [1023, 2047, 4095], on_values, on_keys)
+            if args.transcripts:
+                saved["single"][name] = single_cuts(r, args.length, [1023, 2047], on_values, on_keys)
         torch.save(saved, args.save)
         del r, exact, futures
     levels = {w8: uneven.allocate(file_cost, 16, uneven.ranks_for(8, w8)) for w8 in (False, True)}
