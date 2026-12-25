@@ -204,7 +204,10 @@ HMMT 2026, problems solved of 132, two runs per model. The difference from dense
   loss of up to about 3 points cannot be ruled out. They also reach the token limit more often than dense.
 - **The number format is not the cause**: float32 loses as well, and int8 and bf16 are level.
 - **The low-rank cut is.** Leaving out rank 16 doubles the drift from dense (KL divergence on the 4B's HMMT text: 0.0102 against
-  0.0050 in bf16, 0.0127 against 0.0086 in int8). It is a small, steady error of every token, not a rare accident.
+  0.0050 in bf16, 0.0127 against 0.0086 in int8). It is a small, steady error of every token, not a rare accident:
+  [docs/hmmt-analysis.md](docs/hmmt-analysis.md).
+- **A better cut is known but not built.** Ours keeps what is large now, not what later tokens read. With fixed weights per coordinate that
+  account for this, average 12 drifts less than average 16 does today, in simulation: 0.0028 against 0.0047 on the 4B and against 0.0039 on the 9B.
 - **Average 12 is not enough here**: in int8 with rank 16 its drift is 0.0119, about that of the setups that lose. On LiveCodeBench it
   solved 83 and 79 of 131 (-3.4 ± 4.2); HMMT was not run.
 - Not run: HMMT on the 27B.
@@ -1065,6 +1068,9 @@ prepared but has not been run.
   rank. The `svd` rule cannot be recorded into a CUDA graph.
 - **No guessing ahead** on this branch (speculative decoding, several tokens per step). A first version works on the branch `spec-dec`,
   still with slow kernels. Up to 32 requests it is the larger gain: about 2x for dense SGLang with 3 guesses from the model's extra head (MTP).
+- **Copying text word for word is a weak spot in chats.** Where a chat repeats earlier text (a chorus, for instance) and dense is over 90%
+  sure of the next token, average 16 with rank 16 prefers another one 11 (4B) to 18 (9B) times in 1,000. This rests on 16 chats, and two or
+  three of them hold most of the cases. HMMT and LiveCodeBench do not show it, and there is no benchmark for it yet.
 - Tested on math problems and code lookups: up to 14,000 tokens of context, and up to 81,920 on HMMT.
   Programming was tested on the 9B only. Long documents and other languages are untested.
 - The compressed model is close to dense but not the same: see the KL divergence above, and
@@ -1274,6 +1280,7 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |
 | `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `buffer_speed`, `kernel_race` with `race_kernels` and `fetch_kernels.sh` (published kernels, one by one), `kernel_profile` and `ncu_report` (Nsight Compute), `server_profile`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
 | `docs/published_kernels.md` | links, licences and speeds of the published kernels |
+| `docs/hmmt-analysis.md` | why the score on HMMT dropped, and the weighted cut |
 | `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
 
 `artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.
