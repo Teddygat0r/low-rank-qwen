@@ -57,13 +57,14 @@ async def record(url: str, batch: list[list[int]], folder: str, steps: int, wait
 
 
 def recorded_kernels(folder: str) -> list[dict]:
-    for _ in range(60):  # the trace is written in the background
-        traces = list(Path(folder).rglob("*.json.gz"))
-        if traces:
-            break
+    for _ in range(90):  # the trace is written in the background
         time.sleep(1)
-    time.sleep(3)
-    events = json.loads(gzip.decompress(traces[0].read_bytes()))["traceEvents"]
+        try:
+            (trace,) = Path(folder).rglob("*.json.gz")
+            events = json.loads(gzip.decompress(trace.read_bytes()))["traceEvents"]
+            break
+        except (ValueError, EOFError):  # not there, or not complete
+            continue
     events = [e for e in events if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset") and "dur" in e]
     return sorted(events, key=lambda e: e["ts"])
 

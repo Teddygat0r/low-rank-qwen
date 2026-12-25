@@ -1,3 +1,6 @@
+import copy
+import dataclasses
+
 import pytest
 import torch
 
@@ -73,6 +76,25 @@ def test_costs_of_another_model_are_refused(tmp_path):
         uneven.load_columns(tmp_path / "costs.pt", 8, layers=3, heads=8)
 
 
+def test_costs_of_a_text(tiny_model, monkeypatch):
+    """They are 0 at full rank, fall with the rank, and stay the same if layers are computed twice to save memory."""
+    monkeypatch.syspath_prepend("scripts")
+    from calibrate_ranks import costs_of, save_memory
+
+    model, tokens = copy.deepcopy(tiny_model).requires_grad_(False), torch.randint(0, 200, (48,))
+    results = []
+    for prepare in (lambda model: None, save_memory):
+        prepare(model)
+        torch.manual_seed(0)  # the tokens drawn from the model
+        results.append(costs_of(model, tokens, every=8))
+    assert results[0]["count"] == 5  # after token 48 nothing is read
+    for name in ("energy", "readout", "output"):
+        assert results[0][name].shape == (3, 4, 17) and (results[0][name][..., 0] > 0).all()
+        assert (results[0][name][..., -1] == 0).all()
+        assert torch.allclose(results[1][name], results[0][name], rtol=1e-4)
+    assert (results[0]["energy"].diff(dim=-1) <= 1e-12).all()
+
+
 def test_configuration_names():
     config = AdaptiveState.parse("adaptive-u16-rebasis-bf16")
     assert config == AdaptiveState(16, "rebasis", torch.bfloat16, uneven=True)
@@ -83,6 +105,23 @@ def test_configuration_names():
     assert AdaptiveState.parse("adaptive-u12-rebasis").columns == 12  # an average need not be a power of two
     with pytest.raises(ValueError, match="only built for"):
         AdaptiveState.parse("adaptive-u16-rotate")
+
+
+def test_rank_16_every_8_tokens_has_to_be_asked_for(tmp_path):
+    plain, larger = (AdaptiveState.parse(f"adaptive-u12-rebasis-int8-w8{end}") for end in ("", "-r16"))
+    assert not plain.rank_16 and larger == dataclasses.replace(plain, rank_16=True)
+    assert plain.name == "adaptive-u12-rebasis-int8-w8" and larger.name == "adaptive-u12-rebasis-int8-w8-r16"
+    assert plain.state_bytes(24, 32, 128, 128) == larger.state_bytes(24, 32, 128, 128)
+    torch.save({"costs": {"output": decaying_costs(96)}}, tmp_path / "costs.pt")
+
+    def sizes(config):
+        columns = uneven.load_columns(tmp_path / "costs.pt", config.rank, 3, 32, config.period, config.rank_16)
+        return set(columns.flatten().tolist())
+
+    assert sizes(plain) == {4, 8, uneven.DENSE} and sizes(larger) == {4, 8, 16, uneven.DENSE}
+    for name in ("adaptive-u12-rebasis-bf16-r16", "adaptive-u12-rebasis-bf16-w16-r16", "adaptive-r16-rebasis-w8-r16"):
+        with pytest.raises(ValueError, match="-r16 is for uneven ranks"):
+            AdaptiveState.parse(name)
 
 
 def test_dense_step_is_the_model_rule():

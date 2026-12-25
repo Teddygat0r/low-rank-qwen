@@ -227,7 +227,7 @@ def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> sglang_states.
     shape = (len(pool), config.linear_num_value_heads)
     sizes = (config.linear_num_key_heads, config.linear_value_head_dim, config.linear_key_head_dim)
     if CONFIG.uneven:
-        columns = uneven.load_columns(os.environ[RANKS_ENV], CONFIG.rank, *shape, CONFIG.period)
+        columns = uneven.load_columns(os.environ[RANKS_ENV], CONFIG.rank, *shape, CONFIG.period, CONFIG.rank_16)
     else:
         columns = torch.full(shape, CONFIG.rank)
     if CONFIG.period > 1:

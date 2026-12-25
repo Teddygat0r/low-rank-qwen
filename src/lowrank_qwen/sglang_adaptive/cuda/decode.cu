@@ -3,14 +3,15 @@
 //
 // What limits this kernel is main memory first, then the number of instructions. Hence:
 // * One launch handles low-rank and full-size states. A group of 4 warps (of 32 threads) takes one full-size state, of
-//   which the setup is shared, or 4 low-rank ones, one per warp. More and smaller groups would take longer to start
-//   (the GPU starts about one per clock cycle).
+//   which the setup is shared, 4 low-rank ones up to rank 8, one per warp, or 2 of rank 16, on two warps each. More and
+//   smaller groups would take longer to start (the GPU starts about one per clock cycle).
 // * As soon as a group knows the slot, the copy engine (TMA) fetches all rows of a state into its shared memory. No
 //   registers wait for them, so an SM (the GPU has 132) has about 150 kB on the way at any time.
 // * The tensor cores multiply 16 rows at a time by the query and the key. In int8 they take the stored numbers as they
 //   are, and one product covers just the 32 columns that share a scale.
 //
-// Compiled with -DINT8=0/1 -DPERIOD=4/8 -DHEADS -DKEY_HEADS.
+// Compiled with -DINT8=0/1 -DPERIOD=4/8 -DHEADS -DKEY_HEADS, and -DRANK_16=1 for layers with states of rank 16, so that
+// the others do not pay for them.
 #include <cuda/ptx>
 #include <cstdint>
 
@@ -22,7 +23,7 @@ constexpr int GROUPS = INT8 ? 4 : 1;         // of numbers with a scale of their
 constexpr int ROW = INT8 ? 272 : 512;        // bytes of a row of the pool: `left | right`, in int8 with 8 scales behind
 constexpr int HALF = INT8 ? DIM : 2 * DIM;   // bytes of `left`, of `right`, and of a line of a full-size state
 constexpr int SCALES = 2 * DIM;              // where the scales start in a row (int8)
-constexpr int MAX_RANK = 8;
+constexpr int MAX_RANK = 8;                  // of a state on one warp
 constexpr int FULL_BYTES = INT8 ? DIM / 2 * ROW : DIM * HALF;
 constexpr float EMPTY = __builtin_huge_valf();
 
@@ -36,6 +37,10 @@ struct Layer {
     int full, low;                                 // how many heads have full-size and low-rank states, in this order in
                                                    // `members`
     uint32_t full_inverse, low_inverse;            // 2^31 / full and 2^31 / low, rounded up
+#if RANK_16
+    int middle;  // the same for states of rank 16, which stand between the two others in `members`
+    uint32_t middle_inverse;
+#endif
     Member members[HEADS];
 };
 
@@ -55,6 +60,17 @@ struct Low {
 
 struct Gates {
     float decay, beta, stored_weight, overlap, unit;  // `unit`: see `Key`
+};
+
+struct Middle {  // rank 16
+    alignas(16) char stored[16 * ROW];
+    alignas(16) char buffer[(PERIOD - 1) * ROW];
+    Probe probe;
+    float2 weights[24][GROUPS];
+    float2 first_weight;
+    float token_weights[8];
+    Gates gates;
+    uint64_t arrived;
 };
 
 struct Full {
@@ -257,7 +273,7 @@ __device__ __forceinline__ void store_weights(float2 (&weights)[GROUPS], const c
 template <int N> __device__ __forceinline__ uint32_t pack(const float* x, uint32_t (&numbers)[N]) {
     float most = 0;
     for (int i = 0; i < N; i++) most = fmaxf(most, fabsf(x[i]));
-    most = largest<N == 4 ? 3 : 5>(most);
+    most = largest<N == 4 ? 3 : N == 2 ? 4 : 5>(most);
     const uint32_t scale = to_bf16x2(fmaxf(most * (1 / 126.5f), 1e-30f), 0);
     const float per_step = inverse(low_bf16(scale));
     for (int i = 0; i < N; i++) {
@@ -471,6 +487,118 @@ __device__ __forceinline__ void low_rank(Low& shared, const Place& at, const Inp
     store_half(new_row, 0, lane, write);
 }
 
+// A state of rank 16 on two warps, side by side with another one. The first warp multiplies the stored rows by query and
+// key, the second the tokens. Then each makes half of the numbers.
+__device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const Inputs& in, bool idle) {
+    const int half = (threadIdx.x >> 5) & 1, lane = threadIdx.x & 31, quad = lane >> 2, slot = lane & 3;
+    uint32_t* result = reinterpret_cast<uint32_t*>(at.results) + 32 * half + lane;
+    if (idle) return;  // the other state does not wait for threads that have returned
+    if (at.slot < 0) {
+        *result = 0;
+        return;
+    }
+    const uint32_t raw_value =
+        reinterpret_cast<const uint32_t*>(at.row + (2 * KEY_HEADS + at.head) * DIM)[32 * half + lane];
+    char* new_row = at.tokens + at.filled * ROW;
+    float2 first = {0, 0};
+    if (half == 0) {
+        if (lane == 0)
+            fetch_rows(&shared.arrived, shared.stored, at.state, 16 * ROW, shared.buffer, at.tokens, at.filled);
+        uint2 raw_strongest;
+        if (INT8) raw_strongest = reinterpret_cast<const uint2*>(at.strongest)[lane];
+        const Key probe = load_key(at.row, at.head, lane, in.query_scale);
+        cut(shared.probe, 0, lane, probe.query, probe.per_unit);
+        cut(shared.probe, 2, lane, probe.key, probe.per_unit);
+        if (lane == 0) shared.gates.overlap = probe.overlap, shared.gates.unit = probe.unit;
+        store_half(new_row, 1, lane, probe.key);
+        if constexpr (INT8) {  // the first stored row is in bfloat16
+            const Four x(raw_strongest);
+            for (int i = 0; i < 4; i++) first.x += x[i] * probe.query[i], first.y += x[i] * probe.key[i];
+            first.x = sum(first.x) * in.query_scale, first.y = sum(first.y);
+        }
+    } else {
+        const float total = quad < at.filled ? at.totals[quad] : EMPTY;
+        const Decay gate = load_decay(in, at.request, at.head);
+        const float before = total_before(total);
+        if (slot == 0) shared.token_weights[quad] = fast_exp(before - total);
+        if (lane == 0) {
+            shared.gates.decay = gate.decay, shared.gates.beta = gate.beta;
+            shared.gates.stored_weight = fast_exp(before);
+            at.totals[at.filled] = before + fmaxf(gate.logarithm, -69.0775528f);  // the decay is at least 1e-30
+        }
+    }
+    __syncthreads();
+    const Parts parts(shared.probe, lane);
+    const Gates gates = shared.gates;
+    wait(&shared.arrived);
+
+    const float unit = slot & 1 ? gates.unit : in.query_scale * gates.unit;
+    if (half == 0) {
+        float2 found;
+        const char *own = shared.stored + quad * ROW, *own_8 = own + 8 * ROW;
+        if constexpr (INT8) {
+            found = products_int8(parts, lane, shared.stored + HALF, shared.stored + 8 * ROW + HALF,
+                                  load<uint2>(own + SCALES + 8), load<uint2>(own_8 + SCALES + 8));
+            if (lane == 0) shared.first_weight = {first.x * gates.stored_weight, first.y * gates.stored_weight};
+        } else {
+            found = products_bf16(parts, lane, own + HALF, own_8 + HALF);
+        }
+        if (slot < 2) {
+            store_weights(shared.weights[quad], own, lane, found.x * unit * gates.stored_weight);
+            store_weights(shared.weights[quad + 8], own_8, lane, found.y * unit * gates.stored_weight);
+        }
+    } else if (at.filled) {
+        const float2 found = row_products(parts, lane, shared.stored, shared.buffer);  // only the tokens matter
+        if (slot < 2 && quad < PERIOD - 1)
+            store_weights(shared.weights[quad + 16], shared.buffer + quad * ROW, lane,
+                          found.y * unit * shared.token_weights[quad]);
+    }
+    __syncthreads();
+
+    float at_query[2] = {0, 0}, at_key[2] = {0, 0};
+    const int group = INT8 ? 2 * half + (lane >> 4) : 0, bytes = INT8 ? 2 : 4, place = (32 * half + lane) * bytes;
+    auto add_row = [&](const char* left, const float2* weights) {
+        const float2 weight = weights[group];
+        float n[2];
+        if constexpr (INT8) {
+            const uint32_t x = load<uint16_t>(left + place);
+            n[0] = signed_byte<0>(x), n[1] = signed_byte<1>(x);
+        } else {
+            const uint32_t x = load<uint32_t>(left + place);
+            n[0] = low_bf16(x), n[1] = high_bf16(x);
+        }
+        for (int i = 0; i < 2; i++) at_query[i] += n[i] * weight.x, at_key[i] += n[i] * weight.y;
+    };
+    if constexpr (INT8) {
+        const uint32_t x = load<uint32_t>(shared.stored + 2 * place);
+        const float n[2] = {low_bf16(x), high_bf16(x)};
+        for (int i = 0; i < 2; i++) at_query[i] = n[i] * shared.first_weight.x, at_key[i] = n[i] * shared.first_weight.y;
+    } else {
+        add_row(shared.stored, shared.weights[0]);
+    }
+#pragma unroll
+    for (int i = 1; i < 16; i++) add_row(shared.stored + i * ROW, shared.weights[i]);
+#pragma unroll 1
+    for (int i = 0; i < at.filled; i++) add_row(shared.buffer + i * ROW, shared.weights[16 + i]);
+
+    // The delta rule S <- decay S + write key^T, with write = beta (value - decay S key).
+    const float value[2] = {low_bf16(raw_value), high_bf16(raw_value)};
+    float write[2], sum_of[2];
+    for (int i = 0; i < 2; i++) {
+        write[i] = gates.beta * (value[i] - gates.decay * at_key[i]);
+        sum_of[i] = gates.decay * at_query[i] + write[i] * gates.overlap;
+    }
+    *result = to_bf16x2(sum_of[0], sum_of[1]);
+    if constexpr (INT8) {
+        uint32_t numbers[2];
+        const uint32_t scale = pack<2>(write, numbers);
+        reinterpret_cast<uint16_t*>(new_row)[32 * half + lane] = __byte_perm(numbers[0], numbers[1], 0x0040);
+        if ((lane & 15) == 0) reinterpret_cast<uint16_t*>(new_row + SCALES)[group] = scale;
+    } else {
+        reinterpret_cast<uint32_t*>(new_row)[32 * half + lane] = to_bf16x2(write[0], write[1]);
+    }
+}
+
 __device__ __forceinline__ void full_size(Full& shared, const Place& at, const Inputs& in) {
     if (at.slot < 0) {
         at.results[threadIdx.x] = 0;
@@ -566,16 +694,33 @@ extern "C" __global__ void decode(const uint16_t* __restrict__ mixed, const uint
     __shared__ union {
         Low low[WARPS];
         Full full;
+#if RANK_16
+        Middle middle[WARPS / 2];
+#endif
     } shared;
     const Inputs in = {mixed, a, b, A_log, dt_bias, slots, position, requests, query_scale};
     // Full-size states first: they take the longest.
     const int full_groups = requests * layer.full;
     if (blockIdx.x < full_groups) {
         full_size(shared.full, Place(in, {pool, totals}, layer, out, 0, layer.full, layer.full_inverse, blockIdx.x), in);
-    } else {
-        const int warp = threadIdx.x >> 5, job = (blockIdx.x - full_groups) * WARPS + warp;
+        return;
+    }
+    int before = full_groups, first = layer.full;  // groups and members
+#if RANK_16
+    const int middle_groups = (requests * layer.middle + 1) / 2;
+    if (blockIdx.x < full_groups + middle_groups) {
+        const int pair = threadIdx.x >> 6, job = (blockIdx.x - full_groups) * 2 + pair;
+        const bool idle = job >= requests * layer.middle;
+        const Place at(in, {pool, totals}, layer, out, first, layer.middle, layer.middle_inverse, idle ? 0 : job);
+        rank_16(shared.middle[pair], at, in, idle);
+        return;
+    }
+    before += middle_groups, first += layer.middle;
+#endif
+    {
+        const int warp = threadIdx.x >> 5, job = (blockIdx.x - before) * WARPS + warp;
         const bool idle = job >= requests * layer.low;  // some warps of the last group
-        const Place at(in, {pool, totals}, layer, out, layer.full, layer.low, layer.low_inverse, idle ? 0 : job);
+        const Place at(in, {pool, totals}, layer, out, first, layer.low, layer.low_inverse, idle ? 0 : job);
         low_rank(shared.low[warp], at, in, idle);
     }
 }
