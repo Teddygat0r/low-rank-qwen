@@ -39,7 +39,7 @@ from lowrank_qwen import adaptive, uneven
 from lowrank_qwen.data import BENCHMARKS, REASONING_SAMPLING, text_sequences
 from lowrank_qwen.hf_reference import linear_attention_layers, load_model, set_state_basis
 from lowrank_qwen.sglang_adaptive import cuda
-from lowrank_qwen.sglang_adaptive.delayed import pack_int8, unpack_int8
+from lowrank_qwen.sglang_adaptive.delayed import SHARED
 
 
 def answers(tokenizer, paths: list[str], count: int, length: int, complete: int):
@@ -111,6 +111,13 @@ def weights_from_lab(lab: dict, shape: tuple[int, int], ridge: float = 0.03) -> 
     return torch.cat(squared, dim=-1).sqrt().view(*shape, -1).float()
 
 
+def round_int8(x: torch.Tensor) -> torch.Tensor:
+    """`unpack_int8(pack_int8(x))` of `sglang_adaptive.delayed`, in fewer steps."""
+    groups = x.unflatten(-1, (-1, SHARED))
+    scale = (groups.abs().amax(-1, keepdim=True) / 126.5).clamp_min(1e-30).bfloat16().float()
+    return ((groups / scale + torch.rand_like(groups)).floor() * scale).flatten(-2)
+
+
 def strongest_first(rows: torch.Tensor) -> torch.Tensor:
     """Reflect rows `left | right` `[..., rank, 256]` so that the first holds the strongest direction, as the int8 fold does.
 
@@ -139,21 +146,23 @@ def change_store(store, weights: torch.Tensor, int8: str | None = None) -> None:
     """
     assert int8 in (None, "int8", "int8scaled"), int8
     assert not store.int8 and (not int8 or store.pool.dtype == torch.float32)
-    slots = torch.arange(store.pool.shape[1], device=store.pool.device)
-    columns, rows = store.columns[0].to(store.pool.device), store.pool.view(-1, store.row)
+    device, slots = store.pool.device, torch.arange(store.pool.shape[1], device=store.pool.device)
+    columns, rows = store.columns[0].to(device), store.pool.view(-1, store.row)
     weights = weights.where(columns[:, None] != uneven.DENSE, 1.0)
-    # For every size: where the stored rows are, `[states, requests, size]`, and their weights.
-    stored = [
-        (size, store._rows(store.first_rows[0][columns == size], size, slots), weights[columns == size][:, None, None])
-        for size in columns.unique().tolist()
-    ]
     buffers = store.pool.view(len(slots), store.slot_rows, store.row)[:, -store.heads * store.period :]
+    buffer_weights = weights.repeat_interleave(store.period, dim=0)
+    # The stored rows of all low-rank states, first in the pool and then in a tensor `[states, requests, rank]`.
+    low = (columns != uneven.DENSE).nonzero()[:, 0]
+    most = int(columns[low].max())
+    places = store._rows(store.first_rows[0, low], most, slots)
+    here = (torch.arange(most, device=device) < columns[low, None, None]).expand_as(places).flatten().nonzero()[:, 0]
+    in_pool, low_weights = places.flatten()[here], weights[low][:, None, None]
+    row_weights = low_weights.expand(*places.shape, -1).flatten(0, 2)[here]
+    dense = store._rows(store.first_rows[0, columns == uneven.DENSE], uneven.DENSE, slots).flatten()
     fold, after_decode = store.fold, store.after_decode
 
     def rounded(x: torch.Tensor, scale) -> torch.Tensor:
-        if int8 == "int8":
-            return unpack_int8(pack_int8(x))
-        return unpack_int8(pack_int8(x * scale)) / scale
+        return round_int8(x) if int8 == "int8" else round_int8(x * scale) / scale
 
     def after_decode_rounded(slots):
         new = buffers[:, store.steps % store.period :: store.period]  # [requests, heads, 256]
@@ -161,24 +170,19 @@ def change_store(store, weights: torch.Tensor, int8: str | None = None) -> None:
         after_decode(slots)
 
     def fold_scaled(slots):
-        for size, index, scale in stored:
-            if size != uneven.DENSE:
-                rows[index] = (rows[index].float() * scale).to(rows.dtype)
-        buffers.copy_(buffers.float() * weights.repeat_interleave(store.period, dim=0))
+        rows[in_pool] = (rows[in_pool].float() * row_weights).to(rows.dtype)
+        buffers.copy_(buffers.float() * buffer_weights)
         fold(slots)  # empties the buffers
-        for size, index, scale in stored:
-            kept = rows[index].float()
-            if size == uneven.DENSE:
-                if int8:
-                    rows[index] = rounded(kept, 1.0)
-                continue
-            if int8:
-                kept = strongest_first(kept)
-            kept = kept / scale
-            if int8:
-                first = adaptive.round_factors(kept[..., :1, :], torch.bfloat16).float()
-                kept = torch.cat([first, rounded(kept[..., 1:, :], scale)], dim=-2)
-            rows[index] = kept.to(rows.dtype)
+        kept = rows[in_pool].float()
+        if int8:
+            padded = kept.new_zeros(places.numel(), store.row).index_copy_(0, here, kept)
+            padded = strongest_first(padded.view(*places.shape, -1)) / low_weights
+            first = adaptive.round_factors(padded[..., :1, :], torch.bfloat16).float()
+            padded = torch.cat([first, rounded(padded[..., 1:, :], low_weights)], dim=-2)
+            rows[in_pool] = padded.flatten(0, 2)[here]
+            rows[dense] = round_int8(rows[dense])
+        else:
+            rows[in_pool] = (kept / row_weights).to(rows.dtype)
 
     store.fold = fold_scaled
     if int8:
