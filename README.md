@@ -223,6 +223,119 @@ GPU can sustain:
 - **Folding low-rank states is limited by scratch memory**, where the matrix products exchange rows between threads.
   Smaller stored numbers would not speed it up; fewer or smaller products would.
 
+### Other engines, small batches and long prompts
+
+Decode speed of Qwen3.5-4B on one H200, tokens per second (`scripts/experiments.sh speed`, then
+`scripts/speed_table.py`). All servers get the same limits (512 requests, 8192 prompt tokens per step, 85% of the
+memory); each number is the median of 2 to 4 runs. Runs in one server mostly differ by 0.1% (vLLM once by 2.7%), two
+starts of the same server by up to 1.9%, so read differences below 2% as a tie.
+The rows of LeapQuant and ours ran commit `dd74b84`, before our kernels in CUDA.
+
+| prompt tokens | 128 | 128 | 128 | 128 | 128 | 128 | 4k | 4k | 4k | 4k | 4k | 4k | 16k | 16k | 16k | 16k | 64k | 64k | 64k |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **requests at once** | **1** | **8** | **32** | **128** | **256** | **512** | **1** | **8** | **32** | **128** | **256** | **512** | **1** | **8** | **32** | **128** | **1** | **8** | **32** |
+| SGLang as shipped | 320 | 2292 | 7204 | 15959 | 19373 | 20901 | 315 | 2132 | 5911 | 10476 | 11685 | 12193 | 304 | 1772 | 3713 | 4947 | 271 | 1046 | 1440 |
+| SGLang, bf16 | 322 | 2389 | 7945 | 19805 | 25168 | 27710 | 316 | 2216 | 6398 | 11926 | 13428 | 14176 | 306 | 1834 | 3889 | 5245 | 273 | 1053 | 1459 |
+| **SGLang, bf16, FlashInfer kernel** | **328** | **2425** | 8115 | 20251 | 25803 | 28687 | **325** | **2246** | 6553 | 12149 | 13700 | 14382 | **312** | **1856** | 3896 | 5268 | **280** | 1056 | 1465 |
+| vLLM 0.35, bf16, buffered | 305 | 2325 | 8177 | 20143 | 24665 | 27548 | 301 | 2163 | 6504 | 12578 | 14161 | 14634 | 292 | 1800 | 3975 | **5435** | 261 | **1060** | **1505** |
+| LeapQuant | 302 | 2286 | 8115 | 22211 | 29340 | 32995 | 297 | 2127 | 6470 | 12698 | 14428 | 15181 | 287 | 1768 | 3911 | 5297 | 258 | 1044 | 1446 |
+| ours, average 16, bf16, `-w8` | 311 | 2358 | **8523** | **23702** | **31392** | **35203** | 307 | 2190 | **6770** | **13196** | **14924** | **15748** | 296 | 1818 | **4043** | 5413 | 265 | **1060** | 1464 |
+
+- **The advantage shrinks with the prompt**, because the attention layers read 32 KiB per prompt token at every step and
+  no state format changes that. Over dense bf16 at 128 requests: 1.20x, 1.11x and 1.03x with 128, 4k and 16k prompt tokens;
+  at 32 requests 1.07x, 1.06x, 1.04x and, with 64k, 1.00x.
+- **With 1 or 8 requests ours is 2 to 6% slower** than dense bf16 with SGLang's FlashInfer kernel (level at 8 x 64k).
+- **With 16k tokens or more, change the attention kernel** (`--decode-attention-backend flashinfer`): 1.13x to 1.15x
+  for dense and ours at 128 x 16k and 32 x 64k. Dense with FlashInfer's state kernel against ours: 4125 and 4240 (32 x
+  16k), 5973 and 6225 (128 x 16k), 1108 and 1102 (8 x 64k), 1653 and 1668 (32 x 64k). With one request it is 1 to 2%
+  slower.
+- GSM8K, 200 problems: every row solves 182 to 187, which is within chance. LeapQuant's answers begin like the dense ones in
+  89 to 100% of the cases from 32 requests on, ours in 67 to 81%.
+- Slower at every batch size tried: TensorRT-LLM 1.3.0 (22329 at 256 requests), LMDeploy 0.18.0 (6376 at 32), and
+  Modular MAX 26.8.0 from 32 requests on (4934 at 32, 17096 at 256; level with SGLang at one request).
+
+**What to compare with from now on:** `dense-flashinfer-bf16` everywhere (the other exact setups are at most 4%
+faster anywhere), with the FlashInfer attention kernel on both sides from 16k prompt tokens on; and LeapQuant from 128
+requests on.
+
+```bash
+scripts/setup_engines.sh                                             # once, for the vLLM rows
+scripts/experiments.sh speed                                         # the table, about 10 minutes per row
+scripts/experiments.sh speed adaptive-u16-rebasis-bf16-w8            # one row
+ATTENTION=flashinfer scripts/experiments.sh speed dense-flashinfer-bf16 adaptive-u16-rebasis-bf16-w8
+```
+
+### The published kernels, one by one
+
+The table above mixes a kernel with the server around it. Here every kernel runs alone: milliseconds per token for the
+24 linear-attention layers of Qwen3.5-4B on one H200, same inputs, as a recorded CUDA graph, writing back included
+(`scripts/kernel_race.py`). 45 variants of published kernels ran; these are the fastest of each kind. All numbers, links, licences, and what
+could not run: [docs/published_kernels.md](docs/published_kernels.md).
+
+| requests at once | MiB per request | 1 | 8 | 32 | 128 | 256 | 512 | error |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| *a full state, written every token* | | | | | | | | |
+| SGLang as shipped, fp32 | 48.0 | 0.122 | 0.267 | 0.943 | 3.52 | 6.93 | 13.76 | 0.2% |
+| SGLang, bf16 | 24.0 | 0.081 | 0.171 | 0.543 | 1.96 | 3.81 | 7.42 | 0.8% |
+| best contest entry (kachua), fp32 | 48.0 | 0.069 | 0.244 | 0.817 | 3.12 | 6.30 | 12.63 | 0.5% |
+| FlashInfer, bf16 | 24.0 | 0.056 | 0.163 | 0.501 | 1.82 | 3.54 | 6.97 | 0.7% |
+| vLLM main branch, compiled, bf16 (also does the norm and gate) | 24.0 | 0.124 | 0.197 | 0.516 | 1.80 | 3.48 | 6.91 | 0.9% |
+| SGLang int8, #54894 | 12.4 | 0.081 | 0.199 | 0.559 | 1.98 | 3.95 | 7.86 | 2.8% |
+| *a full state, written every 16 tokens* | | | | | | | | |
+| SGLang buffered, bf16 | 28.5 | 0.130 | 0.207 | 0.496 | 1.57 | 2.99 | 5.85 | 0.5% |
+| vLLM ReplaySSM, bf16 | 28.5 | 0.157 | 0.230 | 0.518 | 1.60 | 3.03 | 5.90 | 0.5% |
+| hybrid-llm-serving, bf16 | 28.5 | 0.170 | 0.303 | 0.641 | 1.61 | 2.85 | 5.62 | 0.5% |
+| zz774ever, fp8 | 16.6 | 0.215 | 0.355 | 0.615 | 1.65 | 3.09 | 6.05 | 2.9% |
+| LeapQuant, int8 | 20.3 | 0.183 | 0.246 | 0.455 | 1.17 | 2.09 | 3.99 | 0.5% |
+| ReplaySSM authors, fp8, **reading only** | 44.0 | 0.113 | 0.142 | 0.251 | 0.732 | 1.34 | 2.71 | 2.0% |
+| *low rank, written every 8 tokens* | | | | | | | | |
+| **ours, average 16, bf16** | 9.0 | 0.069 | 0.090 | 0.163 | 0.442 | 0.777 | 1.44 | 0.5% |
+| **ours, average 16, int8** | 5.0 | 0.073 | 0.085 | 0.132 | 0.323 | 0.545 | 0.990 | 1.8% |
+
+- **Error**: distance of the output from the same recurrence in float64, after 64 to 96 tokens. The inputs have few
+  directions, so that our cut loses nothing and only rounding is left. On fully random inputs a low rank cannot work: ours is
+  then 60% off, while the others stay within 0.3 points of the column. Real text is in between: see the accuracy tests above.
+- **From 8 requests on nothing is faster than ours.** The nearest complete kernel is LeapQuant, 2.7x slower at 256
+  requests. Reading the authors' fp8 states takes 1.7x as long as our whole step, and their kernel that writes them
+  needs a Blackwell GPU.
+- **With one request FlashInfer is faster**, 0.056 against 0.069 ms. That is time to start a kernel, not to move states, and
+  0.4% of a step of about 3 ms.
+- **Every kernel that writes a full state each token is limited by main memory**: at 256 requests that takes at least
+  6.0 ms in fp32 and 3.0 ms in bf16 at the 4.27 TB/s we measured. The best are at 6.30 and 3.48 ms. Reading
+  alone takes half of that, still twice our time. So no better kernel can reach ours with a full bf16 state.
+- **Smaller numbers alone do not help much**: SGLang's int8 kernel is no faster than bf16, 2.5 times above what memory
+  allows. STEPQuant (6 bits) and int8 storage in vLLM are slower than fp32.
+
+**Kernels explain the servers.** Milliseconds per step (server) or per token (kernel) relative to SGLang with bf16 states,
+128 prompt tokens. The servers of the table above still ran our Triton kernels, so those are timed here too:
+
+| requests at once | 1 | 8 | 32 | 128 | 256 | 512 |
+|---|---:|---:|---:|---:|---:|---:|
+| SGLang fp32: server / kernel | +0.02 / +0.04 | +0.14 / +0.10 | +0.41 / +0.40 | +1.56 / +1.56 | +3.04 / +3.12 | +6.02 / +6.34 |
+| FlashInfer bf16 | -0.06 / -0.03 | -0.05 / -0.01 | -0.08 / -0.04 | -0.14 / -0.14 | -0.25 / -0.27 | -0.63 / -0.45 |
+| LeapQuant | +0.21 / +0.10 | +0.15 / +0.07 | -0.08 / -0.09 | -0.70 / -0.79 | -1.45 / -1.72 | -2.96 / -3.43 |
+| ours, Triton kernels | +0.11 / +0.07 | +0.04 / +0.07 | -0.27 / -0.19 | -1.06 / -1.06 | -2.02 / -2.18 | -3.93 / -4.35 |
+| **SGLang buffered** | **+0.64 / +0.05** | **+0.58 / +0.04** | **+0.38 / -0.05** | **+0.08 / -0.39** | **-0.29 / -0.82** | **-0.80 / -1.57** |
+
+Only SGLang's buffered states lose time around the kernel, 0.4 to 0.8 ms per step: the GPU stands idle there (1.57 ms in
+the table of "What limits the kernels"). So they fall behind FlashInfer at 128 requests although their kernel is faster.
+Our CUDA kernels should bring the server to about 319, 2470, 8990, 25900, 35000 and 39700 tokens per second: level with
+FlashInfer at 8 requests and 3% behind at one. This is an estimate from the table, not a measurement.
+
+**Ideas in the other kernels**, none worth taking over now: moving the query back through the buffer, so that the
+state is multiplied only once (zz774ever, MIT), saves arithmetic, which is not our limit; prefetching and writing past the
+cache (vLLM's main branch, Apache-2.0) gains it 4%, and our reads already do the like. Writing past the cache in our
+write-back is untested.
+
+```bash
+scripts/fetch_kernels.sh ../kernels; export KERNELS=$PWD/../kernels LOWRANK_QWEN_CUDA=decode,fold
+sbatch -p background --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --only "ours, average 16"  # our rows
+sbatch -p background --time=00:10:00 slurm/python.sbatch scripts/kernel_race.py                            # all
+VENV=.venv-vllm sbatch -p background --time=00:05:00 slurm/python.sbatch scripts/kernel_race.py --environment vllm
+VENV=.venv-leapquant sbatch -p background --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --environment leapquant
+PYTHONPATH=src:scripts python scripts/kernel_race.py --table results/kernels/*.jsonl
+```
+
 ## How to run
 
 ```bash
@@ -818,8 +931,12 @@ uneven ranks answered each problem twice, the others once; "/" separates the two
   many prompts run together, fewer layers are held at once, to keep this under 768 MiB for up
   to 384 prompts (`PromptStates`).
 - Not supported: SGLang's prefix cache for recurrent states (the server runs with
-  `--disable-radix-cache`) and speculative decoding. The fused kernels need a power-of-two
+  `--disable-radix-cache`). The fused kernels need a power-of-two
   rank. The `svd` rule cannot be recorded into a CUDA graph.
+- **No guessing ahead** (speculative decoding, several tokens per step). Where it can be used it is mostly the larger gain:
+  dense SGLang with 3 guesses from the model's extra head (MTP) is 1.07x as fast as ours at 128 requests with 128
+  prompt tokens and up to 2.5x with 64k; ours wins only at 256 requests with short prompts (1.14x). Tables: README of commit
+  `58057b1`.
 - Tested on math problems and code lookups: up to 14,000 tokens of context, and up to 81,920 on HMMT.
   Programming was tested on the 9B only. Long documents and other languages are untested.
 - The compressed model is close to dense but not the same: see the KL divergence above, and
@@ -1027,7 +1144,8 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |
 | `src/lowrank_qwen/spectra.py`, `formats.py` | recorded singular values, the ranks that follow; size and memory traffic of every format |
 | `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |
-| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `buffer_speed`, `kernel_profile` and `ncu_report` (Nsight Compute), `server_profile`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
+| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `buffer_speed`, `kernel_race` with `race_kernels` and `fetch_kernels.sh` (published kernels, one by one), `kernel_profile` and `ncu_report` (Nsight Compute), `server_profile`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
+| `docs/published_kernels.md` | links, licences and speeds of the published kernels |
 | `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
 
 `artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.
