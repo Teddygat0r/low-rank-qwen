@@ -43,7 +43,9 @@ same 16 answers to long prompts, token by token.
 **GSM8K, 1000 problems, solved in two runs each:** dense 922 and 922, dense with guessing 921 and 919, ours 919 and 916,
 ours with guessing 914 and 915. Paired by problem, average of both runs: guessing changes ours by -0.3 ± 0.9 points and
 dense by -0.2 ± 0.9. Ours against dense: -0.5 ± 1.1 without and -0.6 ± 1.2 with guessing. So no loss is visible, and one
-of up to about a point could hide. HMMT and LiveCodeBench were not run.
+of up to about a point could hide. HMMT and LiveCodeBench were not run. After one more safety check was added to the
+code, a third run of ours with guessing solved 919, and gave the same AIME and 16k answers as before, token by token
+(job 25365).
 
 **Speed of this untuned version**, AIME prompts of 1024 tokens, tokens per second, all with fp32 states:
 
@@ -120,8 +122,10 @@ stops the server with an error. No run hit it.
 ### What is missing
 
 - **Rank 16** (branch `cuda-rank16`): the kernel reads any number of stored rows that is a multiple of 4, and its test
-  has states of rank 16. Only the name and the choice of ranks have to be merged. A write-back then takes longer.
-- **bf16**: the kernel test passes, and `adaptive-u16-rebasis-bf16-w8-mtp3` should start. It has not run in the server.
+  has states of rank 16. The branch merges without conflicts (tried at `e8d874d`, not run), which brings the name and
+  the choice of ranks. A write-back then takes longer.
+- **bf16** works in the server as it is (`adaptive-u16-rebasis-bf16-w8-mtp3`, one run, job 25366): 3.472, 3.515 and
+  3.491 tokens kept per check on the three texts above, 915 of 1000 GSM8K problems solved. Its speed was not measured.
 - **int8, and speed**: `verify_prototype.cu` has to take the place of the Triton kernel behind `GuessingStore.check`. It
   needs the fill level per slot and the overflow check, and rank 16 was not tried there. Also worth doing: packed inputs
   without the extra copies, and fewer small steps around the write-back.
