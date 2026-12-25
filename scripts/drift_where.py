@@ -14,6 +14,7 @@ the name of a configuration may stand changes, each after a `+`:
   `layers=0-5` (of the linear-attention layers), or `top=32`, the most costly ones at the size they have;
 * `weighted`: a cut counts every coordinate of the values and of the keys with a weight per head, from `--weights`
   (`scripts/cut_lab.py`). Simulated around the kernels, by scaling the rows before a cut and back after it;
+* `int8`: also round as the int8 kernels do, in the scaled coordinates if `weighted`. For a configuration in fp32;
 * `costs:WAY`: sizes from the costs that `scripts/cut_lab.py` measured in `--weights` for a WAY to cut.
 
 Per token it saves the KL divergence, how likely each model finds the token that follows, the first choice of each and
@@ -28,14 +29,16 @@ import os
 import time
 
 import torch
+import torch.nn.functional as F
 
 os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis-bf16")
 
 from kernel_fidelity import SLICE, parse, use_store
-from lowrank_qwen import uneven
+from lowrank_qwen import adaptive, uneven
 from lowrank_qwen.data import BENCHMARKS, REASONING_SAMPLING, text_sequences
 from lowrank_qwen.hf_reference import linear_attention_layers, load_model, set_state_basis
 from lowrank_qwen.sglang_adaptive import cuda
+from lowrank_qwen.sglang_adaptive.delayed import pack_int8, unpack_int8
 
 
 def answers(tokenizer, paths: list[str], count: int, length: int, complete: int):
@@ -100,38 +103,79 @@ def weights_from_lab(lab: dict, shape: tuple[int, int], ridge: float = 0.03) -> 
     return torch.cat(squared, dim=-1).sqrt().view(*shape, -1).float()
 
 
-def cut_weighted(store, weights: torch.Tensor) -> None:
-    """Make the folds of `store` (one layer) work on rows scaled with `weights` `[heads, 256]`."""
-    fold, places, scales, kept = store.fold, [], [], []
-    slots = torch.arange(store.pool.shape[1], device="cuda")
-    for head, size in enumerate(store.columns[0].tolist()):
-        if size == uneven.DENSE:
-            continue
-        for first, count in ((store.first_rows, size), (store.buffer_rows, store.period)):
-            index = store._rows(first[0, head : head + 1], count, slots).flatten()
-            places.append(index)
-            scales.append(weights[head].expand(len(index), -1))
-            kept.append(torch.full_like(index, first is store.first_rows, dtype=torch.bool))
-    if not places:
-        return
-    places, scales, kept = torch.cat(places), torch.cat(scales), torch.cat(kept)
-    places_kept, scales_kept, rows = places[kept], scales[kept], store.pool.view(-1, store.row)
+def strongest_first(rows: torch.Tensor) -> torch.Tensor:
+    """Reflect rows `left | right` `[..., rank, 256]` so that the first holds the strongest direction, as the int8 fold does.
 
-    def weighted(slots):
-        rows[places] = (rows[places].float() * scales).to(rows.dtype)
-        fold(slots)
-        rows[places_kept] = (rows[places_kept].float() / scales_kept).to(rows.dtype)
+    The state `left^T right` stays the same, and so does a `right` that is a basis.
+    """
+    left = rows[..., :128]
+    gram = left @ left.mT
+    strongest = F.one_hot(gram.diagonal(dim1=-2, dim2=-1).argmax(-1), rows.shape[-2]).to(rows)[..., None]
+    for _ in range(4):
+        strongest = F.normalize(gram @ strongest, dim=-2, eps=1e-15)
+    normal = strongest.clone()
+    normal[..., 0, :] += torch.where(strongest[..., 0, :] >= 0, 1.0, -1.0)
+    normal = normal / normal.norm(dim=-2, keepdim=True)
+    return rows - 2 * normal @ (normal.mT @ rows)
 
-    store.fold = weighted
+
+def change_store(store, weights: torch.Tensor, int8: bool) -> None:
+    """Make `store` (one layer, not in int8) keep low-rank states in coordinates scaled with `weights` `[heads, 256]`.
+
+    The rows are scaled before a fold and scaled back after it, which gives what a kernel would that has them scaled all
+    the time. With `int8` they are also rounded while they are scaled, as the int8 kernels round: every new row at once,
+    and the stored ones after a fold, the strongest direction in bfloat16. Full-size states are rounded but never scaled.
+    """
+    assert not store.int8 and (not int8 or store.pool.dtype == torch.float32)
+    slots = torch.arange(store.pool.shape[1], device=store.pool.device)
+    columns, rows = store.columns[0].to(store.pool.device), store.pool.view(-1, store.row)
+    weights = weights.where(columns[:, None] != uneven.DENSE, 1.0)
+    # For every size: where the stored rows are, `[states, requests, size]`, and their weights.
+    stored = [
+        (size, store._rows(store.first_rows[0][columns == size], size, slots), weights[columns == size][:, None, None])
+        for size in columns.unique().tolist()
+    ]
+    buffers = store.pool.view(len(slots), store.slot_rows, store.row)[:, -store.heads * store.period :]
+    fold, after_decode = store.fold, store.after_decode
+
+    def rounded(x: torch.Tensor) -> torch.Tensor:
+        return unpack_int8(pack_int8(x)).to(x.dtype)
+
+    def after_decode_rounded(slots):
+        new = buffers[:, store.steps % store.period :: store.period]  # [requests, heads, 256]
+        new.copy_(rounded(new * weights) / weights)
+        after_decode(slots)
+
+    def fold_scaled(slots):
+        for size, index, scale in stored:
+            if size != uneven.DENSE:
+                rows[index] = (rows[index].float() * scale).to(rows.dtype)
+        buffers.copy_(buffers.float() * weights.repeat_interleave(store.period, dim=0))
+        fold(slots)  # empties the buffers
+        for size, index, scale in stored:
+            kept = rows[index].float()
+            if int8 and size == uneven.DENSE:
+                kept = rounded(kept)
+            elif int8:
+                kept = strongest_first(kept)
+                first = adaptive.round_factors(kept[..., :1, :], torch.bfloat16).float()
+                kept = torch.cat([first, rounded(kept[..., 1:, :])], dim=-2)
+            elif size == uneven.DENSE:
+                continue
+            rows[index] = (kept / scale).to(rows.dtype)
+
+    store.fold = fold_scaled
+    if int8:
+        store.after_decode = after_decode_rounded
 
 
 def setup(text: str, model: str, shape: tuple[int, int], lab: dict | None = None):
-    """The configuration, its columns `[layers, heads]`, the kernels to take from `cuda`, and the weights of the cut."""
+    """The configuration, its columns `[layers, heads]`, the kernels to take from `cuda`, the weights of the cut, and `int8`."""
     name, *changes = text.split("+")
     config, full = parse(name)
     cost, average = torch.load(uneven.cost_file(model), weights_only=True)["costs"]["output"], config.rank
     ranks = uneven.ranks_for(config.period, config.rank_16)
-    kernels, final, weights = frozenset(), [], None
+    kernels, final, weights, int8 = frozenset(), [], None, False
     columns = torch.full(shape, uneven.DENSE) if full else None
     for change in changes:
         kind, _, value = change.partition(":")
@@ -143,6 +187,8 @@ def setup(text: str, model: str, shape: tuple[int, int], lab: dict | None = None
             average = int(value)
         elif kind == "weighted":
             weights = weights_from_lab(lab, shape)
+        elif kind == "int8":
+            int8 = True
         elif kind == "costs":
             cost = costs_from_lab(lab, value)
         elif kind == "sizes":
@@ -154,7 +200,9 @@ def setup(text: str, model: str, shape: tuple[int, int], lab: dict | None = None
     for kind, value in final:
         chosen = choose(value, columns, cost)
         columns = columns.where(chosen if kind == "only" else ~chosen, uneven.DENSE)
-    return config, columns, kernels, weights
+    if int8 and weights is None:
+        weights = torch.ones(*shape, 256)
+    return config, columns, kernels, weights, int8
 
 
 def sampled(logits: torch.Tensor, seen: torch.Tensor) -> torch.Tensor:
@@ -226,10 +274,10 @@ def main() -> None:
     for name in args.configurations:
         torch.manual_seed(0)
         started = time.time()
-        config, columns, cuda.ENABLED, weights = setup(name, args.model, (len(layers), layers[0].num_v_heads), lab)
+        config, columns, cuda.ENABLED, weights, int8 = setup(name, args.model, (len(layers), layers[0].num_v_heads), lab)
         change = [None] * len(layers)
         if weights is not None:
-            change = [functools.partial(cut_weighted, weights=x) for x in weights.cuda()]
+            change = [functools.partial(change_store, weights=x, int8=int8) for x in weights.cuda()]
         hooks = [hook for x in zip(layers, columns, change) for hook in use_store(x[0], x[1], config, x[2])]
         hidden = model.model(tokens, use_cache=False).last_hidden_state
         for hook in hooks:

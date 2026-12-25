@@ -57,3 +57,38 @@ def test_later_reads_predict_the_effect_of_an_error(record):
         assert (error.square().sum((1, 2)) <= before).all()
         effect = effect + (error @ record["q"][t][..., None]).square().sum((1, 2))
     torch.testing.assert_close(effect, predicted, rtol=1e-3, atol=1e-3)
+
+
+def lapack_except(state: int, how: str):
+    """A solver like PyTorch's on the GPU: it raises, or answers nonsense, when the matrix `state` is in the batch."""
+
+    def solve(x):
+        if how == "raises":
+            raise torch.linalg.LinAlgError(f"linalg.eigh: (Batch element {state}): The algorithm failed to converge")
+        values, vectors = torch.linalg.eigh(x)
+        vectors[state] = float("nan") if how == "nan" else torch.eye(x.shape[-1])
+        return values, vectors
+
+    return solve
+
+
+@pytest.mark.parametrize("how", ["raises", "nan", "wrong"])
+def test_failures_of_the_gpu_solver_do_not_change_a_cut(monkeypatch, how):
+    torch.manual_seed(0)
+    left, right = torch.randn(STATES, 128, 16), torch.randn(STATES, 128, 16)
+    left[1], right[1] = 0, 0  # an empty state
+    right[2, :, 1:9] = right[2, :, :1]  # the same key again and again
+    expected = [a @ b.mT for a, b in [cut_lab.cut(left, right, 8)]][0]
+    monkeypatch.setattr(cut_lab, "eigh_failures", [])
+    monkeypatch.setattr(cut_lab, "batched_eigh", lapack_except(3, how))
+    a, b = cut_lab.cut(left, right, 8)
+    torch.testing.assert_close(a @ b.mT, expected, atol=1e-5, rtol=1e-5)
+    assert len(cut_lab.eigh_failures) == 2  # a cut solves two batches, and both failures are kept
+    assert expected[3].norm() > 1
+
+
+def test_states_that_are_not_finite_are_an_error():
+    left = torch.randn(STATES, 128, 16)
+    left[4, 0, 0] = float("inf")
+    with pytest.raises(ValueError, match=r"states \[4\]"):
+        cut_lab.cut(torch.ones_like(left), left, 8)
