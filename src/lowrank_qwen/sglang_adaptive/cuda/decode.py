@@ -1,0 +1,78 @@
+"""One token for the states of a layer in plain CUDA (`decode.cu`), with the interface of `DelayedStore.decode`."""
+
+import ctypes
+import functools
+import weakref
+
+import torch
+
+from lowrank_qwen import uneven
+from lowrank_qwen.sglang_adaptive.cuda.launch import function, launch
+
+RANKS, PERIODS = (4, 8), (4, 8)
+EXTRA = ()  # more defines, for experiments
+LINES = 32  # of a full-size state per group of threads
+
+
+class _Member(ctypes.Structure):
+    _fields_ = [("first_row", ctypes.c_int64), ("head", ctypes.c_int32), ("rank", ctypes.c_int32)]
+
+
+@functools.cache
+def _layer_type(heads: int):
+    class Layer(ctypes.Structure):
+        _fields_ = [
+            *((name, ctypes.c_int64) for name in ("slot_rows", "buffer_row", "strongest_row")),
+            *((name, ctypes.c_int32) for name in ("full", "low")),
+            ("members", _Member * heads),
+        ]
+
+    return Layer
+
+
+def _plan(store):
+    """For every layer: the table that the kernel takes, and `append_groups` of the states it cannot read."""
+    plan = []
+    first_rows = store.first_rows.tolist()
+    for layer, columns in enumerate(store.columns.tolist()):
+        full = [head for head, size in enumerate(columns) if size == uneven.DENSE]
+        low = [head for head, size in enumerate(columns) if size in RANKS]
+        buffer_row = store.layer_buffers[layer]
+        members = [_Member(first_rows[layer][head], head, columns[head]) for head in full + low]
+        Layer = _layer_type(store.heads)
+        table = Layer(store.slot_rows, buffer_row, buffer_row - store.heads, len(full), len(low))
+        table.members[: len(members)] = members
+        others = torch.tensor([size not in (*RANKS, uneven.DENSE) for size in columns])
+        plan.append((table, [(False, *store._table(layer, others))] if others.any() else []))
+    return plan
+
+
+_PLANS = weakref.WeakKeyDictionary()
+
+
+def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
+    inputs = (mixed, a, b, A_log, dt_bias, slots, out)
+    if store.pool.dtype != torch.bfloat16 or store.period not in PERIODS or store.key_dim != 128:
+        return store.append(layer, store.append_groups[layer], *inputs)
+    if store not in _PLANS:
+        _PLANS[store] = _plan(store)
+    table, others = _PLANS[store][layer]
+    requests, heads, value_dim = out.shape
+    assert mixed.shape == (requests, 2 * store.key_heads * store.key_dim + heads * value_dim)
+    assert all(x.is_contiguous() for x in (mixed, a, b, A_log, dt_bias, slots, out))
+    assert all(x.dtype == torch.bfloat16 for x in (mixed, a, b, out))
+    assert A_log.dtype == dt_bias.dtype == torch.float32 and slots.dtype == torch.int32
+    # Threads load 8 bytes at once, and the copy engine 16.
+    assert mixed.data_ptr() % 8 == 0 and out.data_ptr() % 8 == 0 and store.pool.data_ptr() % 16 == 0
+    defines = (f"INT8={int(store.int8)}", f"PERIOD={store.period}", f"HEADS={heads}", f"KEY_HEADS={store.key_heads}", *EXTRA)
+    if table.full + table.low:
+        groups = requests * (table.full * (value_dim // LINES) + table.low)
+        launch(
+            function("decode.cu", "decode", defines),
+            (groups, 1, 1),
+            (32, 1, 1),
+            *(mixed, a, b, A_log, dt_bias, out, store.pool, store.totals[layer], slots, store.position),
+            *(store.key_dim**-0.5, requests, table),
+        )
+    if others:
+        store.append(layer, others, *inputs)
