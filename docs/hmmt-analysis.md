@@ -201,13 +201,24 @@ On paper; no kernel was changed.
 
 ## 4. State or text?
 
-**Not measured yet** (jobs 25404 to 25407, waiting). Dense and rank 8 each finish the same half-written answers, cut off
-after 32k tokens: 37 by dense and 40 by rank 8, on five middle problems of 9B. A server reads such a text with full-size
-states, so only the text carries over. By themselves, dense solved 26 of its 37, rank 8 solved 11 of its 40.
+**Both, about half each, and not a state that has gone bad.** Dense and rank 8 (bf16, every token) each finished the same
+half-written answers, cut off after 32k tokens: 37 by dense and 40 by rank 8, on five middle problems of 9B (10, 15, 19, 27,
+28; jobs 25404 to 25407). A server reads such a text with full-size states, so only the text carries over.
 
-What we know so far speaks against a state that goes bad over time: an error in the state shrinks, and the drift on a text
-by dense is no larger at token 30,000 than at token 2,000. So the state does not wear out; it gives slightly worse choices
-at every token, and the text keeps them. This is indirect.
+| right in the end | finished by dense | finished by rank 8 | as the first model went on itself |
+|---|---|---|---|
+| text by dense | 23 of 37 | 16 of 37 | 26 of 37 |
+| text by rank 8 | 16 of 40 | 13 of 40 | 11 of 40 |
+
+- **Going on with rank 8** instead of dense, on the same text: -12 ± 9 points.
+- **Starting from a text by rank 8** instead of one by dense, with the same server: -12 ± 13 points.
+- **A fresh full-size state at 32k does not save rank 8:** +5 ± 9 points against how it went on by itself.
+
+So the small errors do harm all the time: they have already cost something in the first 32k tokens, and cost as much again
+after that. This fits the drift, which is no larger at token 30,000 than at token 2,000, and the replay, in which an error in
+a state only shrinks. The ± is for drawing other answers to these five problems. With other problems the ranges are wide (-34
+to +5 for both effects), and problem 19 alone makes much of the difference. Rank 8 was used because its loss is large enough
+to split; the setups with average 16 were not tested this way.
 
 ## 5. Which change matters, and does drift predict HMMT?
 
@@ -254,8 +265,6 @@ noise explains. Use drift to choose what to run, not instead of running it.
 
 - The 8 runs with size 16 could have failed the idea, and did not: they are level with dense. A setup with a drift below
   0.004 that loses 4 points or more over both models would.
-- The continued answers of section 4. If dense ends the texts by rank 8 as badly as rank 8 does, the harm is already in the
-  text at 32k. If dense ends them as well as its own, the harm comes from how rank 8 goes on.
 - All of this rests on 33 problems. The gap itself is only just clear of the noise.
 
 ## Repeat it
