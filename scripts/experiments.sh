@@ -230,7 +230,7 @@ code)
     }
     case "${2:-}" in
     ranks)
-        for part in 0 1 2 3; do gpu 00:28:00 scripts/calibrate_ranks.py --model "$MODEL" --part $part/4; done
+        gpu 00:08:00 scripts/calibrate_ranks.py --model "$MODEL" --part 0/1  # all 24 texts, 12 seconds each
         echo "then: python scripts/calibrate_ranks.py --model $MODEL --merge" >&2
         ;;
     speed)
@@ -258,8 +258,9 @@ code)
         done
         ;;
     code)
-        # A step takes about 24 ms with 44 long answers, so the benchmark's own limit of 81,920 tokens would take 35 minutes.
-        for config in $ours dense; do
+        : "${3:?which configurations? For example: dense}"
+        # A third takes 24 minutes. With the benchmark's own limit of 81,920 tokens it would take about 35.
+        for config in "${@:3}"; do
             for part in 1 2 3; do
                 LABEL=$config-49k MAX_BATCH=44 bench 00:28:00 $config livecodebench:131 --part $part/3 --max-tokens 49152 \
                     --out-dir results/compare/Qwen3.5-27B
@@ -268,7 +269,7 @@ code)
         done
         ;;
     *)
-        echo "usage: $0 27b ranks|speed|profile|code" >&2
+        echo "usage: $0 27b ranks|speed|profile|code CONFIG..." >&2
         exit 1
         ;;
     esac
