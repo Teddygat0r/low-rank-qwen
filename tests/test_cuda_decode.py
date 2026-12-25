@@ -10,7 +10,7 @@ from lowrank_qwen import uneven
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused kernels need a GPU")
 pytest.importorskip("lowrank_qwen.sglang_states")
 
-KEY_HEADS, HEADS, DIM, LAYERS, SLOTS = 16, 32, 128, 3, 70
+KEY_HEADS, HEADS, DIM, LAYERS, SLOTS = 16, 32, 128, 4, 71
 
 
 def twin(store):
@@ -32,9 +32,12 @@ def test_same_as_triton(int8, period, bias_dtype):
     def random(*shape):
         return torch.randn(*shape, generator=generator, device="cuda")
 
-    # A mixed layer, one without full-size states, and one with little else. Rank 16 goes to the Triton kernel.
-    mixed_sizes = [4, 8, uneven.DENSE, 8 if int8 else 16, 8, 4, 4, 4]
-    columns = torch.tensor([mixed_sizes * 4, [4] * 16 + [8] * 16, [uneven.DENSE] * 7 + [4] * 25])
+    # A mixed layer, one without full-size states and rank 16, one with little but full-size states and one with little
+    # but rank 16. The number of requests is odd, so that the last group of the kernel is not full. Rank 32 goes to Triton.
+    mixed_sizes = [4, 8, uneven.DENSE, 16, 8, 4, 4, 16]
+    columns = torch.tensor(
+        [mixed_sizes * 4, [4] * 16 + [8] * 16, [uneven.DENSE] * 7 + [4] * 25, [16] * 29 + [8] * 2 + [4 if int8 else 32]]
+    )
     rows = -(-int(columns.sum()) // (LAYERS * HEADS)) + period
     rows += rows % 2
     shape = (INT8_ROW, rows + 1) if int8 else (2 * DIM, rows)
