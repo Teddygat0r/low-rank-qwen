@@ -223,7 +223,7 @@ def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> sglang_states.
     else:
         columns = torch.full(shape, CONFIG.rank)
     if CONFIG.period > 1:
-        return DelayedStore(pool, *sizes, columns, CONFIG.period)
+        return DelayedStore(pool, *sizes, columns, CONFIG.period, CONFIG.rule)
     if CONFIG.uneven:
         return UnevenStore(pool, *sizes, columns)
     return AdaptiveStore(pool, config.linear_num_key_heads, config.linear_value_head_dim, CONFIG.rule, CONFIG.rank)

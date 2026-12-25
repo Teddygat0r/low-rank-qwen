@@ -56,7 +56,7 @@ class AdaptiveState:
     `adaptive-r16-greedy-bf16` stores the factors in bfloat16. `adaptive-u16-rebasis` has uneven
     ranks that take the memory of rank 16 everywhere (`uneven.py`); `rank` is then their average.
     `adaptive-u12-rebasis-bf16-w8` cuts the states back every 8 tokens only and keeps the tokens in
-    between in a buffer.
+    between in a buffer. `adaptive-u12-fastrebase-bf16-w8` does so with the update of FastRebase.
     """
 
     rank: int
@@ -66,14 +66,16 @@ class AdaptiveState:
     period: int = 1
 
     def __post_init__(self):
-        if self.rule not in RULES:
-            raise ValueError(f"unknown rule {self.rule!r}, expected one of {sorted(RULES)}")
+        if self.rule not in [*RULES, "fastrebase"]:
+            raise ValueError(f"unknown rule {self.rule!r}, expected one of {sorted([*RULES, 'fastrebase'])}")
+        if self.rule == "fastrebase" and self.period == 1:
+            raise ValueError("FastRebase's rule only exists for states that are cut back every few tokens")
         if self.rule == "svd" and self.dtype != torch.float32:
             raise ValueError("nothing repairs the basis of the svd rule, which bfloat16 rounding would wear out")
-        if self.uneven and self.rule != "rebasis":
-            raise ValueError("uneven ranks are only built for the rebasis rule")
-        if self.period not in (1, 4, 8, 16) or (self.period > 1 and self.rule != "rebasis"):
-            raise ValueError("states can be cut back every 4, 8 or 16 tokens, by the rebasis rule")
+        if self.uneven and self.rule not in ("rebasis", "fastrebase"):
+            raise ValueError("uneven ranks are only built for the rebasis and fastrebase rules")
+        if self.period not in (1, 4, 8, 16) or (self.period > 1 and self.rule not in ("rebasis", "fastrebase")):
+            raise ValueError("states can be cut back every 4, 8 or 16 tokens, by the rebasis or fastrebase rule")
 
     @classmethod
     def parse(cls, name: str) -> AdaptiveState | None:

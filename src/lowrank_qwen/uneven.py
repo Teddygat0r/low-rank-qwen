@@ -108,14 +108,18 @@ def places(columns: torch.Tensor, row_size: int) -> torch.Tensor:
 
     Layers need different amounts, but the pool has rows of one size, so a state may sit in
     another layer's row. Returns the row and the first column of every state, `[layers, heads, 2]`.
-    Putting the largest first leaves no gaps, because every size divides all larger ones and the row.
+    Putting the largest first leaves no gaps if every size divides all larger ones and the row.
     """
     assert row_size % DENSE == 0, row_size
     result = torch.zeros(*columns.shape, 2, dtype=torch.long)
     sizes = columns.flatten()
-    order = sizes.argsort(descending=True, stable=True)
-    start = sizes[order].cumsum(0) - sizes[order]
-    if sizes.sum() > columns.shape[0] * row_size:
-        raise ValueError(f"{sizes.sum()} columns do not fit into {columns.shape[0]} rows of {row_size}")
-    result.view(-1, 2)[order] = torch.stack([start // row_size, start % row_size], dim=-1)
+    row = column = 0
+    for index in sizes.argsort(descending=True, stable=True).tolist():
+        size = int(sizes[index])
+        if column + size > row_size:
+            row, column = row + 1, 0
+        if row == columns.shape[0]:
+            raise ValueError(f"{sizes.sum()} columns do not fit into {columns.shape[0]} rows of {row_size}")
+        result.view(-1, 2)[index] = torch.tensor([row, column])
+        column += size
     return result

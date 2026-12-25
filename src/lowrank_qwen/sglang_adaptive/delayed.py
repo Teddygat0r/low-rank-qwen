@@ -127,50 +127,14 @@ def _weights(p_totals, o_n, is_new):
 
 
 @triton.jit
-def _fold_kernel(
-    pool,
-    totals,
-    slots,
-    states,
-    first_rows,
-    buffer_rows,
-    n_slots,
-    slot_rows,
-    HEADS: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    R: tl.constexpr,
-    PERIOD: tl.constexpr,
-    N: tl.constexpr,
-    STRIP: tl.constexpr,
-    OUT: tl.constexpr,
-    BF16: tl.constexpr,
+def _drop_weakest(
+    left_gram, right_gram, used, R: tl.constexpr, PERIOD: tl.constexpr, N: tl.constexpr, KEPT: tl.constexpr
 ):
-    """Cut `R + PERIOD` rows back to the `R` that keep the most of the state (almost; see `fold_reference`)."""
-    i_member, i_slot = tl.program_id(0) // n_slots, tl.program_id(0) % n_slots
-    slot = tl.load(slots + i_slot).to(tl.int64)
-    state = tl.load(states + i_member)  # in `totals`, for slot 0
+    """`to_left, to_right` `[KEPT, N]`: the rows that keep the most of the state (almost).
+
+    ReBasis's rule: find the weakest direction, reflect it out, and again for every row too many.
+    """
     o_n = tl.arange(0, N)
-    is_stored, is_new, used = o_n < R, (o_n >= R) & (o_n < R + PERIOD), o_n < R + PERIOD
-    p_totals = totals + (state + slot * HEADS) * PERIOD
-    stored_weight, new_weight = _weights(p_totals - R, o_n, is_new)
-    weight = tl.where(is_stored, stored_weight, new_weight)
-    first_row = tl.load(first_rows + i_member) + slot * slot_rows
-    buffer_row = tl.load(buffer_rows + i_member) + slot * slot_rows
-    p_rows = pool + tl.where(is_stored, first_row + o_n, buffer_row + (o_n - R))[:, None] * (V + K)
-    present = (used & (weight > 0))[:, None]
-
-    # In strips: a thread needs whole rows for its share of a matrix product, which 128 columns at once make too
-    # long for its registers (4 times slower at N = 32, 2 times at N = 16).
-    left_gram, right_gram = tl.zeros([N, N], dtype=tl.float32), tl.zeros([N, N], dtype=tl.float32)
-    o_strip = tl.arange(0, STRIP)
-    for start in range(0, V, STRIP):
-        strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32) * weight[:, None]
-        left_gram += _matmul(strip, tl.trans(strip))
-    for start in range(V, V + K, STRIP):
-        strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
-        right_gram += _matmul(strip, tl.trans(strip))
-
     # Rows that hold the same state, `new_left = to_left @ left` and `new_right = to_right @ right`, with the
     # rows of `new_right` at right angles and of unit length. No rounding error of the stored rows matters
     # here: their overlaps are measured, whatever they are.
@@ -211,28 +175,122 @@ def _fold_kernel(
         to_right -= 2.0 * normal[:, None] * tl.sum(to_right * normal[:, None], axis=0)[None, :]
 
     # The first R rows are what is kept.
-    first = (tl.arange(0, N // R) == 0)[:, None, None]
-    to_left = tl.sum(tl.where(first, tl.reshape(to_left, [N // R, R, N]), 0.0), axis=0)
-    to_right = tl.sum(tl.where(first, tl.reshape(to_right, [N // R, R, N]), 0.0), axis=0)
-    p_kept = pool + (first_row + tl.arange(0, R))[:, None] * (V + K)
+    first = (tl.arange(0, N // KEPT) == 0)[:, None, None]
+    to_left = tl.sum(tl.where(first, tl.reshape(to_left, [N // KEPT, KEPT, N]), 0.0), axis=0)
+    to_right = tl.sum(tl.where(first, tl.reshape(to_right, [N // KEPT, KEPT, N]), 0.0), axis=0)
+    return to_left, to_right
+
+
+@triton.jit
+def _turn_towards_new(left_gram, right_gram, R: tl.constexpr, N: tl.constexpr, KEPT: tl.constexpr):
+    """`to_left, to_right` `[KEPT, N]`: FastRebase's update (arXiv 2612.28739, Algorithm 1).
+
+    The first `R` rows of `left` are the basis W of the last fold. One step of subspace iteration, with the paper's
+    `loading`, turns it towards the new tokens: `W <- orthonormal rows of (M_par M_par^T + loading)^-1 (M_par M^T +
+    loading W)` with the state `M = left^T right` and `M_par = W M`, and the state is projected on it.
+    """
+    o_n, o_r = tl.arange(0, N), tl.arange(0, KEPT)
+    diagonal, is_kept = o_r[:, None] == o_r[None, :], o_r < R
+    first = (tl.arange(0, N // KEPT) == 0)[:, None, None]
+    overlap = tl.sum(tl.where(first, tl.reshape(left_gram, [N // KEPT, KEPT, N]), 0.0), axis=0)  # W left^T
+    overlap = tl.where(is_kept[:, None], overlap, 0.0)
+    along = _matmul(overlap, right_gram)  # M_par M^T = along @ left
+    energy = _matmul(along, tl.trans(overlap))  # M_par M_par^T
+    trace = tl.sum(tl.sum(tl.where(diagonal, energy, 0.0), axis=0), axis=0)
+    loading = 1e-4 * tl.maximum(trace / R, 1.0)
+    _, inverse = _inverse_cholesky(energy + tl.where(diagonal, loading, 0.0), KEPT)
+    along += tl.where(is_kept[:, None] & (o_r[:, None] == o_n[None, :]), loading, 0.0)
+    turned = _matmul(tl.trans(inverse), _matmul(inverse, along))
+    lengths = _matmul(_matmul(turned, left_gram), tl.trans(turned))
+    _, inverse = _inverse_cholesky(lengths + tl.where(diagonal, tl.where(is_kept, 1e-6, 1.0), 0.0), KEPT)
+    to_left = _matmul(inverse, turned)
+    return to_left, _matmul(to_left, left_gram)
+
+
+@triton.jit
+def _fold_kernel(
+    pool,
+    totals,
+    slots,
+    states,
+    first_rows,
+    buffer_rows,
+    n_slots,
+    slot_rows,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    R: tl.constexpr,
+    PERIOD: tl.constexpr,
+    N: tl.constexpr,
+    KEPT: tl.constexpr,
+    STRIP: tl.constexpr,
+    OUT: tl.constexpr,
+    BF16: tl.constexpr,
+    REBASE: tl.constexpr,
+):
+    """Cut `R + PERIOD` rows back to `R`.
+
+    All the work is on matrices of the size of the number of rows: which rows to keep only depends on the
+    overlaps of the rows, `left left^T` and `right right^T`.
+    """
+    i_member, i_slot = tl.program_id(0) // n_slots, tl.program_id(0) % n_slots
+    slot = tl.load(slots + i_slot).to(tl.int64)
+    state = tl.load(states + i_member)  # in `totals`, for slot 0
+    o_n = tl.arange(0, N)
+    is_stored, is_new, used = o_n < R, (o_n >= R) & (o_n < R + PERIOD), o_n < R + PERIOD
+    p_totals = totals + (state + slot * HEADS) * PERIOD
+    stored_weight, new_weight = _weights(p_totals - R, o_n, is_new)
+    weight = tl.where(is_stored, stored_weight, new_weight)
+    first_row = tl.load(first_rows + i_member) + slot * slot_rows
+    buffer_row = tl.load(buffer_rows + i_member) + slot * slot_rows
+    p_rows = pool + tl.where(is_stored, first_row + o_n, buffer_row + (o_n - R))[:, None] * (V + K)
+    present = (is_stored | (is_new & (weight > 0)))[:, None]
+    # The state is `sum_n weight_n left_n right_n^T`. The weights go to the side that is no basis: a basis must
+    # survive a token that wipes the state out.
+    ones = tl.where(o_n >= 0, 1.0, 0.0)
+    left_weight = ones if REBASE else weight
+    right_weight = weight if REBASE else ones
+
+    # In strips: a thread needs whole rows for its share of a matrix product, which 128 columns at once make too
+    # long for its registers (4 times slower at N = 32, 2 times at N = 16).
+    left_gram, right_gram = tl.zeros([N, N], dtype=tl.float32), tl.zeros([N, N], dtype=tl.float32)
+    o_strip = tl.arange(0, STRIP)
+    for start in range(0, V, STRIP):
+        strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
+        left_gram += _matmul(strip, tl.trans(strip))
+    for start in range(V, V + K, STRIP):
+        strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
+        right_gram += _matmul(strip, tl.trans(strip))
+    left_gram *= left_weight[:, None] * left_weight[None, :]
+    right_gram *= right_weight[:, None] * right_weight[None, :]
+
+    if REBASE:
+        to_left, to_right = _turn_towards_new(left_gram, right_gram, R, N, KEPT)
+    else:
+        to_left, to_right = _drop_weakest(left_gram, right_gram, used, R, PERIOD, N, KEPT)
+    to_left, to_right = to_left * left_weight[None, :], to_right * right_weight[None, :]
+
+    is_kept = (tl.arange(0, KEPT) < R)[:, None]
+    p_kept = pool + (first_row + tl.arange(0, KEPT))[:, None] * (V + K)
     seed = tl.sum(weight, axis=0).to(tl.int32, bitcast=True)
     o_out = tl.arange(0, OUT)[None, :]
     for start in range(0, V, OUT):
-        old = tl.load(p_rows + start + o_out, mask=present, other=0.0).to(tl.float32) * weight[:, None]
+        old = tl.load(p_rows + start + o_out, mask=present, other=0.0).to(tl.float32)
         new = _matmul(to_left, old)
         tl.debug_barrier()  # some of the rows just read are overwritten here
         if BF16:
-            tl.store(p_kept + start + o_out, _round_randomly(new, seed))
+            tl.store(p_kept + start + o_out, _round_randomly(new, seed), mask=is_kept)
         else:
-            tl.store(p_kept + start + o_out, new)
+            tl.store(p_kept + start + o_out, new, mask=is_kept)
     for start in range(V, V + K, OUT):
         old = tl.load(p_rows + start + o_out, mask=present, other=0.0).to(tl.float32)
         new = _matmul(to_right, old)
         tl.debug_barrier()
         if BF16:
-            tl.store(p_kept + start + o_out, _round_randomly(new, seed))
+            tl.store(p_kept + start + o_out, _round_randomly(new, seed), mask=is_kept)
         else:
-            tl.store(p_kept + start + o_out, new)
+            tl.store(p_kept + start + o_out, new, mask=is_kept)
 
 
 @triton.jit
@@ -273,6 +331,18 @@ def _fold_dense_kernel(
 
 # 4 is the most that divides every rank. One warp (32 threads) per program lets the GPU hold the most programs.
 CHUNK, APPEND_WARPS = 4, 1
+FOLD_WARPS = {}  # by the number of rows
+
+
+def _with_full_basis(states: torch.Tensor, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Factors whose `left` is an orthonormal basis, complete even where a state needs fewer directions.
+
+    FastRebase can only turn stored directions, so one that is zero would stay zero.
+    """
+    left = adaptive.factor(states.mT, rank, orthonormal=gram_schmidt)[1]
+    random = torch.randn(left.shape[-2:], generator=torch.Generator().manual_seed(0)).to(left)
+    left = gram_schmidt(torch.where(left.norm(dim=-2, keepdim=True) < 0.5, random, left).contiguous())
+    return left, states.mT @ left
 
 
 class DelayedStore(StateStore):
@@ -280,10 +350,17 @@ class DelayedStore(StateStore):
 
     `pool` is `[layers, slots, ...]` with room for `columns.mean() + period` rows per state. All requests
     share one schedule. The buffer of one that joins halfway starts with empty rows.
+
+    `rule` is how a fold chooses what to keep: `rebasis` drops the weakest directions, `fastrebase` turns the
+    stored ones towards the new tokens by one step of FastRebase.
     """
 
-    def __init__(self, pool: torch.Tensor, key_heads: int, value_dim: int, key_dim: int, columns, period: int):
+    def __init__(
+        self, pool: torch.Tensor, key_heads: int, value_dim: int, key_dim: int, columns, period: int, rule="rebasis"
+    ):
         super().__init__(pool, key_heads)
+        assert rule in ("rebasis", "fastrebase"), rule
+        self.rule = rule
         assert value_dim * key_dim == uneven.DENSE * (value_dim + key_dim) and value_dim == key_dim
         assert period in (4, 8, 16), period
         self.value_dim, self.key_dim, self.columns, self.period = value_dim, key_dim, columns.cpu(), period
@@ -355,9 +432,9 @@ class DelayedStore(StateStore):
 
     def fold(self, slots: torch.Tensor) -> None:
         """Fold the buffers of the requests in `slots` into their states, in all layers."""
-        sizes = dict(HEADS=self.heads, K=self.key_dim, V=self.value_dim, PERIOD=self.period)
-        sizes["BF16"] = self.pool.dtype == torch.bfloat16
         for size, *table in self.fold_groups:
+            sizes = dict(HEADS=self.heads, K=self.key_dim, V=self.value_dim, PERIOD=self.period)
+            sizes["BF16"] = self.pool.dtype == torch.bfloat16
             inputs = (self.pool, self.totals, slots, *table, len(slots), self.slot_rows)
             programs = len(table[0]) * len(slots)
             if size == uneven.DENSE:
@@ -365,10 +442,11 @@ class DelayedStore(StateStore):
                 rows = max(self.period, 8)  # the least that Triton multiplies
                 _fold_dense_kernel[(programs,)](*inputs, **sizes, N=rows, ROWS=DENSE_ROWS, num_warps=1)
             else:
+                rebase = self.rule == "fastrebase"
                 rows = 1 << (size + self.period - 1).bit_length()
-                _fold_kernel[(programs,)](
-                    *inputs, **sizes, R=size, N=rows, STRIP=8, OUT=32 if rows <= 16 else 16, num_warps=1
-                )
+                kept = 1 << (max(size, 8 if rebase else 4) - 1).bit_length()
+                sizes |= dict(R=size, N=rows, KEPT=kept, STRIP=8, OUT=32 if rows <= 16 else 16, REBASE=rebase)
+                _fold_kernel[(programs,)](*inputs, **sizes, num_warps=FOLD_WARPS.get(rows, 1))
         self.reset(slots)
 
     def _rows(self, first_rows: torch.Tensor, count: int, slots: torch.Tensor) -> torch.Tensor:
@@ -405,7 +483,10 @@ class DelayedStore(StateStore):
         for size, layer, head in self._members(layers):
             states = dense[layer, head]
             if size != uneven.DENSE:
-                left, right = adaptive.factor(states, size, orthonormal=gram_schmidt)
+                if self.rule == "fastrebase":
+                    left, right = _with_full_basis(states, size)
+                else:
+                    left, right = adaptive.factor(states, size, orthonormal=gram_schmidt)
                 states = torch.cat([left, right], dim=-2).mT
             stored = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)
             index = self._rows(self.first_rows[layers][layer, head], size, slots)

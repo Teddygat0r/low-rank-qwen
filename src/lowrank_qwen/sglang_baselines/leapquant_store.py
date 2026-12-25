@@ -19,14 +19,14 @@ from lowrank_qwen.sglang_states import StateStore
 class LeapQuantStore(StateStore):
     """The 8-bit state lives at the start of each dense slot of the pool, as in LeapQuant's vLLM plug-in."""
 
-    def __init__(self, pool, key_heads):
+    def __init__(self, pool, key_heads, window: int = 16):
         super().__init__(pool, key_heads)
         # All layers have the same shape, so they can share the compiled kernels.
         for name in ("make_gdn_step", "make_flush"):
             maker = getattr(leapquant_kernels, name)
             if not hasattr(maker, "cache_info"):
                 setattr(leapquant_kernels, name, functools.lru_cache(maxsize=None)(maker))
-        self.layers = [LeapQuantState(layer, H=key_heads) for layer in pool]
+        self.layers = [LeapQuantState(layer, H=key_heads, L=window) for layer in pool]
         # One tensor over all layers instead of one per layer, so that `reset` is one operation.
         self.counts, self.weights, self.decays = (
             torch.stack([getattr(layer, name) for layer in self.layers]) for name in ("hcnt", "Wbuf", "Pbuf")
