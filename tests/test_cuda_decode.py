@@ -49,20 +49,11 @@ def exact_output(states, mixed, a, b, A_log, dt_bias):
     return at_query + added, scale, log_decay
 
 
-@pytest.mark.parametrize("period", [4, 8])
-@pytest.mark.parametrize("int8", [False, True])
-@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])  # SGLang has it in the model's format
-@pytest.mark.parametrize("shape", SHAPES)
-def test_same_as_triton(shape, int8, period, bias_dtype):
-    from lowrank_qwen.sglang_adaptive.cuda.decode import decode
+def make_store(shape, int8, period, random):
+    """A store with a prompt in some of its slots, those slots, and a batch of them with padding."""
     from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
 
     HEADS, LAYERS, SLOTS = SHAPES[shape]
-    generator = torch.Generator("cuda").manual_seed(period)
-
-    def random(*shape):
-        return torch.randn(*shape, generator=generator, device="cuda")
-
     # A mixed layer, one without full-size states and rank 16, one with little but full-size states and one with little
     # but rank 16. The number of requests is odd, so that the last group of the kernel is not full. Rank 32 goes to Triton.
     mixed_sizes = [4, 8, uneven.DENSE, 16, 8, 4, 4, 16]
@@ -81,10 +72,27 @@ def test_same_as_triton(shape, int8, period, bias_dtype):
     store = DelayedStore(pool, KEY_HEADS, DIM, DIM, columns, period, int8=int8)
     slots = torch.randperm(SLOTS, generator=torch.Generator().manual_seed(0))[:USED].to("cuda", torch.int32)
     batch = torch.cat([slots[:9], slots.new_tensor([-1, -1]), slots[9:], slots.new_tensor([-1])])
-    everything, n = slice(0, LAYERS), len(batch)
     # Columns of very different sizes, and states of very different sizes.
     prompt = random(LAYERS, len(slots), HEADS, DIM, DIM) * 0.9 ** torch.arange(DIM, device="cuda")
-    store.compress(everything, slots, prompt * 10 ** random(LAYERS, len(slots), HEADS, 1, 1))
+    store.compress(slice(0, LAYERS), slots, prompt * 10 ** random(LAYERS, len(slots), HEADS, 1, 1))
+    return store, slots, batch
+
+
+@pytest.mark.parametrize("period", [4, 8])
+@pytest.mark.parametrize("int8", [False, True])
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])  # SGLang has it in the model's format
+@pytest.mark.parametrize("shape", SHAPES)
+def test_same_as_triton(shape, int8, period, bias_dtype):
+    from lowrank_qwen.sglang_adaptive.cuda.decode import decode
+
+    HEADS, LAYERS, _ = SHAPES[shape]
+    generator = torch.Generator("cuda").manual_seed(period)
+
+    def random(*shape):
+        return torch.randn(*shape, generator=generator, device="cuda")
+
+    store, slots, batch = make_store(shape, int8, period, random)
+    everything, n, columns = slice(0, LAYERS), len(batch), store.columns
     A_log, dt_bias = torch.linspace(-8, 3, HEADS, device="cuda"), random(HEADS).to(bias_dtype)
 
     worst = {}  # largest errors of this kernel and of Triton's, by size

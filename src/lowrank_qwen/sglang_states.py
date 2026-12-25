@@ -87,17 +87,16 @@ class StateStore:
         """Called before every check of guessed tokens, with the requests that take part and their slots."""
         raise NotImplementedError("this state format does not support speculative decoding")
 
-    def check(self, layer: int, queries, keys, values, a, b, A_log, dt_bias, slots, out) -> None:
+    def check(self, layer: int, mixed, a, b, A_log, dt_bias, slots, out) -> None:
         """Run the same number of tokens per request through layer `layer`. `accept` may take back the last ones.
 
-        `queries`, `keys` `[tokens of all requests, key_heads, key_dim]`, `values`, `out` `[..., heads, value_dim]` and
-        `a`, `b` `[..., heads]` hold the tokens of the first request, then those of the second, and so on. The rest is
-        as in `decode`.
+        `mixed`, `a`, `b` and `out` have the tokens of the first request, then those of the second, and so on. The rest
+        is as in `decode`.
         """
         raise NotImplementedError("this state format does not support speculative decoding")
 
-    def accept(self, slots: torch.Tensor, accepted: torch.Tensor) -> None:
-        """Keep the first `accepted` `[requests]` tokens of the last check, in all layers."""
+    def accept(self, slots: torch.Tensor, last: torch.Tensor) -> None:
+        """Of the last check keep tokens 0 to `last` `[requests]`, in all layers."""
         raise NotImplementedError("this state format does not support speculative decoding")
 
 
@@ -157,6 +156,19 @@ class PromptStates:
             self.dense = None
 
 
+def side_by_side(*parts: torch.Tensor) -> torch.Tensor:
+    """`parts` `[tokens, heads, dim]` as one tensor `[tokens, all their numbers]`.
+
+    SGLang cuts queries, keys and values out of such a tensor, so this puts them together again without a copy.
+    """
+    first, widths = parts[0], [x[0].numel() for x in parts]
+    places = [(x.data_ptr() - first.data_ptr()) // x.element_size() for x in parts]
+    rows = all(x.stride() == (sum(widths), x.shape[2], 1) for x in parts)
+    if rows and places == [sum(widths[:i]) for i in range(len(parts))]:
+        return first.as_strided((len(first), sum(widths)), (sum(widths), 1))
+    return torch.cat([x.flatten(1) for x in parts], dim=1)
+
+
 class StoreGDNKernel(TritonGDNKernel):
     """SGLang's Gated DeltaNet kernel interface on top of a `StateStore`."""
 
@@ -206,9 +218,9 @@ class StoreGDNKernel(TritonGDNKernel):
         self, A_log, dt_bias, q, k, v, a, b, *, cache_indices, query_start_loc, retrieve_parent_token, **kwargs
     ):
         assert retrieve_parent_token is None, "trees of guesses are not supported, only chains"
-        slots, out = cache_indices[: len(query_start_loc) - 1], torch.empty_like(v)
-        gates = (x.view(v.shape[1:3]) for x in (a, b))
-        self.store.check(self.layer_index, q[0], k[0], v[0], *gates, A_log, dt_bias, slots, out[0])
+        slots, out = cache_indices[: len(query_start_loc) - 1], torch.empty(v.shape, dtype=v.dtype, device=v.device)
+        gates = (x.reshape(v.shape[1:3]).contiguous() for x in (a, b))
+        self.store.check(self.layer_index, side_by_side(q[0], k[0], v[0]), *gates, A_log, dt_bias, slots, out[0])
         return out
 
 
@@ -278,7 +290,7 @@ def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], St
     def accept_tokens(ssm_states, u, k, g, slots, rows, last_accepted, dest_indices=None, **kwargs):
         (store,) = stores
         assert ssm_states is store.pool and dest_indices is None
-        store.accept(slots, last_accepted + 1)
+        store.accept(slots, last_accepted)
 
     @functools.wraps(clear_slots)
     def clear_and_reset(self, slots):

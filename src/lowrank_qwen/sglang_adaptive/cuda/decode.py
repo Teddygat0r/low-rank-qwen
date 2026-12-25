@@ -1,4 +1,6 @@
-"""One token for the states of a layer in plain CUDA (`decode.cu`), with the interface of `DelayedStore.decode`."""
+"""One token for the states of a layer in plain CUDA (`decode.cu`), with the interface of `DelayedStore.decode`.
+
+`run` also launches the kernel for several tokens per request (`check.py`)."""
 
 import ctypes
 import functools
@@ -58,15 +60,21 @@ def _plan(store):
 _PLANS = weakref.WeakKeyDictionary()
 
 
-def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
-    inputs = (mixed, a, b, A_log, dt_bias, slots, out)
-    if store.pool.dtype != torch.bfloat16 or store.period not in PERIODS or store.key_dim != 128:
-        return store.append(layer, store.append_groups[layer], *inputs)
+def can_read(store) -> bool:
+    return store.pool.dtype == torch.bfloat16 and store.period in PERIODS and store.key_dim == 128
+
+
+def run(source, name, store, layer, mixed, a, b, A_log, dt_bias, slots, out, position, *more, tokens=1) -> list:
+    """Launch a kernel that reads all states of a layer, for `tokens` tokens per request; `more` are its last arguments.
+
+    Returns `append_groups` of the states it cannot read.
+    """
     if store not in _PLANS:
         _PLANS[store] = _plan(store)
     table, others = _PLANS[store][layer]
-    requests, heads, value_dim = out.shape
-    assert mixed.shape == (requests, 2 * store.key_heads * store.key_dim + heads * value_dim)
+    requests, (_, heads, value_dim) = len(slots), out.shape
+    assert len(mixed) == len(a) == len(b) == len(out) == requests * tokens
+    assert mixed.shape[1] == 2 * store.key_heads * store.key_dim + heads * value_dim
     assert all(x.is_contiguous() for x in (mixed, a, b, A_log, dt_bias, slots, out))
     assert all(x.dtype == torch.bfloat16 for x in (mixed, a, b, out))
     assert A_log.dtype == torch.float32 and dt_bias.dtype in (torch.float32, torch.bfloat16)
@@ -76,16 +84,23 @@ def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
     defines = (f"INT8={int(store.int8)}", f"PERIOD={store.period}", f"HEADS={heads}", f"KEY_HEADS={store.key_heads}")
     defines += (f"BIAS_BF16={int(dt_bias.dtype == torch.bfloat16)}",)  # as the model was loaded
     middle = getattr(table, "middle", 0)
-    defines += (f"RANK_16={int(middle > 0)}",)
+    defines += (f"RANK_16={int(middle > 0)}", f"TOKENS={tokens}")
     if table.full + middle + table.low:
         assert requests * heads**2 < 2**31  # for the kernel's way to divide
         groups = requests * table.full + -(-requests * middle // 2) + -(-requests * table.low // WARPS)
         launch(
-            function("decode.cu", "decode", defines),
+            function(source, name, defines),
             (groups, 1, 1),
             (32 * WARPS, 1, 1),
-            *(mixed, a, b, A_log, dt_bias, out, store.pool, store.totals[layer], slots, store.position),
-            *(store.key_dim**-0.5, requests, table),
+            *(mixed, a, b, A_log, dt_bias, out, store.pool, store.totals[layer], slots, position),
+            *(store.key_dim**-0.5, requests, table, *more),
         )
+    return others
+
+
+def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
+    inputs, others = (mixed, a, b, A_log, dt_bias, slots, out), store.append_groups[layer]
+    if can_read(store):
+        others = run("decode.cu", "decode", store, layer, *inputs, store.position)
     if others:
         store.append(layer, others, *inputs)

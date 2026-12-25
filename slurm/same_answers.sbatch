@@ -2,7 +2,7 @@
 # Ask one configuration the same questions as the others, greedily, to compare with `scripts/same_answers.py compare`.
 #   sbatch -p background --time=00:07:00 slurm/same_answers.sbatch dense-mtp3 gsm8k:1000 aime:64x4096 long:16x1000
 # Set AGAIN=1 to ask everything a second time (saved as <label>-again), PROFILE="32x1024 256x1024" to record the kernels
-# at these points (scripts/server_profile.py), and SPEED="32 256" to time these numbers of requests, 1024-token prompts
+# at these points (scripts/server_profile.py; with PROFILE_ARGS=--cpu also what the CPU does), and SPEED="32 256" to time these numbers of requests, 1024-token prompts
 # (scripts/throughput.py). Without texts it does only the last two.
 #SBATCH --job-name=lrq-same
 #SBATCH --gres=gpu:1
@@ -22,7 +22,7 @@ if [ $# -gt 1 ] && [ -n "${AGAIN:-}" ]; then
     python scripts/same_answers.py --out-dir "${OUT_DIR:-results}" ask --port "$PORT" --label "$1-again" "${@:2}"
 fi
 if [ -n "${PROFILE:-}" ]; then
-    python scripts/server_profile.py --port "$PORT" --label "$1" --text aime --points $PROFILE \
+    python scripts/server_profile.py --port "$PORT" --label "$1" --text aime --points $PROFILE ${PROFILE_ARGS:-} \
         --out-dir "${OUT_DIR:-results}"
 fi
 if [ -n "${SPEED:-}" ]; then

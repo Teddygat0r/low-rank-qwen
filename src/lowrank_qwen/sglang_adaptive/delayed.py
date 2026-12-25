@@ -630,6 +630,11 @@ class DelayedStore(StateStore):
 
     def fold(self, slots: torch.Tensor) -> None:
         """Fold the buffers of the requests in `slots` into their states, in all layers."""
+        self.write_back(slots)
+        self.reset(slots)
+
+    def write_back(self, slots: torch.Tensor) -> None:
+        """`fold` without emptying the buffers."""
         if "fold" in cuda.ENABLED:
             from lowrank_qwen.sglang_adaptive.cuda.fold import fold
 
@@ -637,7 +642,6 @@ class DelayedStore(StateStore):
         else:
             for group in self.fold_groups:
                 self.fold_group(group, slots)
-        self.reset(slots)
 
     def fold_group(self, group, slots: torch.Tensor) -> None:
         """Fold the states of one size, a member of `fold_groups`."""

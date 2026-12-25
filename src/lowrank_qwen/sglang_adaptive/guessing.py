@@ -13,7 +13,8 @@ How many tokens were accepted is only known on the GPU, and waiting for it would
 the CPU the most rows that each request can have, and a request it does not know may have a full buffer. If a buffer had
 no room in spite of that, `check` would leave it alone and count the case, and a later write-back raises an error.
 
-In float32 and bfloat16, for any rank, with the kernel below. See docs/spec-dec.md.
+The kernel below takes float32 and bfloat16 and any rank. With `LOWRANK_QWEN_CUDA=decode,fold` the kernels in `cuda/`
+take bfloat16 and int8; int8 needs them. See docs/spec-dec.md.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import triton
 import triton.language as tl
 
 from lowrank_qwen import uneven
+from lowrank_qwen.sglang_adaptive import cuda
 from lowrank_qwen.sglang_adaptive.delayed import APPEND_WARPS, CHUNK, EMPTY, DelayedStore
 from lowrank_qwen.sglang_adaptive.kernels import DENSE_ROWS
 from lowrank_qwen.sglang_baselines.kernels import _matmul
@@ -43,9 +45,7 @@ def _through_rows(x, right, left):
 
 @triton.jit
 def _check_kernel(
-    queries,
-    keys,
-    values,
+    mixed,
     a,
     b,
     A_log,
@@ -94,11 +94,12 @@ def _check_kernel(
     if filled + TOKENS > PERIOD:  # padding, or no room
         tl.store(p_out, tl.zeros([TOKENS, ROWS], dtype=out.dtype.element_ty))
     else:
-        i_key_head = i_head // (HEADS // KEY_HEADS)
-        first = (i_token * KEY_HEADS + i_key_head) * K
-        query = _load_unit_rows(queries + first, o_t, o_k, KEY_HEADS * K) * scale
-        key = _load_unit_rows(keys + first, o_t, o_k, KEY_HEADS * K)
-        value = tl.load(values + ((i_token + o_t) * HEADS + i_head)[:, None] * V + o_v[None, :]).to(tl.float32)
+        i_key_head, numbers = i_head // (HEADS // KEY_HEADS), 2 * KEY_HEADS * K + HEADS * V
+        p_token = mixed + i_token * numbers  # [queries of all key heads | keys | values of all heads]
+        query = _load_unit_rows(p_token + i_key_head * K, o_t, o_k, numbers) * scale
+        key = _load_unit_rows(p_token + (KEY_HEADS + i_key_head) * K, o_t, o_k, numbers)
+        p_value = p_token + 2 * KEY_HEADS * K + i_head * V
+        value = tl.load(p_value + o_t[:, None] * numbers + o_v[None, :]).to(tl.float32)
         gate = (i_token + o_t) * HEADS + i_head
         x = tl.load(a + gate).to(tl.float32) + tl.load(dt_bias + i_head).to(tl.float32)
         softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
@@ -170,9 +171,14 @@ class GuessingStore(DelayedStore):
 
     def __init__(self, *args, tokens: int, **kwargs):
         super().__init__(*args, **kwargs)
-        assert not self.int8, "the kernel for guessed tokens reads float32 and bfloat16"
         assert tokens in (2, 4, 8) and tokens <= self.period, tokens
         self.tokens = tokens
+        self.cuda = None  # the kernels in plain CUDA, if they are turned on and can read these states
+        if "decode" in cuda.ENABLED:
+            from lowrank_qwen.sglang_adaptive.cuda import check
+
+            self.cuda = check if check.can_read(self) else None
+        assert self.cuda or not self.int8, "guessing on int8 states needs LOWRANK_QWEN_CUDA=decode"
         slots, device = self.pool.shape[1], self.pool.device
         self.filled = torch.zeros(slots, dtype=torch.int32, device=device)  # also read inside CUDA graphs
         self.overflows = torch.zeros(1, dtype=torch.int32, device=device)
@@ -203,16 +209,19 @@ class GuessingStore(DelayedStore):
         if len(self.most_rows) > 4 * len(self.filled):  # most of them have ended; one that has not is then unknown
             self.most_rows = {request: self.most_rows[request] for request in requests}
 
-    def check(self, layer, queries, keys, values, a, b, A_log, dt_bias, slots, out):
+    def check(self, layer, mixed, a, b, A_log, dt_bias, slots, out):
         requests, heads, value_dim = len(slots), self.heads, self.value_dim
         assert out.shape == (requests * self.tokens, heads, value_dim), (out.shape, requests)
-        assert queries.shape == keys.shape == (len(out), self.key_heads, self.key_dim) and values.shape == out.shape
-        assert a.shape == b.shape == out.shape[:2]
-        inputs = [x.contiguous() for x in (queries, keys, values, a, b)]
-        for dense, members, first_rows, ranks in self.append_groups[layer]:
+        assert mixed.shape == (len(out), 2 * self.key_heads * self.key_dim + heads * value_dim)
+        assert a.shape == b.shape == out.shape[:2] and all(x.is_contiguous() for x in (mixed, a, b))
+        groups = self.append_groups[layer]
+        if self.cuda:
+            groups = self.cuda.check(self, layer, mixed, a, b, A_log, dt_bias, slots, out)
+            assert not (groups and self.int8), groups
+        for dense, members, first_rows, ranks in groups:
             rows = DENSE_ROWS if dense else value_dim
             _check_kernel[(requests * len(members) * (value_dim // rows),)](
-                *(*inputs, A_log, dt_bias, out, self.pool, self.totals[layer], slots, self.filled, self.overflows),
+                *(mixed, a, b, A_log, dt_bias, out, self.pool, self.totals[layer], slots, self.filled, self.overflows),
                 *(members, first_rows, ranks, self.key_dim**-0.5, self.slot_rows, self.layer_buffers[layer]),
                 MEMBERS=len(members),
                 KEY_HEADS=self.key_heads,
@@ -227,8 +236,11 @@ class GuessingStore(DelayedStore):
                 num_warps=APPEND_WARPS,
             )
 
-    def accept(self, slots, accepted):
-        self.filled.index_add_(0, slots.long(), accepted.to(torch.int32))
+    def accept(self, slots, last):
+        if self.cuda:
+            self.cuda.accept(self, slots, last)
+        else:
+            self.filled.index_add_(0, slots.long(), last.int() + 1)
         self.awaits_accept = False
 
     def decode(self, *args):
@@ -248,5 +260,13 @@ class GuessingStore(DelayedStore):
         if self.overflows_seen.item():
             raise RuntimeError("a buffer had no room for the guessed tokens")
         self.overflows_seen.copy_(self.overflows, non_blocking=True)
-        self._forget_guesses(slots)
-        super().fold(slots)
+        self.write_back(slots)
+
+    def write_back(self, slots):
+        """Afterwards the buffers count as empty. Nobody reads `totals` from `filled` on, so there is no need to reset it."""
+        if self.cuda:
+            self.cuda.close(self, slots)
+        else:
+            self._forget_guesses(slots)
+            self.filled[slots.long()] = 0
+        super().write_back(slots)

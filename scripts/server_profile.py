@@ -17,6 +17,7 @@ import gzip
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 import urllib.request
@@ -27,10 +28,10 @@ from throughput import SGLang, decode, prompts, text_statistics
 GROUPS = [  # the first match counts
     (
         "state: write back",
-        r"^(low_rank|dense)_(bf16|int8)$|_fold_kernel|_fold_dense|_rebase_|_small_svd|_local_svd|flush|replay.*(write|commit|fold|materiali)",
+        r"^(low_rank|rank_16|dense)_(bf16|int8)$|^close$|_fold_kernel|_fold_dense|_rebase_|_small_svd|_local_svd|flush|replay.*(write|commit|fold|materiali)",
     ),
-    ("state: undo wrong guesses", r"_recon_kernel|_fused_mamba_state_scatter|_fused_conv_window_scatter|spec_fold|compact_commit|exact_fold"),
-    ("state: check guesses", r"fused_sigmoid_gating|^verify|spec_circular|_check_kernel"),
+    ("state: undo wrong guesses", r"^accept$|_recon_kernel|_fused_mamba_state_scatter|_fused_conv_window_scatter|spec_fold|compact_commit|exact_fold"),
+    ("state: check guesses", r"fused_sigmoid_gating|^check$|spec_circular|_check_kernel"),
     ("state: read and append", r"^decode$|_append|gated_delta|gdn|step_kernel|rebasis|kstep|replayssm|uneven|_low_rank"),
     ("attention", r"flash|attn|attention|sdpa|scaled_dot|kv_?cache"),
     ("copies", r"^Memcpy|^Memset|copy|fill"),
@@ -41,11 +42,11 @@ def group(name: str) -> str:
     return next((label for label, pattern in GROUPS if re.search(pattern, name, re.IGNORECASE)), "other")
 
 
-async def record(url: str, batch: list[list[int]], folder: str, steps: int, wait: float, new_tokens: int) -> list:
+async def record(url: str, batch: list[list[int]], folder: str, steps: int, wait: float, new_tokens: int, cpu: bool) -> list:
     """Records `steps` steps, `wait` seconds after sending the prompts. Returns the answers."""
     decoding = asyncio.create_task(decode(url, SGLang, batch, new_tokens))
     await asyncio.sleep(wait)
-    body = json.dumps({"output_dir": folder, "num_steps": steps, "activities": ["GPU"]}).encode()
+    body = json.dumps({"output_dir": folder, "num_steps": steps, "activities": ["GPU", "CPU"][: 1 + cpu]}).encode()
     request = urllib.request.Request(
         f"{url}/start_profile",
         body,
@@ -56,7 +57,7 @@ async def record(url: str, batch: list[list[int]], folder: str, steps: int, wait
     return (await decoding)[1]
 
 
-def recorded_kernels(folder: str) -> list[dict]:
+def recorded_kernels(folder: str, keep: Path | None = None) -> list[dict]:
     for _ in range(90):  # the trace is written in the background
         time.sleep(1)
         try:
@@ -65,6 +66,9 @@ def recorded_kernels(folder: str) -> list[dict]:
             break
         except (ValueError, EOFError):  # not there, or not complete
             continue
+    if keep:
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(trace, keep)
     events = [e for e in events if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset") and "dur" in e]
     return sorted(events, key=lambda e: e["ts"])
 
@@ -101,6 +105,7 @@ def main() -> None:
     parser.add_argument("--text", default="gsm8k", help="what the prompts are made of, see scripts/throughput.py")
     parser.add_argument("--steps", type=int, default=32, help="a multiple of every write-back period")
     parser.add_argument("--new-tokens", type=int, default=800)
+    parser.add_argument("--cpu", action="store_true", help="record the CPU too and keep the trace; slows the server down")
     parser.add_argument("--out-dir", default="results")
     args = parser.parse_args()
 
@@ -112,8 +117,9 @@ def main() -> None:
         # All requests are decoding once the last one has its second group of tokens.
         wait = max(answer.events[1][0] for answer in answers) - started + 0.3
         with tempfile.TemporaryDirectory() as folder:
-            answers = asyncio.run(record(url, batch, folder, args.steps, wait, args.new_tokens))
-            events = recorded_kernels(folder)
+            answers = asyncio.run(record(url, batch, folder, args.steps, wait, args.new_tokens, args.cpu))
+            keep = Path(args.out_dir) / "server-profile" / f"{args.label}-{point}.trace.json.gz"
+            events = recorded_kernels(folder, keep if args.cpu else None)
         name = args.label if len(args.points) == 1 else f"{args.label}-{point}"
         tokens_per_check = text_statistics(answers, args.new_tokens)["tokens_per_check"]
         report(name, events, args.steps, tokens_per_check, Path(args.out_dir) / "server-profile" / f"{name}.json")
