@@ -29,6 +29,7 @@ import triton
 import triton.language as tl
 
 from lowrank_qwen import adaptive, uneven
+from lowrank_qwen.sglang_adaptive import cuda
 from lowrank_qwen.sglang_adaptive.kernels import DENSE_ROWS, _load_token, _round_randomly, gram_schmidt
 from lowrank_qwen.sglang_baselines.kernels import _inverse_cholesky, _matmul
 from lowrank_qwen.sglang_states import StateStore
@@ -597,6 +598,10 @@ class DelayedStore(StateStore):
             self.fold(slots)
 
     def decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out):
+        if "decode" in cuda.ENABLED:
+            from lowrank_qwen.sglang_adaptive.cuda.decode import decode
+
+            return decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out)
         requests, heads, value_dim = out.shape
         assert mixed.is_contiguous() and a.is_contiguous() and b.is_contiguous()
         for dense, members, first_rows, ranks in self.append_groups[layer]:
@@ -622,6 +627,11 @@ class DelayedStore(StateStore):
 
     def fold(self, slots: torch.Tensor) -> None:
         """Fold the buffers of the requests in `slots` into their states, in all layers."""
+        if "fold" in cuda.ENABLED:
+            from lowrank_qwen.sglang_adaptive.cuda.fold import fold
+
+            fold(self, slots)
+            return self.reset(slots)
         for size, *table in self.fold_groups:
             sizes = dict(HEADS=self.heads, K=self.key_dim, V=self.value_dim, PERIOD=self.period)
             sizes |= dict(BF16=self.pool.dtype == torch.bfloat16, INT8=self.int8, INT8_ROW=INT8_ROW)
