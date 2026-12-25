@@ -24,8 +24,9 @@ struct Pool {
 template <int P>
 struct Weights {
     float stored, token;
-    FN Weights(const float* totals, int n) {
-        const float total = n >= 0 && n < P ? totals[n] : INFINITY;
+    FN static float read(const float* totals, int n) { return n >= 0 && n < P ? totals[n] : INFINITY; }
+    FN Weights(const float* totals, int n) : Weights(read(totals, n)) {}
+    FN explicit Weights(float total) {
         // Totals only fall from 0, and as unsigned integers the most negative number is the largest.
         const u32 lowest = __reduce_max_sync(ALL, bits(total));
         const float last = lowest >> 31 ? real(lowest) : 0.f;
@@ -199,13 +200,23 @@ FN void fold_low_rank_int8(const Pool& pool) {
     char* strongest = pool.rows + (pool.strongest_rows[member] + base) * INT8_ROW;
     auto row = [&](int n) { return n < R || n >= R + P ? first + (n < R ? n : 0) * INT8_ROW : buffer + (n - R) * INT8_ROW; };
 
+    // All reads first, so that they wait for memory together. For the overlaps, a thread has 16 columns of every 64.
+    constexpr int HALVES = R + P > 8 ? 2 : 1;
+    const int side = t >> 4, me = t & 15, n = (t + R) & 15;
+    const float total = Weights<P>::read(pool.totals + (pool.states[member] + (int64_t)slot * pool.heads) * P, me);
+    const uint2 pairs = *(const uint2*)(row(n) + 2 * DIM + 8 * side);
+    const uint4 numbers = *(const uint4*)((side ? strongest : first) + 16 * me);
+    u32 raw[2][2][2][4] = {};
+    UNROLL for (int s = 0; s < HALVES; s++) {
+        const char* from = row(g + 8 * s) + 16 * l;
+        UNROLL for (int side = 0; side < 2; side++)
+            UNROLL for (int h = 0; h < 2; h++) load(raw[side][s][h], from + side * DIM + 64 * h);
+    }
+
     float unit;
     {
-        const int side = t >> 4, me = t & 15, n = (t + R) & 15;
-        const Weights<P> weights(pool.totals + (pool.states[member] + (int64_t)slot * pool.heads) * P, me);
+        const Weights<P> weights(total);
         const float weight = n == 0 ? 0.f : n < R ? weights.stored : n < R + P ? weights.token : 0.f;
-        const uint2 pairs = *(const uint2*)(row(n) + 2 * DIM + 8 * side);
-        const uint4 numbers = *(const uint4*)((side ? strongest : first) + 16 * me);
         const bool here = weight > 0;
         const float s[4] = {here ? real(pairs.x << 16) : 0.f, here ? real(pairs.x & 0xffff0000) : 0.f,
                             here ? real(pairs.y << 16) : 0.f, here ? real(pairs.y & 0xffff0000) : 0.f};
@@ -232,17 +243,9 @@ FN void fold_low_rank_int8(const Pool& pool) {
         __syncwarp();
     }
 
-    // The overlaps of the rows. A thread has 16 columns of every 64.
     const Unpack unpack;
-    constexpr int HALVES = R + P > 8 ? 2 : 1;
     Gram G[2] = {};
     {
-        u32 raw[2][2][2][4] = {};
-        UNROLL for (int s = 0; s < HALVES; s++) {
-            const char* from = row(g + 8 * s) + 16 * l;
-            UNROLL for (int side = 0; side < 2; side++)
-                UNROLL for (int h = 0; h < 2; h++) load(raw[side][s][h], from + side * DIM + 64 * h);
-        }
         UNROLL for (int side = 0; side < 2; side++) {
             u32 x[2][16] = {};
             UNROLL for (int s = 0; s < HALVES; s++)
@@ -269,7 +272,6 @@ FN void fold_low_rank_int8(const Pool& pool) {
     // The new rows, 2 l and 2 l + 1 in the lower and upper half of a register. A thread has 16 columns of each side.
     const int old[2] = {2 * l, 2 * l + 8};
     const u32 pick_low = l == 0 ? 0x7610 : 0x7654, pick_high = l == 0 ? 0x7632 : 0x7654;  // the first row is not in int8
-    u32 raw[2][2][2][4] = {};
     UNROLL for (int n = 0; n < HALVES; n++)
         UNROLL for (int i = 0; i < 2; i++) {
             const char* from = row(old[n] + i) + 16 * g;
@@ -342,15 +344,14 @@ FN void fold_low_rank_int8(const Pool& pool) {
         load(pairs, (const char*)sm.scales[t]), store(first + t * INT8_ROW + 2 * DIM, pairs);
     }
     // The first new row.
-    const int side = t >> 4, me = t & 15;
     const float in_unit = side ? 1.f : unit;
-    u32 x[4], pairs[4];
+    u32 x[4], made[4];
     load(x, (const char*)&sm.top[side][4 * me]);
     UNROLL for (int k = 0; k < 4; k += 2) {
-        pairs[k] = round_pair(low_f16(x[k]) * in_unit, low_f16(x[k + 1]) * in_unit, random.next());
-        pairs[k + 1] = round_pair(high_f16(x[k]) * in_unit, high_f16(x[k + 1]) * in_unit, random.next());
+        made[k] = round_pair(low_f16(x[k]) * in_unit, low_f16(x[k + 1]) * in_unit, random.next());
+        made[k + 1] = round_pair(high_f16(x[k]) * in_unit, high_f16(x[k + 1]) * in_unit, random.next());
     }
-    store((side ? strongest : first) + 16 * me, pairs);
+    store((side ? strongest : first) + 16 * me, made);
 }
 
 // A dense state in int8, 32 of its 128 lines per block, in f16. Two lines share a row of the pool.
@@ -366,41 +367,45 @@ FN void fold_dense_int8(const Pool& pool) {
     const int64_t base = (int64_t)slot * pool.slot_rows;
     char* first = pool.rows + (pool.first_rows[member] + base) * INT8_ROW;
     const char* buffer = pool.rows + (pool.buffer_rows[member] + base) * INT8_ROW;
-    const Weights<P> weights(pool.totals + (pool.states[member] + (int64_t)slot * pool.heads) * P, t);
 
-    // This thread has lines g + 8 i of the block, and of every 64 columns those from 16 l on.
+    // All reads first, so that they wait for memory together. This thread has lines g + 8 i of the block, and of every
+    // 64 columns those from 16 l on.
+    const float total = Weights<P>::read(pool.totals + (pool.states[member] + (int64_t)slot * pool.heads) * P, t);
     char *line[4], *line_scales[4];
     uint2 old_scales[4];
     u32 state[4][2][4];
     UNROLL for (int i = 0; i < 4; i++) {
         const int at = lines + g + 8 * i;
         char* row = first + (at >> 1) * INT8_ROW;
-#ifdef ALIGN
-        row = (char*)((uint64_t)row & ~(uint64_t)(ALIGN - 1));
-#endif
         line[i] = row + (at & 1) * DIM + 16 * l, line_scales[i] = row + 2 * DIM + (at & 1) * 8;
         old_scales[i] = *(const uint2*)line_scales[i];
         UNROLL for (int h = 0; h < 2; h++) load(state[i][h], line[i] + 64 * h);
     }
-
     // Tokens 2 l and 2 l + 1: `left` at these lines, and `right` in 16 columns of every 64.
     int left[2][4];
-    u32 right[2][2][4];
+    u32 right[2][2][4], left_scales[2];
+    uint2 right_scales[2];
+    UNROLL for (int n = 0; n < 2; n++) {
+        const char* from = buffer + (2 * l + n < P ? 2 * l + n : 0) * INT8_ROW;
+        right_scales[n] = *(const uint2*)(from + 2 * DIM + 8);
+        left_scales[n] = (u32) * (const u16*)(from + 2 * DIM + 2 * blockIdx.BX) << 16;
+        UNROLL for (int i = 0; i < 4; i++) left[n][i] = *(const signed char*)(from + lines + g + 8 * i);
+        UNROLL for (int h = 0; h < 2; h++) load(right[n][h], from + DIM + 64 * h + 16 * (g >> 1));
+    }
+
+    const Weights<P> weights(total);
     float left_scale[2], right_scale[2][2];
     const u32 upper_group = g & 4 ? 0x3244 : 0x1044;  // picks the scale of the upper 32 columns of 64, or the lower
     UNROLL for (int n = 0; n < 2; n++) {
         const int token = 2 * l + n;
         const float weight = token < P ? __shfl_sync(ALL, weights.token, token) : 0.f;
-        const char* from = buffer + (token < P ? token : 0) * INT8_ROW;
         // `right` in units of a power of two above its largest scale, which goes to `left`.
-        const uint2 s = *(const uint2*)(from + 2 * DIM + 8);
+        const uint2 s = right_scales[n];
         const float r = larger(real(s.x << 16), real(s.x & 0xffff0000), real(s.y << 16), real(s.y & 0xffff0000));
         const float inverse = weight > 0 ? inverse_power_above(fmaxf(r, 1e-30f)) : 0.f;
-        left_scale[n] = weight > 0 ? real((u32) * (const u16*)(from + 2 * DIM + 2 * blockIdx.BX) << 16) * weight * reciprocal(inverse) : 0.f;
+        left_scale[n] = weight > 0 ? real(left_scales[n]) * weight * reciprocal(inverse) : 0.f;
         right_scale[n][0] = real(bytes(s.x, 0, upper_group)) * inverse * (LARGEST_FACTOR / BYTE);
         right_scale[n][1] = real(bytes(s.y, 0, upper_group)) * inverse * (LARGEST_FACTOR / BYTE);
-        UNROLL for (int i = 0; i < 4; i++) left[n][i] = *(const signed char*)(from + lines + g + 8 * i);
-        UNROLL for (int h = 0; h < 2; h++) load(right[n][h], from + DIM + 64 * h + 16 * (g >> 1));
     }
 
     // Everything in units in which no term is above 1 / 4.
