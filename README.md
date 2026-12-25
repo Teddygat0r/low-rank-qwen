@@ -936,7 +936,7 @@ uneven ranks answered each problem twice, the others once; "/" separates the two
 - **No guessing ahead** (speculative decoding, several tokens per step). Where it can be used it is mostly the larger gain:
   dense SGLang with 3 guesses from the model's extra head (MTP) is 1.07x as fast as ours at 128 requests with 128
   prompt tokens and up to 2.5x with 64k; ours wins only at 256 requests with short prompts (1.14x). Tables: README of commit
-  `58057b1`.
+  `58057b1`. A design for guessing with our states, with a tested kernel and estimates: [docs/spec-dec.md](docs/spec-dec.md).
 - Tested on math problems and code lookups: up to 14,000 tokens of context, and up to 81,920 on HMMT.
   Programming was tested on the 9B only. Long documents and other languages are untested.
 - The compressed model is close to dense but not the same: see the KL divergence above, and
