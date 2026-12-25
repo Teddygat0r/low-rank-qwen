@@ -86,7 +86,7 @@ def test_configuration_names():
 
 
 def test_dense_step_is_the_model_rule():
-    from transformers.models.qwen3_5.modeling_qwen3_5 import torch_recurrent_gated_delta_rule
+    from lowrank_qwen.hf_reference import torch_recurrent_gated_delta_rule
 
     generator = torch.Generator().manual_seed(0)
     tokens, heads = 9, 3

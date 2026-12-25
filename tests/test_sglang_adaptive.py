@@ -47,8 +47,8 @@ def plugin():
     ],
 )
 def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule, dtype, rank):
-    from sglang.srt.layers.attention.fla.fused_gdn_gating import fused_gdn_gating
-    from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm, torch_chunk_gated_delta_rule
+    from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
+    from lowrank_qwen.hf_reference import l2norm, torch_chunk_gated_delta_rule
 
     generator = torch.Generator().manual_seed(1)
     prompt_tokens = sum(LENGTHS)

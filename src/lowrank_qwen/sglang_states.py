@@ -22,9 +22,9 @@ import logging
 from collections.abc import Callable
 
 import torch
-from sglang.srt.layers.attention.fla.chunk import chunk_gated_delta_rule
-from sglang.srt.layers.attention.fla.fused_recurrent import fused_recurrent_gated_delta_rule_packed_decode
-from sglang.srt.layers.attention.linear import gdn_backend
+from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+from sglang.kernels.ops.attention.fla.fused_recurrent import fused_recurrent_gated_delta_rule_packed_decode
+from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -185,22 +185,20 @@ def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], St
     `config` is the text model's configuration (`linear_num_key_heads` and so on).
     """
 
-    class Dispatcher(gdn_backend.GDNKernelDispatcher):
-        def __init__(self, decode_backend, prefill_backend):
-            super().__init__(decode_backend, prefill_backend)
-            self.decode_kernel = self.extend_kernel = self.verify_kernel = StoreGDNKernel()
-            self.supports_packed_decode = True
-
-    backend = gdn_backend.GDNAttnBackend
+    backend = GDNAttnBackend
     init, decode_layer, extend_layer = backend.__init__, backend.forward_decode, backend.forward_extend
-    forward, alloc = ModelRunner._forward_raw, MambaPool.alloc
+    forward, clear_slots = ModelRunner._forward_raw, MambaPool.clear_slots
 
     @functools.wraps(init)
     def backend_init(self, model_runner):
         init(self, model_runner)
-        mamba_pool = self.req_to_token_pool.mamba_pool
-        store = make_store(mamba_pool.mamba_cache.temporal, model_runner.model_config.hf_text_config)
-        self.kernel_dispatcher.decode_kernel.store = mamba_pool.state_store = model_runner.state_store = store
+        store = make_store(self.state_pool.mamba_cache.temporal, model_runner.model_config.hf_text_config)
+        # Other kinds of pool clear their slots with a method of their own, which would skip `store.reset`.
+        assert type(self.state_pool) is MambaPool, type(self.state_pool)
+        self.state_pool.state_store = model_runner.state_store = store
+        kernels, kernel = self.kernel_dispatcher, StoreGDNKernel()
+        kernels.decode_kernel = kernels.extend_kernel = kernels.verify_kernel = kernels.tree_verify_kernel = kernel
+        kernels.supports_packed_decode, kernel.store = True, store
         # SGLang only warns when an external model package fails to import and then serves the
         # stock model, so the launch script looks for this line before benchmarking.
         logger.info("Gated DeltaNet state format active: %s", name)
@@ -231,13 +229,13 @@ def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], St
         self.state_store.after_decode(self.req_to_token_pool.get_mamba_indices(forward_batch.req_pool_indices))
         return output
 
-    @functools.wraps(alloc)
-    def alloc_and_reset(self, need_size):
-        slots = alloc(self, need_size)
-        if slots is not None and hasattr(self, "state_store"):
+    @functools.wraps(clear_slots)
+    def clear_and_reset(self, slots):
+        clear_slots(self, slots)
+        if hasattr(self, "state_store"):  # not while SGLang sets itself up
             self.state_store.reset(slots)
-        return slots
 
-    gdn_backend.GDNKernelDispatcher = Dispatcher
+    # `PromptStates` works on groups of layers, which cannot be recorded into SGLang's CUDA graphs for prompts.
+    backend._prefill_graph_extend_supported = lambda self: False
     backend.__init__, backend.forward_decode, backend.forward_extend = backend_init, forward_decode, forward_extend
-    ModelRunner._forward_raw, MambaPool.alloc = forward_raw, alloc_and_reset
+    ModelRunner._forward_raw, MambaPool.clear_slots = forward_raw, clear_and_reset

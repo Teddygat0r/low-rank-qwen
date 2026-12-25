@@ -6,17 +6,21 @@ recurrent states and keys that `subspace.build_basis` needs. Ground truth: `set_
 keep its recurrent state low-rank, which is what the SGLang plug-ins (`sglang_ext`,
 `sglang_adaptive`) are checked against.
 
-All of it works by swapping the two gated-delta-rule kernels that each `Qwen3_5GatedDeltaNet`
-layer holds as attributes, so no model code is copied.
+All of it works by giving each `Qwen3_5GatedDeltaNet` layer its own two gated-delta-rule kernels, as the
+attributes `chunk_gated_delta_rule` and `recurrent_gated_delta_rule`, so no model code is copied.
+Importing this module makes the layers use them (`_use_own_rules`).
 """
 
 from __future__ import annotations
 
+import functools
 import itertools
 import re
 
 import torch
 from transformers import AutoTokenizer
+from transformers.cache_utils import LinearAttentionLayer
+from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5ForCausalLM,
     Qwen3_5GatedDeltaNet,
@@ -30,6 +34,50 @@ from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.subspace import Basis, StateStats
 
 MODEL_NAME = "Qwen/Qwen3.5-4B"
+
+
+def _use_own_rules() -> None:
+    """Make every Gated DeltaNet layer call the rules it holds as attributes, if it holds any.
+
+    transformers calls both rules by their names in the model's module, the same for all layers. It also
+    copies each new state into the cache as one tensor, while our factors are lists of several.
+    """
+    running: list[Qwen3_5GatedDeltaNet] = []  # the layer whose forward pass is going on
+    forward, update = Qwen3_5GatedDeltaNet.forward, LinearAttentionLayer.update_recurrent_state
+
+    @functools.wraps(forward)
+    def layer_forward(self, *args, **kwargs):
+        running.append(self)
+        try:
+            return forward(self, *args, **kwargs)
+        finally:
+            running.pop()
+
+    def dispatching(name, stock):
+        @functools.wraps(stock)
+        def rule(query, key, value, *, cu_seqlens=None, use_cache=None, **kwargs):
+            assert cu_seqlens is None, "packed sequences are not supported"
+            own = getattr(running[-1], name, stock) if running else stock
+            return own(query, key, value, **kwargs)
+
+        return rule
+
+    @functools.wraps(update)
+    def update_recurrent_state(self, state, state_idx=0, **kwargs):
+        if isinstance(state, torch.Tensor):
+            return update(self, state, state_idx, **kwargs)
+        self.recurrent_states[state_idx] = state
+        return state
+
+    Qwen3_5GatedDeltaNet.forward = layer_forward
+    LinearAttentionLayer.update_recurrent_state = update_recurrent_state
+    modeling_qwen3_5.torch_chunk_gated_delta_rule = dispatching("chunk_gated_delta_rule", torch_chunk_gated_delta_rule)
+    modeling_qwen3_5.torch_recurrent_gated_delta_rule = dispatching(
+        "recurrent_gated_delta_rule", torch_recurrent_gated_delta_rule
+    )
+
+
+_use_own_rules()
 
 
 def load_model(name: str = MODEL_NAME, device: str = "cuda"):
@@ -156,11 +204,12 @@ def compress_cached_states(model: torch.nn.Module, cache, config: AdaptiveState)
     dense states, and only the result is compressed.
     """
     for layer_id, columns in zip(linear_attention_layers(model), _columns(model, config)):
-        state = cache.recurrent_states[layer_id].float().mT  # cached as [key, value]
+        states = cache.layers[layer_id].recurrent_states  # a dictionary; Gated DeltaNet uses entry 0
+        state = states[0].float().mT  # cached as [key, value]
         if columns is None:
-            cache.recurrent_states[layer_id] = [adaptive.factor(state, config.rank)]
+            states[0] = [adaptive.factor(state, config.rank)]
         else:
-            cache.recurrent_states[layer_id] = [
+            states[0] = [
                 (state[:, g.heads],) if g.dense else adaptive.factor(state[:, g.heads], g.columns)
                 for g in uneven.groups(columns)
             ]
