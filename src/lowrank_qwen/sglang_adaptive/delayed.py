@@ -635,23 +635,28 @@ class DelayedStore(StateStore):
             from lowrank_qwen.sglang_adaptive.cuda.fold import fold
 
             fold(self, slots)
-            return self.reset(slots)
-        for size, *table in self.fold_groups:
-            sizes = dict(HEADS=self.heads, K=self.key_dim, V=self.value_dim, PERIOD=self.period)
-            sizes |= dict(BF16=self.pool.dtype == torch.bfloat16, INT8=self.int8, INT8_ROW=INT8_ROW)
-            inputs = (self.pool, self.totals, slots, *table, len(slots), self.slot_rows)
-            programs = len(table[0]) * len(slots)
-            if size == uneven.DENSE:
-                programs *= self.value_dim // DENSE_ROWS
-                rows = max(self.period, 8)  # the least that Triton multiplies
-                _fold_dense_kernel[(programs,)](*inputs, **sizes, N=rows, ROWS=DENSE_ROWS, num_warps=1)
-            else:
-                rebase = self.rule == "fastrebase"
-                rows = 1 << (size + self.period - 1).bit_length()
-                kept = 1 << (max(size, 8 if rebase else 4) - 1).bit_length()
-                sizes |= dict(R=size, N=rows, KEPT=kept, STRIP=8, OUT=32 if rows <= 16 else 16, REBASE=rebase)
-                _fold_kernel[(programs,)](*inputs, **sizes, num_warps=FOLD_WARPS.get(rows, 1))
+        else:
+            for group in self.fold_groups:
+                self.fold_group(group, slots)
         self.reset(slots)
+
+    def fold_group(self, group, slots: torch.Tensor) -> None:
+        """Fold the states of one size, a member of `fold_groups`."""
+        size, *table = group
+        sizes = dict(HEADS=self.heads, K=self.key_dim, V=self.value_dim, PERIOD=self.period)
+        sizes |= dict(BF16=self.pool.dtype == torch.bfloat16, INT8=self.int8, INT8_ROW=INT8_ROW)
+        inputs = (self.pool, self.totals, slots, *table, len(slots), self.slot_rows)
+        programs = len(table[0]) * len(slots)
+        if size == uneven.DENSE:
+            programs *= self.value_dim // DENSE_ROWS
+            rows = max(self.period, 8)  # the least that Triton multiplies
+            _fold_dense_kernel[(programs,)](*inputs, **sizes, N=rows, ROWS=DENSE_ROWS, num_warps=1)
+        else:
+            rebase = self.rule == "fastrebase"
+            rows = 1 << (size + self.period - 1).bit_length()
+            kept = 1 << (max(size, 8 if rebase else 4) - 1).bit_length()
+            sizes |= dict(R=size, N=rows, KEPT=kept, STRIP=8, OUT=32 if rows <= 16 else 16, REBASE=rebase)
+            _fold_kernel[(programs,)](*inputs, **sizes, num_warps=FOLD_WARPS.get(rows, 1))
 
     def _rows(self, first_rows: torch.Tensor, count: int, slots: torch.Tensor) -> torch.Tensor:
         """Indices `[states, requests, count]` of rows in `pool` taken as `[rows, value_dim + key_dim]`."""
