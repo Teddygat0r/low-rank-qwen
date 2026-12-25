@@ -97,7 +97,7 @@ def test_costs_of_a_text(tiny_model):
     for prepare in (lambda model: None, save_memory):
         prepare(model)
         torch.manual_seed(0)  # the tokens drawn from the model
-        results.append(costs_of(model, tokens, every=8))
+        results.append(costs_of(model, tokens, every=8, draws=3))
     assert results[0]["count"] == 5  # after token 48 nothing is read
     for name in ("energy", "readout", "output"):
         assert results[0][name].shape == (3, 4, 17) and (results[0][name][..., 0] > 0).all()

@@ -104,10 +104,11 @@ def save_memory(model) -> None:
         layer.forward = functools.partial(checkpoint, layer.forward, use_reentrant=False)
 
 
-def costs_of(model, tokens: torch.Tensor, every: int) -> dict[str, torch.Tensor]:
+def costs_of(model, tokens: torch.Tensor, every: int, draws: int = 1) -> dict[str, torch.Tensor]:
     """The three costs `[layers, heads, 129]` on one text, summed over the measured positions, and their number.
 
-    `size` is what `readout` is relative to.
+    `size` is what `readout` is relative to. `output` is estimated from `draws` random next tokens at every
+    position. Only that part is random, and unlikely tokens with a large effect make it noisy.
     """
     layers = linear_attention_layers(model)
     seen, originals = {}, {i: layer.chunk_gated_delta_rule for i, layer in layers.items()}
@@ -119,7 +120,6 @@ def costs_of(model, tokens: torch.Tensor, every: int) -> dict[str, torch.Tensor]
                 i in seen
             ):  # the backward pass runs the layer again (`save_memory`); only the first output gets a gradient
                 return output, state
-            output.retain_grad()
             seen[i] = [x[0].detach() for x in (query, key, value, g, beta)] + [output]
             return output, state
 
@@ -131,18 +131,24 @@ def costs_of(model, tokens: torch.Tensor, every: int) -> dict[str, torch.Tensor]
         embedded = model.model.embed_tokens(tokens[None]).detach().requires_grad_()
         logits = model(inputs_embeds=embedded, use_cache=False).logits[0].float()
         log_p = logits.log_softmax(-1)
-        drawn = torch.multinomial(log_p.detach().exp(), 1)
-        log_p.gather(-1, drawn).sum().backward()
+        drawn = torch.multinomial(log_p.detach().exp(), draws, replacement=True)
+        outputs = [seen[i][5] for i in layers]
+        read_at = slice(every, len(tokens), every)  # the positions after the measured ones
+        gradients = []  # of every draw: [positions, layers, heads, value]
+        for draw in range(draws):
+            score = log_p.gather(-1, drawn[:, draw, None]).sum()
+            per_layer = torch.autograd.grad(score, outputs, retain_graph=draw < draws - 1)
+            gradients.append(torch.stack([g[0, read_at] for g in per_layer], dim=1).double())
     finally:
         for i, layer in layers.items():
             layer.chunk_gated_delta_rule = originals[i]
-    del logits, log_p, embedded
+    del logits, log_p, embedded, outputs, per_layer, score
+    gradients = torch.stack(gradients)
 
     with torch.no_grad():
         # All layers side by side: [tokens, layers, heads, ...].
         query, key, value, g, beta = (torch.stack([seen[i][n] for i in layers], dim=1).float() for n in range(5))
         output = torch.stack([seen[i][5][0].detach() for i in layers], dim=1).float()
-        gradient = torch.stack([seen[i][5].grad[0] for i in layers], dim=1).float()
         seen.clear()
         query, key, decay = l2norm(query) * query.shape[-1] ** -0.5, l2norm(key), g.exp()
         state = torch.zeros(*value.shape[1:], key.shape[-1], device=value.device)
@@ -158,10 +164,10 @@ def costs_of(model, tokens: torch.Tensor, every: int) -> dict[str, torch.Tensor]
             energy, directions = energy.flip(-1).clamp_min(0), directions.flip(-1)
             # What the next token reads from each direction, and how that moves the model's output.
             read = (directions.mT @ query[t + 1, ..., None].double())[..., 0] * decay[t + 1, ..., None]
-            pull = ((state.double() @ directions).mT @ gradient[t + 1, ..., None].double())[..., 0]
+            pull = ((state.double() @ directions).mT @ gradients[:, count, ..., None])[..., 0]  # [draws, ...]
             total["energy"] += suffix_sums(energy) / energy.sum(-1, keepdim=True).clamp_min(1e-30)
             total["readout"] += suffix_sums(energy * read.square())
-            total["output"] += suffix_sums(pull * read).square() / 2
+            total["output"] += suffix_sums(pull * read).square().mean(0) / 2
             total["size"] += output[t + 1].double().square().sum(-1)
             count += 1
     return total | {"count": count}
@@ -186,11 +192,14 @@ def calibrate(
     count: int = 24,
     length: int = 4096,
     every: int = 64,
+    draws: int = 8,
+    seed: int = 0,
 ) -> Path:
     """Measure the costs of the model at `model_path` (a folder or a Hugging Face name) and return the file they are in.
 
     `texts` should resemble what the model will serve; without them, `default_texts` are used. At most
     `count` pieces of `length` tokens are read, and the states are looked at after every `every` tokens.
+    More `draws` (see `costs_of`) make the result depend less on `seed` and take longer.
     `out` is `artifacts/ranks/<model>.pt` unless given, where `lowrank_qwen.serve` finds it by itself.
     """
     if length <= every:
@@ -203,8 +212,8 @@ def calibrate(
     pieces = own_texts(tokenizer, texts, count, length) if texts else default_texts(tokenizer, count, length)
     results = []
     for n, piece in enumerate(pieces):
-        torch.manual_seed(n)  # for the tokens that `costs_of` draws
-        result = costs_of(model, piece.to(model.device), every)
+        torch.manual_seed(1000 * seed + n)  # for the tokens that `costs_of` draws
+        result = costs_of(model, piece.to(model.device), every, draws)
         results.append({k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in result.items()})
         print(f"text {n + 1} of {len(pieces)} done", flush=True)
     costs = {k: v.float() for k, v in average(results).items()}
