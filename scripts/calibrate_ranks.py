@@ -1,6 +1,6 @@
 """Measure how much each recurrent state loses at every rank, to give states uneven ranks. (needs one GPU)
 
-    for part in 0 1 2 3; do  # side by side, a few minutes each
+    for part in 0 1 2 3; do  # side by side, a few minutes each; the 27B takes 12 seconds per text
         sbatch -p background --time=00:12:00 slurm/python.sbatch scripts/calibrate_ranks.py --part $part/4
     done
     python scripts/calibrate_ranks.py --merge  # when all have ended; needs no GPU
@@ -57,7 +57,7 @@ def suffix_sums(x: torch.Tensor) -> torch.Tensor:
 
 
 def save_memory(model) -> None:
-    """Have the backward pass compute every layer again instead of keeping all its numbers (146 GB for a text on the 27B)."""
+    """Have the backward pass compute every layer again: keeping all numbers would take 146 GB for a text on the 27B."""
     for layer in model.model.layers:
         layer.forward = functools.partial(checkpoint, layer.forward, use_reentrant=False)
 
@@ -70,7 +70,7 @@ def costs_of(model, tokens: torch.Tensor, every: int) -> dict[str, torch.Tensor]
     def recording(i):
         def rule(query, key, value, *, g, beta, **kwargs):
             output, state = originals[i](query, key, value, g=g, beta=beta, **kwargs)
-            if i in seen:  # the backward pass runs the layer again (`save_memory`); only the first output gets a gradient
+            if i in seen:  # run again by the backward pass (`save_memory`); only the first output gets a gradient
                 return output, state
             output.retain_grad()
             seen[i] = [x[0].detach() for x in (query, key, value, g, beta)] + [output]

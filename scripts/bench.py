@@ -12,6 +12,7 @@ second on and its file is called `<label>.part2of3.json`; `--merge` joins the pa
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import time
 from pathlib import Path
@@ -91,6 +92,7 @@ def main() -> None:
     parser.add_argument("--label", required=True, help="name of the served configuration")
     parser.add_argument("--out-dir", default="results")
     parser.add_argument("--part", default="1/1", help="I/N: only every Nth problem, from the Ith on")
+    parser.add_argument("--max-tokens", type=int, help="cut answers off here instead of at the benchmark's own limit")
     parser.add_argument("--merge", action="store_true", help="join the parts that were run before")
     args = parser.parse_args()
     if not args.merge and args.port is None:
@@ -101,11 +103,13 @@ def main() -> None:
     for spec in args.benchmarks:
         name, limit = spec.split(":")
         benchmark, folder = BENCHMARKS[name](int(limit)), Path(args.out_dir) / name
+        if args.max_tokens:
+            benchmark = dataclasses.replace(benchmark, max_tokens=args.max_tokens)
         if args.merge:
             graded = merge(folder, args.label, [p.id for p in benchmark.problems])
         else:
             graded = asyncio.run(run(url, benchmark, slice(part - 1, None, parts)))
-        result = {"benchmark": name, "label": args.label, **graded}
+        result = {"benchmark": name, "label": args.label, "max_tokens": benchmark.max_tokens, **graded}
         path = folder / (args.label + (f".part{part}of{parts}" if parts > 1 else "") + ".json")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(result, indent=1))
