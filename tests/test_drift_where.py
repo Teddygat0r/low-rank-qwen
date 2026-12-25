@@ -11,7 +11,7 @@ import cut_lab  # noqa: E402
 import drift_where  # noqa: E402
 
 from lowrank_qwen import uneven  # noqa: E402
-from lowrank_qwen.sglang_adaptive.delayed import DelayedStore  # noqa: E402
+from lowrank_qwen.sglang_adaptive.delayed import DelayedStore, pack_int8, unpack_int8  # noqa: E402
 
 COLUMNS, REQUESTS, PERIOD, ALL = torch.tensor([[4, 8, 16, uneven.DENSE]]), 3, 8, slice(0, 1)
 
@@ -73,6 +73,15 @@ def test_a_scaled_fold_is_the_best_weighted_cut(int8):
             off = (found[:, head] - wanted).norm() / wanted.norm()
             assert off < (0.03 if int8 else 1e-4), (size, off)
             assert not int8 or off > 1e-4  # it did round
+
+
+def test_round_int8_is_what_the_pool_does():
+    x = torch.randn(7, 3, 256) * torch.logspace(-3, 2, 7)[:, None, None]
+    x[2, 1] = 0
+    torch.manual_seed(0)
+    found = drift_where.round_int8(x)
+    torch.manual_seed(0)
+    torch.testing.assert_close(found, unpack_int8(pack_int8(x)), atol=0, rtol=0)
 
 
 def test_strongest_first():
