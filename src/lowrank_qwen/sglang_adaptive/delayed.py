@@ -23,6 +23,8 @@ several may work on one state.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -33,6 +35,43 @@ from lowrank_qwen.sglang_baselines.kernels import _inverse_cholesky, _matmul
 from lowrank_qwen.sglang_states import StateStore
 
 EMPTY = float("inf")  # in `totals`
+# Experiment: round these parts to int8 (`stored` directions, `dense` states, `buffer`), but still keep them in bfloat16.
+INT8_ENV = "LOWRANK_QWEN_INT8"
+SHARED = 32  # numbers that share a scale
+
+
+def round_int8(x: torch.Tensor) -> torch.Tensor:
+    """`x` as it reads back from int8 with one scale per `SHARED` numbers, rounded at random but right on average."""
+    groups = x.unflatten(-1, (-1, SHARED))
+    scale = groups.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 127
+    return ((groups / scale + torch.rand_like(groups)).floor() * scale).flatten(-2)
+
+
+@triton.jit
+def _round_int8(x, seed, ROWS: tl.constexpr, COLUMNS: tl.constexpr, SHARED: tl.constexpr):
+    """`round_int8` for `[ROWS, COLUMNS]`."""
+    groups = tl.reshape(x, [ROWS * COLUMNS // SHARED, SHARED])
+    scale = tl.maximum(tl.max(tl.abs(groups), axis=1), 1e-30)[:, None] / 127.0
+    noise = (((groups.to(tl.int32, bitcast=True) ^ seed) * -1640531535) >> 8) & 0xFFFF
+    return tl.reshape(tl.floor(groups / scale + noise.to(tl.float32) / 65536.0) * scale, [ROWS, COLUMNS])
+
+
+@triton.jit
+def _strongest_first(to_left, to_right, left_gram, KEPT: tl.constexpr):
+    """Reflect the kept rows so that the first one holds the strongest direction. `right` must be a basis."""
+    o_r = tl.arange(0, KEPT)
+    gram = _matmul(_matmul(to_left, left_gram), tl.trans(to_left))
+    energy = tl.sum(tl.where(o_r[:, None] == o_r[None, :], gram, 0.0), axis=1)
+    strongest = (o_r == tl.argmax(energy, axis=0)).to(tl.float32)
+    for _ in range(4):
+        strongest = tl.sum(gram * strongest[None, :], axis=1)
+        strongest *= 1.0 / tl.sqrt(tl.maximum(tl.sum(strongest * strongest, axis=0), 1e-30))
+    at_first = tl.sum(tl.where(o_r == 0, strongest, 0.0), axis=0)
+    normal = strongest + tl.where(o_r == 0, tl.where(at_first >= 0, 1.0, -1.0), 0.0)
+    normal *= 1.0 / tl.sqrt(tl.sum(normal * normal, axis=0))
+    to_left -= 2.0 * normal[:, None] * tl.sum(to_left * normal[:, None], axis=0)[None, :]
+    to_right -= 2.0 * normal[:, None] * tl.sum(to_right * normal[:, None], axis=0)[None, :]
+    return to_left, to_right
 
 
 @triton.jit
@@ -62,6 +101,7 @@ def _append_kernel(
     DENSE: tl.constexpr,
     ROWS: tl.constexpr,
     CHUNK: tl.constexpr,
+    INT8: tl.constexpr,
 ):
     """One token: read the state, append `write | key`. For `ROWS` of the `V` value rows of a state per program."""
     i_state, i_rows = tl.program_id(0) // (V // ROWS), tl.program_id(0) % (V // ROWS)
@@ -110,6 +150,9 @@ def _append_kernel(
         output = decay * at_query + write * tl.sum(key * query)
         tl.store(p_out, output.to(out.dtype.element_ty))
         p_row = p_buffer + filled * (V + K)
+        if INT8:
+            write = tl.reshape(_round_int8(tl.reshape(write, [1, ROWS]), 0, 1, ROWS, min(ROWS, 32)), [ROWS])
+            key = tl.reshape(_round_int8(tl.reshape(key, [1, K]), 0, 1, K, 32), [K])
         tl.store(p_row + o_v, write.to(pool.dtype.element_ty))
         if i_rows == 0:
             tl.store(p_row + V + o_k, key.to(pool.dtype.element_ty))
@@ -228,6 +271,7 @@ def _fold_kernel(
     OUT: tl.constexpr,
     BF16: tl.constexpr,
     REBASE: tl.constexpr,
+    INT8: tl.constexpr,
 ):
     """Cut `R + PERIOD` rows back to `R`.
 
@@ -269,6 +313,8 @@ def _fold_kernel(
         to_left, to_right = _turn_towards_new(left_gram, right_gram, R, N, KEPT)
     else:
         to_left, to_right = _drop_weakest(left_gram, right_gram, used, R, PERIOD, N, KEPT)
+    if INT8:
+        to_left, to_right = _strongest_first(to_left, to_right, left_gram, KEPT)
     to_left, to_right = to_left * left_weight[None, :], to_right * right_weight[None, :]
 
     is_kept = (tl.arange(0, KEPT) < R)[:, None]
@@ -279,6 +325,8 @@ def _fold_kernel(
         old = tl.load(p_rows + start + o_out, mask=present, other=0.0).to(tl.float32)
         new = _matmul(to_left, old)
         tl.debug_barrier()  # some of the rows just read are overwritten here
+        if INT8:
+            new = tl.where((tl.arange(0, KEPT) == 0)[:, None], new, _round_int8(new, seed, KEPT, OUT, OUT))
         if BF16:
             tl.store(p_kept + start + o_out, _round_randomly(new, seed), mask=is_kept)
         else:
@@ -287,6 +335,8 @@ def _fold_kernel(
         old = tl.load(p_rows + start + o_out, mask=present, other=0.0).to(tl.float32)
         new = _matmul(to_right, old)
         tl.debug_barrier()
+        if INT8:
+            new = tl.where((tl.arange(0, KEPT) == 0)[:, None], new, _round_int8(new, seed, KEPT, OUT, OUT))
         if BF16:
             tl.store(p_kept + start + o_out, _round_randomly(new, seed), mask=is_kept)
         else:
@@ -310,6 +360,7 @@ def _fold_dense_kernel(
     N: tl.constexpr,
     ROWS: tl.constexpr,
     BF16: tl.constexpr,
+    INT8: tl.constexpr,
 ):
     i_state, i_rows = tl.program_id(0) // (V // ROWS), tl.program_id(0) % (V // ROWS)
     i_member, i_slot = i_state // n_slots, i_state % n_slots
@@ -323,6 +374,9 @@ def _fold_dense_kernel(
     right = tl.load(p_rows + V + o_k[None, :], mask=is_token[:, None], other=0.0).to(tl.float32)
     p_stored = pool + (tl.load(first_rows + i_member) + slot * slot_rows) * (V + K) + o_v[:, None] * K + o_k[None, :]
     stored = tl.load(p_stored).to(tl.float32) * stored_weight + _matmul(tl.trans(left), right)
+    if INT8:
+        seed = tl.sum(new_weight, axis=0).to(tl.int32, bitcast=True)
+        stored = _round_int8(stored, seed, ROWS, K, 32)
     if BF16:
         tl.store(p_stored, _round_randomly(stored, tl.sum(new_weight, axis=0).to(tl.int32, bitcast=True)))
     else:
@@ -361,6 +415,10 @@ class DelayedStore(StateStore):
         super().__init__(pool, key_heads)
         assert rule in ("rebasis", "fastrebase"), rule
         self.rule = rule
+        self.int8 = frozenset(filter(None, os.environ.get(INT8_ENV, "").split(",")))
+        assert self.int8 <= {"stored", "dense", "buffer"} and not (self.int8 and rule == "fastrebase"), self.int8
+        if self.int8:
+            print(f"states rounded to int8: {sorted(self.int8)}, average {columns.float().mean():.1f} rows", flush=True)
         assert value_dim * key_dim == uneven.DENSE * (value_dim + key_dim) and value_dim == key_dim
         assert period in (4, 8, 16), period
         self.value_dim, self.key_dim, self.columns, self.period = value_dim, key_dim, columns.cpu(), period
@@ -427,6 +485,7 @@ class DelayedStore(StateStore):
                 DENSE=dense,
                 ROWS=rows,
                 CHUNK=CHUNK,
+                INT8="buffer" in self.int8,
                 num_warps=APPEND_WARPS,
             )
 
@@ -440,12 +499,15 @@ class DelayedStore(StateStore):
             if size == uneven.DENSE:
                 programs *= self.value_dim // DENSE_ROWS
                 rows = max(self.period, 8)  # the least that Triton multiplies
-                _fold_dense_kernel[(programs,)](*inputs, **sizes, N=rows, ROWS=DENSE_ROWS, num_warps=1)
+                _fold_dense_kernel[(programs,)](
+                    *inputs, **sizes, N=rows, ROWS=DENSE_ROWS, INT8="dense" in self.int8, num_warps=1
+                )
             else:
                 rebase = self.rule == "fastrebase"
                 rows = 1 << (size + self.period - 1).bit_length()
                 kept = 1 << (max(size, 8 if rebase else 4) - 1).bit_length()
                 sizes |= dict(R=size, N=rows, KEPT=kept, STRIP=8, OUT=32 if rows <= 16 else 16, REBASE=rebase)
+                sizes["INT8"] = "stored" in self.int8
                 _fold_kernel[(programs,)](*inputs, **sizes, num_warps=FOLD_WARPS.get(rows, 1))
         self.reset(slots)
 
@@ -487,7 +549,14 @@ class DelayedStore(StateStore):
                     left, right = _with_full_basis(states, size)
                 else:
                     left, right = adaptive.factor(states, size, orthonormal=gram_schmidt)
-                states = torch.cat([left, right], dim=-2).mT
+                if "stored" in self.int8:
+                    turn = torch.linalg.eigh(left.float().mT @ left.float())[1].flip(-1)  # strongest first
+                    left, right = left.float() @ turn, right.float() @ turn
+                states = torch.cat([left, right], dim=-2).mT.contiguous()
+                if "stored" in self.int8:
+                    states[..., 1:, :] = round_int8(states[..., 1:, :])
+            elif "dense" in self.int8:
+                states = round_int8(states.float())
             stored = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)
             index = self._rows(self.first_rows[layers][layer, head], size, slots)
             rows[index] = stored.reshape(*index.shape, self.row)
