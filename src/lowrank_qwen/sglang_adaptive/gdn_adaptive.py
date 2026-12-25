@@ -44,7 +44,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
 from lowrank_qwen import adaptive, sglang_states, uneven
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.sglang_adaptive import kernels
-from lowrank_qwen.sglang_adaptive.delayed import DelayedStore
+from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
 
 CONFIG_ENV = "LOWRANK_QWEN_ADAPTIVE"
 RANKS_ENV = "LOWRANK_QWEN_RANKS"
@@ -210,8 +210,10 @@ def _factored_cache_params(config: Qwen3_5TextConfig):
     """State-pool layout holding both factors of every recurrent state."""
     params = _dense_cache_params(config)
     heads, value_dim, key_dim = params.shape.temporal  # the kernels store a state as [head, value, key]
-    factored = dataclasses.replace(params.shape, temporal=(heads, value_dim + key_dim, CONFIG.columns))
-    dtype = dataclasses.replace(params.dtype, temporal=CONFIG.dtype)
+    int8 = CONFIG.dtype == torch.int8  # packed into bfloat16 numbers
+    row = INT8_ROW if int8 else value_dim + key_dim
+    factored = dataclasses.replace(params.shape, temporal=(heads, row, CONFIG.columns))
+    dtype = dataclasses.replace(params.dtype, temporal=torch.bfloat16 if int8 else CONFIG.dtype)
     return dataclasses.replace(params, shape=factored, dtype=dtype)
 
 
@@ -223,7 +225,7 @@ def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> sglang_states.
     else:
         columns = torch.full(shape, CONFIG.rank)
     if CONFIG.period > 1:
-        return DelayedStore(pool, *sizes, columns, CONFIG.period, CONFIG.rule)
+        return DelayedStore(pool, *sizes, columns, CONFIG.period, CONFIG.rule, int8=CONFIG.dtype == torch.int8)
     if CONFIG.uneven:
         return UnevenStore(pool, *sizes, columns)
     return AdaptiveStore(pool, config.linear_num_key_heads, config.linear_value_head_dim, CONFIG.rule, CONFIG.rank)
