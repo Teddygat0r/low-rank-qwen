@@ -26,5 +26,8 @@ dev = ["pytest>=8"]
 requires = ["uv_build>=0.12.23,<0.13.0"]
 build-backend = "uv_build"
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]  # artifacts/ holds downloaded code with test files of its own
+
 [tool.ruff]
 line-length = 120
