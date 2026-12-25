@@ -25,7 +25,7 @@ start_server() {
     adaptive-*)
         export SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_adaptive
         export LOWRANK_QWEN_ADAPTIVE="$config"
-        # Read for uneven ranks (adaptive-u...); written by scripts/calibrate_ranks.py.
+        # Read for uneven ranks (adaptive-u...); written by lowrank_qwen.calibrate.
         export LOWRANK_QWEN_RANKS="$PWD/artifacts/ranks/$(basename "${MODEL:-Qwen3.5-4B}").pt"
         # The package ships them for the 4B and the 9B.
         if [ ! -f "$LOWRANK_QWEN_RANKS" ]; then LOWRANK_QWEN_RANKS="$PWD/src/lowrank_qwen/ranks/${LOWRANK_QWEN_RANKS##*/}"; fi
