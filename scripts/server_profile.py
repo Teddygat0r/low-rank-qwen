@@ -1,10 +1,13 @@
 """Where the GPU time of a decode step goes in a running SGLang server, by kernel.
 
     python scripts/server_profile.py --port 30000 --label dense-bf16
+    python scripts/server_profile.py --port 30000 --label dense-mtp3-bf16 --text aime --points 32x128 128x128 32x16384
 
-Decodes `--batch-size` requests at once and has the server record `--steps` steps in the middle (every kernel, also
-those inside CUDA graphs). Prints milliseconds per step by group and the longest kernels, and saves both to
-`<out-dir>/server-profile/<label>.json`. Recording slows the server down a little, so only compare shares and kernels.
+For each point `REQUESTSxPROMPT` decodes that many requests at once and has the server record `--steps` steps in the middle
+(every kernel, also those inside CUDA graphs). Prints milliseconds per step by group and the longest kernels, and saves both
+to `<out-dir>/server-profile/<label>[-<point>].json`. Recording slows the server down a little, so only compare shares and
+kernels. With speculative decoding a step is one check of the guesses: guessing, the target model's pass over all of
+them, and undoing the wrong ones. It is then also split into the target's pass and the rest.
 """
 
 import argparse
@@ -19,13 +22,15 @@ import time
 import urllib.request
 from pathlib import Path
 
-from throughput import SGLang, decode, prompts
+from throughput import SGLang, decode, prompts, text_statistics
 
 GROUPS = [  # the first match counts
     (
         "state: write back",
         r"^(low_rank|dense)_(bf16|int8)$|_fold_kernel|_fold_dense|_rebase_|_small_svd|_local_svd|flush|replay.*(write|commit|fold|materiali)",
     ),
+    ("state: undo wrong guesses", r"_recon_kernel|_fused_mamba_state_scatter|spec_fold|compact_commit|exact_fold"),
+    ("state: check guesses", r"fused_sigmoid_gating|^verify|spec_circular"),
     ("state: read and append", r"^decode$|_append|gated_delta|gdn|step_kernel|rebasis|kstep|replayssm|uneven|_low_rank"),
     ("attention", r"flash|attn|attention|sdpa|scaled_dot|kv_?cache"),
     ("copies", r"^Memcpy|^Memset|copy|fill"),
@@ -36,9 +41,10 @@ def group(name: str) -> str:
     return next((label for label, pattern in GROUPS if re.search(pattern, name, re.IGNORECASE)), "other")
 
 
-async def record(url: str, batch: list[list[int]], folder: str, steps: int) -> None:
-    decoding = asyncio.create_task(decode(url, SGLang, batch, 800))
-    await asyncio.sleep(2.5)  # all prompts are done by then
+async def record(url: str, batch: list[list[int]], folder: str, steps: int, wait: float, new_tokens: int) -> list:
+    """Records `steps` steps, `wait` seconds after sending the prompts. Returns the answers."""
+    decoding = asyncio.create_task(decode(url, SGLang, batch, new_tokens))
+    await asyncio.sleep(wait)
     body = json.dumps({"output_dir": folder, "num_steps": steps, "activities": ["GPU"]}).encode()
     request = urllib.request.Request(
         f"{url}/start_profile",
@@ -46,48 +52,83 @@ async def record(url: str, batch: list[list[int]], folder: str, steps: int) -> N
         {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ['SGLANG_ADMIN_API_KEY']}"},
     )
     await asyncio.to_thread(lambda: urllib.request.urlopen(request).read())
-    await decoding
+    assert not decoding.done(), "all requests were done before the recording was: raise --new-tokens"
+    return (await decoding)[1]
+
+
+def recorded_kernels(folder: str) -> list[dict]:
+    for _ in range(60):  # the trace is written in the background
+        traces = list(Path(folder).rglob("*.json.gz"))
+        if traces:
+            break
+        time.sleep(1)
+    time.sleep(3)
+    events = json.loads(gzip.decompress(traces[0].read_bytes()))["traceEvents"]
+    events = [e for e in events if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset") and "dur" in e]
+    return sorted(events, key=lambda e: e["ts"])
+
+
+def target_pass(events: list[dict]) -> float:
+    """Milliseconds from the first state kernel of every check to its undoing: the target model without its first few kernels."""
+    total, started = 0.0, None
+    for e in events:
+        kind = group(e["name"])
+        if kind == "state: check guesses" and started is None:
+            started = e["ts"]
+        elif kind == "state: undo wrong guesses" and started is not None:
+            total, started = total + e["ts"] - started, None
+    return total / 1e3
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--label", required=True)
-    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--points", nargs="+", default=["256x128"], help="requests x prompt tokens")
+    parser.add_argument("--text", default="gsm8k", help="what the prompts are made of, see scripts/throughput.py")
     parser.add_argument("--steps", type=int, default=32, help="a multiple of every write-back period")
+    parser.add_argument("--new-tokens", type=int, default=800)
     parser.add_argument("--out-dir", default="results")
     args = parser.parse_args()
 
-    url, batch = f"http://127.0.0.1:{args.port}", prompts(args.batch_size)
-    asyncio.run(decode(url, SGLang, batch, 64))  # warm-up
-    with tempfile.TemporaryDirectory() as folder:
-        asyncio.run(record(url, batch, folder, args.steps))
-        for _ in range(60):  # the trace is written in the background
-            traces = list(Path(folder).rglob("*.json.gz"))
-            if traces:
-                break
-            time.sleep(1)
-        time.sleep(3)
-        events = json.loads(gzip.decompress(traces[0].read_bytes()))["traceEvents"]
-    events = [e for e in events if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset") and "dur" in e]
+    url = f"http://127.0.0.1:{args.port}"
+    for point in args.points:
+        requests, length = map(int, point.split("x"))
+        batch = prompts(requests, length, args.text)
+        started, answers = asyncio.run(decode(url, SGLang, batch, 64))  # warm-up
+        # All requests are decoding once the last one has its second group of tokens.
+        wait = max(answer.events[1][0] for answer in answers) - started + 0.3
+        with tempfile.TemporaryDirectory() as folder:
+            answers = asyncio.run(record(url, batch, folder, args.steps, wait, args.new_tokens))
+            events = recorded_kernels(folder)
+        name = args.label if len(args.points) == 1 else f"{args.label}-{point}"
+        tokens_per_check = text_statistics(answers, args.new_tokens)["tokens_per_check"]
+        report(name, events, args.steps, tokens_per_check, Path(args.out_dir) / "server-profile" / f"{name}.json")
+
+
+def report(label: str, events: list[dict], steps: int, tokens_per_check: float | None, path: Path) -> None:
     kernels = collections.defaultdict(lambda: [0.0, 0])
     for e in events:
-        kernels[e["name"]][0] += e["dur"] / 1e3 / args.steps
-        kernels[e["name"]][1] += 1 / args.steps
-    span = (max(e["ts"] + e["dur"] for e in events) - min(e["ts"] for e in events)) / 1e3 / args.steps
+        kernels[e["name"]][0] += e["dur"] / 1e3 / steps
+        kernels[e["name"]][1] += 1 / steps
+    span = (max(e["ts"] + e["dur"] for e in events) - events[0]["ts"]) / 1e3 / steps
     groups = collections.Counter()
     for name, (ms, _) in kernels.items():
         groups[group(name)] += ms
     groups["GPU waits"] = span - sum(groups.values())
-    print(f"### {args.label}, {args.batch_size} chats: {span:.2f} ms per step")
+    target = target_pass(events) / steps
+    print(f"### {label}: {span:.2f} ms per step")
+    if target:
+        print(f"  target's pass {target:.2f} ms, guessing and the rest {span - target:.2f} ms")
+        print(f"  {tokens_per_check:.2f} tokens per check")
     for name, ms in groups.most_common():
         print(f"  {ms:6.2f} ms {ms / span:5.1%}  {name}")
     longest = sorted(kernels.items(), key=lambda item: -item[1][0])
     for name, (ms, count) in longest[:14]:
         print(f"    {ms:6.3f} ms {count:7.1f}x  [{group(name)}] {name[:110]}")
-    path = Path(args.out_dir) / "server-profile" / f"{args.label}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"span": span, "groups": groups, "kernels": dict(longest)}, indent=1))
+    saved = {"span": span, "target_pass": target, "tokens_per_check": tokens_per_check, "groups": groups}
+    path.write_text(json.dumps(saved | {"kernels": dict(longest)}, indent=1))
 
 
 if __name__ == "__main__":
