@@ -168,9 +168,22 @@ average 12, bf16 (`scripts/delay_speed.py`):
 | uneven, average 12, every 16 tokens | 10.5 MiB | 87 / 87 |
 | LeapQuant | 20 MiB | 82 |
 
-- **Average 12 every 8 tokens solves fewer problems than any other format**, so average 16 is the default of
-  `python -m lowrank_qwen.serve`. Two dense runs differ by 8 problems, so one run says little.
-- States that are cut back every few tokens were not run on HMMT.
+- **Average 12 every 8 tokens solves fewer problems than any other format.** Two dense runs differ by 8 problems, so
+  one run says little.
+
+**HMMT 2026** (the problems and settings of [the section below](#very-long-answers-hmmt), two runs each). Average 16 every
+8 tokens ran on SGLang 1.0.1 with newer CUDA kernels that are not in this release, dense and every token on SGLang 0.5.10:
+
+| | 4B | 9B | against dense, both |
+|---|---:|---:|---:|
+| dense | 61.4% | 72.7% | |
+| uneven, average 16, every token, bf16 | 66.7% | 69.7% | +1.1 ± 2.4 |
+| uneven, average 16, every 8 tokens, bf16 | 57.2% | 66.3% | -5.3 ± 3.3 |
+| uneven, average 16, every 8 tokens, float32 | 59.1% | 67.8% | -3.6 |
+
+- **Cutting back every 8 tokens loses on very long answers**, and float32 does not repair it. So
+  `python -m lowrank_qwen.serve` cuts back at every token unless told otherwise. The likely reason is that rank 16 is
+  missing from the ranks to choose from at 8 tokens (see above).
 
 ### The other methods with a better kernel
 

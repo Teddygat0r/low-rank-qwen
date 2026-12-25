@@ -20,7 +20,7 @@ import torch
 from lowrank_qwen import uneven
 from lowrank_qwen.adaptive import AdaptiveState
 
-DEFAULT_STATE = "adaptive-u16-rebasis-bf16-w8"
+DEFAULT_STATE = "adaptive-u16-rebasis-bf16"
 PLUGIN = "lowrank_qwen.sglang_adaptive"
 
 

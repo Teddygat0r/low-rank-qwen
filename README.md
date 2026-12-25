@@ -5,7 +5,7 @@ Smaller recurrent states for **Qwen3.5**, served with [SGLang](https://github.co
 Three quarters of Qwen3.5's layers are Gated DeltaNet layers, a kind of linear attention. They keep a fixed-size
 memory, the *recurrent state*, instead of a growing key-value cache: 48 MiB per request on Qwen3.5-4B, all of it read
 and written for every token. This repository stores each state as two thin matrices (a *low-rank* form) that follow the
-request as it is decoded. The states get 5 to 8 times smaller and decoding up to 1.6 times faster.
+request as it is decoded. The states get 8 times smaller and decoding up to 1.5 times faster.
 
 | Qwen3.5-4B on one H200 | state per request | tokens/s, batch 32 | tokens/s, batch 256 | GSM8K |
 |---|---:|---:|---:|---:|
@@ -13,8 +13,8 @@ request as it is decoded. The states get 5 to 8 times smaller and decoding up to
 | dense, bf16 | 24 MiB | 7913 | 24297 | |
 | dense, bf16, SGLang's buffered updates | 24 MiB + buffer | 7209 | 25319 | |
 | LeapQuant (8-bit states) | 20 MiB | 8149 | 28737 | 92.2% |
-| **ours, `adaptive-u16-rebasis-bf16-w8` (default)** | 9 MiB | 8483 | **30612** | 91.0% |
-| ours, `adaptive-u16-rebasis-bf16` | **6 MiB** | 7100 | 28116 | 92.8% |
+| **ours, `adaptive-u16-rebasis-bf16` (default)** | **6 MiB** | 7100 | 28116 | 92.8% |
+| ours, `adaptive-u16-rebasis-bf16-w8` (loses on very long answers) | 9 MiB | **8483** | **30612** | 91.0% |
 
 One run each, SGLang 1.0.1; GSM8K has 1,000 problems, so differences below about 2 points are noise. bf16 is the 16-bit
 number format bfloat16.
@@ -39,8 +39,8 @@ This is a normal SGLang server. Options it does not know go to `sglang.launch_se
 
 | `--state` | what it does | models |
 |---|---|---|
-| `adaptive-u16-rebasis-bf16-w8` | default: uneven ranks, 16 on average, cut back every 8 tokens | 4B, 9B |
-| `adaptive-u16-rebasis-bf16` | the same, cut back at every token: a smaller state, slightly slower | 4B, 9B |
+| `adaptive-u16-rebasis-bf16` | default: uneven ranks, 16 on average | 4B, 9B |
+| `adaptive-u16-rebasis-bf16-w8` | the same, cut back every 8 tokens only: faster, but worse on very long answers | 4B, 9B |
 | `adaptive-r16-rebasis-bf16` | rank 16 for every state, needs no calibration | any Qwen3.5 with Gated DeltaNet layers |
 
 *Uneven* means that every state gets the rank it needs, and the most demanding ones stay dense. The ranks for the 4B and
@@ -57,9 +57,9 @@ the 9B come with the package. For another model, `scripts/calibrate_ranks.py` me
 
 ## What was tested
 
-- **Very long answers** (HMMT, up to 81,920 tokens, 4B and 9B): `adaptive-u16-rebasis-bf16` scores 1.6 ± 3.1 points above
-  dense, rank 16 everywhere 2.4 ± 3.5 below. The default (`-w8`) was not run on this test.
-- **Code** (LiveCodeBench, 131 problems, 9B): the default solves 86 in one run, dense 82 and 90 in two.
+- **Very long answers** (HMMT, up to 81,920 tokens, 4B and 9B): the default scores 1.6 ± 3.1 points above dense,
+  rank 16 everywhere 2.4 ± 3.5 below. **With `-w8` it loses 5.3 ± 3.3 points**: do not use that for long reasoning.
+- **Code** (LiveCodeBench, 131 problems, 9B): the default and dense each solve 170 of 262 in two runs.
 - **Smaller is worse from some point on**: an average rank of 8 loses 10 points on HMMT.
 - A **fixed basis** computed once, as in SPARE, does not work well on this model: 73.6% on GSM8K at rank 16.
 
