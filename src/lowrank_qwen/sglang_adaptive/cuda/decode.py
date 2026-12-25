@@ -63,10 +63,12 @@ def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
     assert mixed.shape == (requests, 2 * store.key_heads * store.key_dim + heads * value_dim)
     assert all(x.is_contiguous() for x in (mixed, a, b, A_log, dt_bias, slots, out))
     assert all(x.dtype == torch.bfloat16 for x in (mixed, a, b, out))
-    assert A_log.dtype == dt_bias.dtype == torch.float32 and slots.dtype == torch.int32
+    assert A_log.dtype == torch.float32 and dt_bias.dtype in (torch.float32, torch.bfloat16)
+    assert slots.dtype == torch.int32, slots.dtype
     # Threads load 8 bytes at once, and the copy engine 16.
     assert mixed.data_ptr() % 8 == 0 and out.data_ptr() % 8 == 0 and store.pool.data_ptr() % 16 == 0
     defines = (f"INT8={int(store.int8)}", f"PERIOD={store.period}", f"HEADS={heads}", f"KEY_HEADS={store.key_heads}")
+    defines += (f"BIAS_BF16={int(dt_bias.dtype == torch.bfloat16)}",)  # as the model was loaded
     if table.full + table.low:
         assert requests * heads**2 < 2**31  # for the kernel's way to divide
         groups = requests * table.full + -(-requests * table.low // WARPS)

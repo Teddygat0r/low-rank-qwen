@@ -22,7 +22,8 @@ def twin(store):
 
 @pytest.mark.parametrize("period", [4, 8])
 @pytest.mark.parametrize("int8", [False, True])
-def test_same_as_triton(int8, period):
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])  # SGLang has it in the model's format
+def test_same_as_triton(int8, period, bias_dtype):
     from lowrank_qwen.sglang_adaptive.cuda.decode import decode
     from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
 
@@ -45,7 +46,7 @@ def test_same_as_triton(int8, period):
     # Columns of very different sizes, and states of very different sizes.
     prompt = random(LAYERS, len(slots), HEADS, DIM, DIM) * 0.9 ** torch.arange(DIM, device="cuda")
     store.compress(everything, slots, prompt * 10 ** random(LAYERS, len(slots), HEADS, 1, 1))
-    A_log, dt_bias = torch.linspace(-8, 3, HEADS, device="cuda"), random(HEADS)
+    A_log, dt_bias = torch.linspace(-8, 3, HEADS, device="cuda"), random(HEADS).to(bias_dtype)
 
     for _ in range(2 * period):
         store.before_decode()
@@ -61,7 +62,9 @@ def test_same_as_triton(int8, period):
             assert (out[batch < 0] == 0).all()
             off = (out.float() - expected.float()).norm(dim=-1) / expected.float().norm(dim=-1).clamp_min(1e-30)
             assert off.max() < 5e-3, off.max()  # half the last digit of bfloat16 is 4e-3
-        assert torch.allclose(other.totals, store.totals, rtol=1e-5, atol=1e-6)  # Triton takes the logarithm of a decay near 1
+        assert torch.allclose(
+            other.totals, store.totals, rtol=1e-5, atol=1e-6
+        )  # Triton takes the logarithm of a decay near 1
         # The new rows. The random part of int8's rounding depends on the last bit of a number, so it may
         # differ, but by no more than one step (two where the scale is rounded the other way), and right on average.
         rows = store.buffer_rows[:, None] + store.slot_rows * slots[:, None].long() + store.steps % period
