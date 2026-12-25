@@ -33,7 +33,7 @@ os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis-bf16")
 
 from kernel_fidelity import SLICE, parse, use_store
 from lowrank_qwen import uneven
-from lowrank_qwen.data import BENCHMARKS, REASONING_SAMPLING
+from lowrank_qwen.data import BENCHMARKS, REASONING_SAMPLING, text_sequences
 from lowrank_qwen.hf_reference import linear_attention_layers, load_model, set_state_basis
 from lowrank_qwen.sglang_adaptive import cuda
 
@@ -197,7 +197,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("configurations", nargs="+")
     parser.add_argument("--model", default="Qwen/Qwen3.5-4B")
-    parser.add_argument("--transcripts", nargs="+", required=True)
+    parser.add_argument("--transcripts", nargs="+", help="HMMT results; without it, long chats")
     parser.add_argument("--count", type=int, default=16)
     parser.add_argument("--length", type=int, default=32768)
     parser.add_argument("--whole", type=int, default=8, help="how many of the texts are answers up to their end")
@@ -206,7 +206,11 @@ def main() -> None:
     args = parser.parse_args()
 
     model, tokenizer = load_model(args.model)
-    tokens, ends, starts, names = answers(tokenizer, args.transcripts, args.count, args.length, args.whole)
+    if args.transcripts:
+        tokens, ends, starts, names = answers(tokenizer, args.transcripts, args.count, args.length, args.whole)
+    else:
+        tokens = text_sequences(tokenizer, "longchat", args.count, args.length, seed=1, split="test")
+        ends, starts, names = [args.length] * args.count, [1] * args.count, [f"chat {n}" for n in range(args.count)]
     tokens = tokens.cuda()
     layers = list(linear_attention_layers(model).values())
     os.makedirs(args.save, exist_ok=True)
