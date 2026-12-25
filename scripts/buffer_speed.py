@@ -19,7 +19,7 @@ os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis-bf16")  # t
 from delay_speed import DIM, HEADS, KEY_HEADS, LAYERS, RANKS, Bench, recorded
 
 from lowrank_qwen import uneven
-from lowrank_qwen.sglang_adaptive.delayed import DelayedStore
+from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
 from lowrank_qwen.sglang_adaptive.gdn_adaptive import UnevenStore
 from lowrank_qwen.sglang_baselines import kernels
 from lowrank_qwen.sglang_baselines.buffered import FastRebaseStore, SinkStateStore
@@ -47,6 +47,13 @@ def own_ranks(sizes=(4, 8, 16, 32, 64)) -> torch.Tensor:
     return torch.tensor(sizes)[torch.bucketize(ranks, torch.tensor(sizes))]
 
 
+def int8_store(batch: int, average: int, period: int) -> DelayedStore:
+    columns = uneven_ranks(average, (4, 8))
+    rows = average + period + 1
+    pool = torch.zeros(LAYERS, batch + 1, HEADS, INT8_ROW, rows, device="cuda", dtype=torch.bfloat16)
+    return DelayedStore(pool, KEY_HEADS, DIM, DIM, columns, period, int8=True)
+
+
 def uneven_ranks(average: int, ranks: tuple[int, ...]) -> torch.Tensor:
     cost = torch.load(RANKS, weights_only=True)["costs"]["output"]
     return uneven.allocate(cost, average, ranks).view(LAYERS, HEADS)
@@ -64,6 +71,13 @@ def stores(method: str, batch: int, periods: list[int]):
                 f"ours, bf16, every {period}",
                 delayed_store(batch, uneven_ranks(12, uneven.ranks_for(period)), period, "rebasis"),
             )
+        elif method in ("average-12", "average-16") and period <= 8:
+            average = int(method[-2:])
+            yield (
+                f"average {average}, bf16, every {period}",
+                delayed_store(batch, uneven_ranks(average, (4, 8)), period, "rebasis"),
+            )
+            yield f"average {average}, int8, every {period}", int8_store(batch, average, period)
         elif method == "fastrebase":
             for ranks in ((4, 8), (4, 8, 16)):
                 name = f"FastRebase's update at our ranks {ranks}, bf16, every {period}"

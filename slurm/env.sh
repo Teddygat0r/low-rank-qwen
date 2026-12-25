@@ -81,7 +81,7 @@ start_server() {
         # Read for uneven ranks (adaptive-u...); written by scripts/calibrate_ranks.py.
         export LOWRANK_QWEN_RANKS="$PWD/artifacts/ranks/$(basename "${MODEL:-Qwen3.5-4B}").pt"
         # SGLang picks its kernels by the number format of the states and checks that it is the one in use.
-        if [[ "$config" == *-bf16* ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16"; fi
+        if [[ "$config" == *-bf16* || "$config" == *-int8* ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16"; fi
         # The svd rule calls a solver, which cannot be recorded into a CUDA graph.
         if [[ "$config" == *-svd ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --disable-decode-cuda-graph --disable-prefill-cuda-graph"; fi
         ;;

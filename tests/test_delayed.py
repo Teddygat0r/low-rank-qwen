@@ -41,14 +41,18 @@ def fastrebase(M, W, loading=1e-4):
 
 
 @pytest.mark.parametrize("period", [4, 8, 16])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int8])
 @pytest.mark.parametrize("rule", ["rebasis", "fastrebase"])
 def test_delayed_states_against_exact_arithmetic(rule, period, dtype):
     """Tokens from a small vocabulary, in heads that forget and write from almost nothing to almost everything.
 
     Many directions are then weak or empty and new keys nearly lie in the stored ones, as in real states.
     """
-    from lowrank_qwen.sglang_adaptive.delayed import DelayedStore
+    from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
+
+    int8 = dtype == torch.int8  # packed into a bfloat16 pool
+    if int8 and (rule == "fastrebase" or period == 16):
+        pytest.skip("not built in int8")
 
     generator = torch.Generator("cuda").manual_seed(period)
 
@@ -57,10 +61,13 @@ def test_delayed_states_against_exact_arithmetic(rule, period, dtype):
 
     # All sizes that any period uses, 15.5 on average.
     sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
+    if int8:
+        sizes = torch.where(sizes == 16, 8, sizes)
     columns = torch.stack([sizes, sizes.flip(0)])
-    pool = random(LAYERS, SLOTS, HEADS, 2 * DIM, 16 + period).to(dtype)
+    shape = (INT8_ROW, 16 + period + 1) if int8 else (2 * DIM, 16 + period)
+    pool = random(LAYERS, SLOTS, HEADS, *shape).to(torch.bfloat16 if int8 else dtype)
     untouched = pool.clone()
-    store = DelayedStore(pool, KEY_HEADS, DIM, DIM, columns, period, rule)
+    store = DelayedStore(pool, KEY_HEADS, DIM, DIM, columns, period, rule, int8)
     slots = torch.randperm(SLOTS, generator=torch.Generator().manual_seed(0))[: SLOTS - 4].to("cuda", torch.int32)
     batch = torch.cat([slots, slots.new_tensor([-1])])  # SGLang pads its batches with slot -1
     everything = slice(0, LAYERS)
@@ -122,7 +129,7 @@ def test_delayed_states_against_exact_arithmetic(rule, period, dtype):
                 assert off.mean() < 0.005 and off.max() < 0.05
                 continue
             print(f"token {t} size {size}: best {best.mean():.4f}, extra {extra.mean():.5f}, at most {extra.max():.4f}")
-            assert extra.mean() < 0.002 and extra.max() < 0.05  # of the state; false for NaN too
+            assert extra.mean() < (0.006 if int8 else 0.002) and extra.max() < 0.05  # of the state; false for NaN too
         largest = size_of(cut)
     free = [slot for slot in range(SLOTS) if slot not in slots.tolist()]
     assert torch.equal(pool[:, free], untouched[:, free])
