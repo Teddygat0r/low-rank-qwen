@@ -152,7 +152,7 @@ def test_rows_gigabytes_apart(int8, monkeypatch):
 
 
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
-@pytest.mark.parametrize("case", ["rank 8, a", "rank 8, b"])
+@pytest.mark.parametrize("case", ["rank 8, a", "rank 8, b", "rank 16"])
 def test_nearly_dependent_keys(case, int8):
     """States on which the write-back once divided rounding errors by rounding errors, and lost up to 5 times the state.
 
