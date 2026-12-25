@@ -80,6 +80,18 @@ def target_pass(events: list[dict]) -> float:
     return total / 1e3
 
 
+def waits(events: list[dict], steps: int) -> list[tuple[float, str, str]]:
+    """Milliseconds per step in which nothing runs, by the kernel before and the kernel after, the longest first."""
+    total, last = collections.Counter(), events[0]
+    for e in events[1:]:
+        end = last["ts"] + last["dur"]
+        if e["ts"] > end:
+            total[last["name"], e["name"]] += (e["ts"] - end) / 1e3 / steps
+        if e["ts"] + e["dur"] > end:
+            last = e
+    return [(ms, *names) for names, ms in total.most_common()]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, required=True)
@@ -126,8 +138,13 @@ def report(label: str, events: list[dict], steps: int, tokens_per_check: float |
     longest = sorted(kernels.items(), key=lambda item: -item[1][0])
     for name, (ms, count) in longest[:14]:
         print(f"    {ms:6.3f} ms {count:7.1f}x  [{group(name)}] {name[:110]}")
+    idle = waits(events, steps)
+    print(f"  nothing runs for {sum(ms for ms, *_ in idle):.2f} ms per step, most of it between")
+    for ms, before, after in idle[:8]:
+        print(f"    {ms:6.3f} ms  {before[:70]}  ->  {after[:70]}")
     path.parent.mkdir(parents=True, exist_ok=True)
     saved = {"span": span, "target_pass": target, "tokens_per_check": tokens_per_check, "groups": groups}
+    saved["waits"] = idle
     path.write_text(json.dumps(saved | {"kernels": dict(longest)}, indent=1))
 
 
