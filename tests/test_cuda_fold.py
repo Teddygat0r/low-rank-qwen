@@ -4,6 +4,7 @@
 """
 
 import itertools
+from pathlib import Path
 
 import pytest
 import torch
@@ -148,3 +149,46 @@ def test_rows_gigabytes_apart(int8, monkeypatch):
         del pool, store
     assert distance > 2**31 and folded[0].isfinite().all()
     assert torch.equal(*folded)
+
+
+@pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
+@pytest.mark.parametrize("case", ["rank 8, a", "rank 8, b"])
+def test_nearly_dependent_keys(case, int8):
+    """States on which the write-back once divided rounding errors by rounding errors, and lost up to 5 times the state.
+
+    A late token wipes out most of a state, and the keys of the others nearly repeat. Each of the 1152 states here is
+    the same one with its columns in another order and with other signs, which changes only the rounding.
+    """
+    from lowrank_qwen.sglang_adaptive.cuda.fold import fold
+    from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore, pack_int8
+
+    saved = torch.load(Path(__file__).parent / "data" / "nearly_dependent_keys.pt")[case]
+    period, rank = 8, len(saved["rows"]) - 8
+    batch, slots = (LAYERS, HEADS, 18), torch.arange(18, dtype=torch.int32, device="cuda")
+    generator = torch.Generator("cuda").manual_seed(0)
+    halves = []
+    for half in saved["rows"].cuda().float().split(DIM, dim=-1):
+        order = torch.rand(*batch, 1, DIM, generator=generator, device="cuda").argsort(-1)
+        signs = torch.randint(0, 2, (*batch, 1, DIM), generator=generator, device="cuda") * 2 - 1
+        halves.append(half.expand(*batch, -1, -1).gather(-1, order.expand(*batch, len(half), DIM)) * signs)
+    rows = torch.cat(halves, dim=-1)
+
+    shape = (INT8_ROW, rank + period + 1) if int8 else (2 * DIM, rank + period)
+    pool = torch.zeros(LAYERS, len(slots), HEADS, *shape, dtype=torch.bfloat16, device="cuda")
+    store = DelayedStore(pool, 16, DIM, DIM, torch.full((LAYERS, HEADS), rank), period, "rebasis", int8)
+    everything = slice(0, LAYERS)
+    store.compress(everything, slots, (rows[..., :rank, :DIM].mT @ rows[..., :rank, DIM:]).transpose(1, 2))
+    for first_rows, layer in zip(store.buffer_rows, rows[..., rank:, :], strict=True):
+        store.pool.view(-1, store.row)[store._rows(first_rows, period, slots)] = (
+            pack_int8(layer) if int8 else layer.bfloat16()
+        )
+    if not int8:  # exactly the rows that failed
+        for first_rows, layer in zip(store.first_rows, rows[..., :rank, :], strict=True):
+            store.pool.view(-1, store.row)[store._rows(first_rows, rank, slots)] = layer.bfloat16()
+    store.totals[:, slots.long()] = saved["totals"].cuda()
+    exact = store.expand(everything, slots).double()
+    fold(store, slots)
+    store.reset(slots)
+    lost = (store.expand(everything, slots).double() - exact).flatten(-2).norm(dim=-1) / exact.flatten(-2).norm(dim=-1)
+    print(f"{case}: lost {lost.mean():.5f} of the state, at most {lost.max():.5f}")
+    assert lost.max() < 0.02  # false for NaN too
