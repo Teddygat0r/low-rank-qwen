@@ -51,8 +51,9 @@ EOF
 # low-rank factors; `adaptive-u16-rebasis[-bf16]` with uneven ranks that average 16), a published method (`record-spectra` only records dense states; see
 # sglang_baselines/plugin.py), or the name of a basis in artifacts/bases/ (one fixed basis).
 # `dense-flashinfer[-bf16]` and `dense-cutedsl[-bf16]` are stock SGLang with one of its other decode kernels.
-# `dense-mtp<n>-bf16` guesses n tokens ahead with the model's extra head; it needs more memory outside the cache, so use at
-# most MAX_BATCH=256 MEM_FRACTION=0.65.
+# `-mtp<n>` guesses n tokens ahead with the model's extra head: `dense-mtp3[-bf16]`, `adaptive-u16-rebasis-w8-mtp3` (only
+# for states that are cut back every few tokens, n = 1 or 3, not int8). It needs more memory outside the cache, so use
+# at most MAX_BATCH=256 MEM_FRACTION=0.65.
 # Other engines, installed by scripts/setup_engines.sh: `vllm[-bf16]`, `vllm-replay[-bf16]` (with ReplaySSM) and
 # `trtllm[-bf16]`. They speak the OpenAI protocol, so $ENGINE is `openai` for them and `sglang` otherwise.
 # $MAX_BATCH (default 256) is the most requests that run at once. Every server gets the same limits.
@@ -61,6 +62,12 @@ EOF
 start_server() {
     local config=$1
     : "${MODEL:=Qwen/Qwen3.5-4B}" "${MAX_BATCH:=256}"
+    if [[ "$config" =~ ^(.+)-mtp([1-9])(-bf16)?$ ]]; then
+        local guesses=${BASH_REMATCH[2]}
+        config=${BASH_REMATCH[1]}${BASH_REMATCH[3]}
+        SGLANG_ARGS="${SGLANG_ARGS:-} --speculative-algorithm NEXTN --speculative-eagle-topk 1"
+        SGLANG_ARGS+=" --speculative-num-steps $guesses --speculative-num-draft-tokens $((guesses + 1))"
+    fi
     case "$config" in
     dense) ;;
     dense-bf16) SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16" ;;
@@ -68,11 +75,6 @@ start_server() {
     dense-flashinfer-bf16 | dense-cutedsl-bf16)
         local kernel=${config#dense-}
         SGLANG_ARGS="${SGLANG_ARGS:-} --linear-attn-decode-backend ${kernel%-bf16} --mamba-ssm-dtype bfloat16"
-        ;;
-    dense-mtp[1-9]-bf16)
-        local guesses=${config:9:1}
-        SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16 --speculative-algorithm NEXTN --speculative-eagle-topk 1"
-        SGLANG_ARGS+=" --speculative-num-steps $guesses --speculative-num-draft-tokens $((guesses + 1))"
         ;;
     vllm* | trtllm*) ;;
     dense-replay) SGLANG_ARGS="${SGLANG_ARGS:-} --enable-linear-replayssm" ;;

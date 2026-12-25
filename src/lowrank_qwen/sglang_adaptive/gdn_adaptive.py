@@ -24,9 +24,12 @@ heads and columns lose their meaning: a slot is one stretch of memory per layer,
 `UnevenStore` knows where in it each state lies. They need the costs that
 `scripts/calibrate_ranks.py` measures, in the file named by `LOWRANK_QWEN_RANKS`.
 
-Otherwise no calibration and no basis file are needed. Not supported: speculative decoding, and
-prefix caching of recurrent states (hence `--disable-radix-cache`). The `svd` rule calls a
-solver, which cannot be recorded into a CUDA graph: add `--disable-cuda-graph` for it.
+Otherwise no calibration and no basis file are needed. Not supported: prefix caching of
+recurrent states (hence `--disable-radix-cache`). The `svd` rule calls a solver, which cannot be
+recorded into a CUDA graph: add `--disable-cuda-graph` for it.
+
+Speculative decoding (`--speculative-algorithm NEXTN --speculative-eagle-topk 1`, in our scripts `-mtp3` after the name
+of the configuration) works with states that are cut back every few tokens, in float32 and bfloat16 (`guessing.py`).
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ import os
 import torch
 import torch.nn.functional as F
 from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
+from sglang.srt.runtime_context import get_spec
 
 # The reference model's own normalisation, which is also what the stock kernels compute.
 from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
@@ -46,6 +50,7 @@ from lowrank_qwen import adaptive, sglang_states, uneven
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.sglang_adaptive import cuda, kernels
 from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
+from lowrank_qwen.sglang_adaptive.guessing import GuessingStore
 
 CONFIG_ENV = "LOWRANK_QWEN_ADAPTIVE"
 RANKS_ENV = "LOWRANK_QWEN_RANKS"
@@ -227,7 +232,11 @@ def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> sglang_states.
         columns = torch.full(shape, CONFIG.rank)
     if CONFIG.period > 1:
         logging.getLogger(__name__).info("Kernels in plain CUDA: %s", ", ".join(sorted(cuda.ENABLED)) or "none")
-        return DelayedStore(pool, *sizes, columns, CONFIG.period, CONFIG.rule, int8=CONFIG.dtype == torch.int8)
+        delayed = (pool, *sizes, columns, CONFIG.period, CONFIG.rule, CONFIG.dtype == torch.int8)
+        if tokens := get_spec().speculative_num_draft_tokens:  # what it guesses, and the token before
+            logging.getLogger(__name__).info("Checks of %d tokens per request", tokens)
+            return GuessingStore(*delayed, tokens=tokens)
+        return DelayedStore(*delayed)
     if CONFIG.uneven:
         return UnevenStore(pool, *sizes, columns)
     return AdaptiveStore(pool, config.linear_num_key_heads, config.linear_value_head_dim, CONFIG.rule, CONFIG.rank)
