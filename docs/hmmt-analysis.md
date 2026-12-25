@@ -269,6 +269,6 @@ noise explains. Use drift to choose what to run, not instead of running it.
 
 ## Repeat it
 
-`scripts/hmmt_answers.py` (section 1), `scripts/drift_where.py` and `scripts/drift_kinds.py` (2), `scripts/cut_lab.py` and
-`scripts/cut_lab_report.py` (3), `scripts/continue_answers.py` and `scripts/continue_report.py` (4). Tokens that a continued
+`scripts/hmmt_answers.py` (section 1), `scripts/drift_where.py`, `drift_kinds.py` and `drift_repeats.py` (2), `cut_lab.py` and
+`cut_lab_report.py` (3), `scripts/continue_answers.py` and `scripts/continue_report.py` (4). Tokens that a continued
 answer uses for the first time after the cut-off get no presence penalty; this holds for both servers.
