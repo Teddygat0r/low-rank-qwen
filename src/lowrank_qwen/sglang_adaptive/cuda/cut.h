@@ -10,8 +10,8 @@
 //      They only improve the choice, so 11-bit products (f16) will do.
 //   3. Make `X right` orthonormal (Cholesky): `to_right`. With these rows `to_left = to_right GB`.
 //
-// This is the subspace that dropping the weakest direction again and again leads to, and at least as close to
-// the best one as the Triton kernel's `_drop_weakest`, in a quarter of the operations.
+// The Triton kernel drops the weakest direction again and again instead (`_drop_weakest`). On states like real ones this
+// loses less, mostly in bfloat16. Where the state fits its rank already, the 11 bits of X can cost a little more.
 #pragma once
 #include "half.h"
 

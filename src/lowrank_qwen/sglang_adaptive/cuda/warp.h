@@ -65,7 +65,7 @@ FN u32 round_pair(float low, float high, u32 random) {
     return bytes(bits(low) + (random & 0xffff), bits(high) + (random >> 16), 0x7632);
 }
 
-// The scale for numbers of which `largest` is the largest, in bfloat16. `delayed._store_int8` has 126.5 here. With what
+// The scale for numbers of which `largest` is the largest, in bfloat16. `delayed._store_int8` has 126.5; with what
 // rounding adds, 1 / 256 for the scale and a little for numbers in f16, that could lead beyond 127. And 126.5 must be as
 // likely as 125.5: `round_f16` takes both to 126, the even number, which is right on average only for the two together.
 FN float scale_for(float largest) { return real((bits(fmaxf(largest * (1 / 126.f), 1e-30f)) + 0x8000) & 0xffff0000); }
