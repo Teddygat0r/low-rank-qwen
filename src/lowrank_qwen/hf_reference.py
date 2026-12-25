@@ -209,7 +209,8 @@ def _columns(model: torch.nn.Module, config: AdaptiveState) -> list[torch.Tensor
         return [None] * len(layers)
     heads = next(iter(layers.values())).num_v_heads
     path = uneven.cost_file(model.config._name_or_path)
-    return list(uneven.load_columns(path, config.rank, len(layers), heads, config.period).to(model.device))
+    columns = uneven.load_columns(path, config.rank, len(layers), heads, config.period, config.rank_16)
+    return list(columns.to(model.device))
 
 
 def compress_cached_states(model: torch.nn.Module, cache, config: AdaptiveState) -> None:

@@ -62,8 +62,6 @@ def test_delayed_states_against_exact_arithmetic(HEADS, rule, period, dtype):
 
     # All sizes that any period uses, 15.5 on average.
     sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
-    if int8:
-        sizes = torch.where(sizes == 16, 8, sizes)
     columns = torch.stack([sizes, sizes.flip(0)])
     shape = (INT8_ROW, 16 + period + 1) if int8 else (2 * DIM, 16 + period)
     pool = random(LAYERS, SLOTS, HEADS, *shape).to(torch.bfloat16 if int8 else dtype)

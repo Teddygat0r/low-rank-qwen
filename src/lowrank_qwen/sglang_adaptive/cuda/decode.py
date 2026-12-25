@@ -10,7 +10,7 @@ from lowrank_qwen import uneven
 from lowrank_qwen.sglang_adaptive.cuda.launch import function, launch
 
 RANKS, PERIODS = (4, 8), (4, 8)
-WARPS = 4  # per group: a full-size state, or 4 low-rank ones
+WARPS = 4  # per group: a full-size state, 2 states of rank 16, or 4 of the ranks in `RANKS`
 
 
 class _Member(ctypes.Structure):
@@ -18,12 +18,15 @@ class _Member(ctypes.Structure):
 
 
 @functools.cache
-def _layer_type(heads: int):
+def _layer_type(heads: int, rank_16: bool):
+    middle = [("middle", ctypes.c_int32), ("middle_inverse", ctypes.c_uint32)] if rank_16 else []
+
     class Layer(ctypes.Structure):
         _fields_ = [
             *((name, ctypes.c_int64) for name in ("slot_rows", "buffer_row", "strongest_row")),
             *((name, ctypes.c_int32) for name in ("full", "low")),
             *((name, ctypes.c_uint32) for name in ("full_inverse", "low_inverse")),
+            *middle,
             ("members", _Member * heads),
         ]
 
@@ -36,15 +39,18 @@ def _plan(store):
     first_rows = store.first_rows.tolist()
     for layer, columns in enumerate(store.columns.tolist()):
         full = [head for head, size in enumerate(columns) if size == uneven.DENSE]
+        middle = [head for head, size in enumerate(columns) if size == 16]
         low = [head for head, size in enumerate(columns) if size in RANKS]
         buffer_row = store.layer_buffers[layer]
-        members = [_Member(first_rows[layer][head], head, columns[head]) for head in full + low]
-        Layer = _layer_type(store.heads)
-        counts = len(full), len(low)
-        inverses = (2**31 // max(count, 1) + 1 for count in counts)
-        table = Layer(store.slot_rows, buffer_row, buffer_row - store.heads, *counts, *inverses)
+        members = [_Member(first_rows[layer][head], head, columns[head]) for head in full + middle + low]
+        inverse = {count: 2**31 // max(count, 1) + 1 for count in map(len, (full, middle, low))}
+        table = _layer_type(store.heads, bool(middle))(
+            *(store.slot_rows, buffer_row, buffer_row - store.heads),
+            *(len(full), len(low), inverse[len(full)], inverse[len(low)]),
+            *((len(middle), inverse[len(middle)]) if middle else ()),
+        )
         table.members[: len(members)] = members
-        others = torch.tensor([size not in (*RANKS, uneven.DENSE) for size in columns])
+        others = torch.tensor([size not in (*RANKS, 16, uneven.DENSE) for size in columns])
         plan.append((table, [(False, *store._table(layer, others))] if others.any() else []))
     return plan
 
@@ -69,9 +75,11 @@ def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
     assert mixed.data_ptr() % 8 == 0 and out.data_ptr() % 8 == 0 and store.pool.data_ptr() % 16 == 0
     defines = (f"INT8={int(store.int8)}", f"PERIOD={store.period}", f"HEADS={heads}", f"KEY_HEADS={store.key_heads}")
     defines += (f"BIAS_BF16={int(dt_bias.dtype == torch.bfloat16)}",)  # as the model was loaded
-    if table.full + table.low:
+    middle = getattr(table, "middle", 0)
+    defines += (f"RANK_16={int(middle > 0)}",)
+    if table.full + middle + table.low:
         assert requests * heads**2 < 2**31  # for the kernel's way to divide
-        groups = requests * table.full + -(-requests * table.low // WARPS)
+        groups = requests * table.full + -(-requests * middle // 2) + -(-requests * table.low // WARPS)
         launch(
             function("decode.cu", "decode", defines),
             (groups, 1, 1),
