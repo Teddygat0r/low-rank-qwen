@@ -9,11 +9,11 @@ from lowrank_qwen import adaptive, uneven
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused kernels need a GPU")
 pytest.importorskip("lowrank_qwen.sglang_states")
 
-KEY_HEADS, HEADS, DIM, LAYERS, SLOTS = 16, 32, 128, 2, 40
+KEY_HEADS, DIM, LAYERS, SLOTS = 16, 128, 2, 40
 
 
-def normalised(x):  # to one per value head, as the model does it
-    x = x.float().repeat_interleave(HEADS // KEY_HEADS, dim=1)
+def normalised(x, heads):  # to one per value head, as the model does it
+    x = x.float().repeat_interleave(heads // KEY_HEADS, dim=1)
     return x / (x.square().sum(-1, keepdim=True) + 1e-6).sqrt()
 
 
@@ -43,7 +43,8 @@ def fastrebase(M, W, loading=1e-4):
 @pytest.mark.parametrize("period", [4, 8, 16])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int8])
 @pytest.mark.parametrize("rule", ["rebasis", "fastrebase"])
-def test_delayed_states_against_exact_arithmetic(rule, period, dtype):
+@pytest.mark.parametrize("HEADS", [32, 48])  # of Qwen3.5-4B and 9B, and of the 27B
+def test_delayed_states_against_exact_arithmetic(HEADS, rule, period, dtype):
     """Tokens from a small vocabulary, in heads that forget and write from almost nothing to almost everything.
 
     Many directions are then weak or empty and new keys nearly lie in the stored ones, as in real states.
@@ -61,8 +62,6 @@ def test_delayed_states_against_exact_arithmetic(rule, period, dtype):
 
     # All sizes that any period uses, 15.5 on average.
     sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
-    if int8:
-        sizes = torch.where(sizes == 16, 8, sizes)
     columns = torch.stack([sizes, sizes.flip(0)])
     shape = (INT8_ROW, 16 + period + 1) if int8 else (2 * DIM, 16 + period)
     pool = random(LAYERS, SLOTS, HEADS, *shape).to(torch.bfloat16 if int8 else dtype)
@@ -97,7 +96,7 @@ def test_delayed_states_against_exact_arithmetic(rule, period, dtype):
             store.decode(layer, torch.cat([x.flatten(1) for x in (q, k, v)], dim=1), a, b, A_log, dt_bias, batch, out)
             assert out[-1].abs().max() == 0
             decay, beta = (-A_log.exp() * F.softplus(a.float() + dt_bias)).exp()[:-1], b.float().sigmoid()[:-1]
-            query, key = normalised(q)[:-1] * DIM**-0.5, normalised(k)[:-1]
+            query, key = normalised(q, HEADS)[:-1] * DIM**-0.5, normalised(k, HEADS)[:-1]
             expected, exact = adaptive.dense_step(old[layer], query, key, v[:-1].float(), decay, beta)
             # Tokens in the buffer are exact, up to the precision they are stored in.
             new = store.expand(everything, slots)

@@ -4,6 +4,7 @@
 """
 
 import itertools
+from pathlib import Path
 
 import pytest
 import torch
@@ -13,12 +14,13 @@ from lowrank_qwen import uneven
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need a GPU")
 pytest.importorskip("lowrank_qwen.sglang_states")
 
-HEADS, DIM, LAYERS, SLOTS = 32, 128, 2, 9
-SIZES = (4, 8, uneven.DENSE)
+DIM, LAYERS, SLOTS = 128, 2, 9
+SIZES = (4, 8, 16, uneven.DENSE)
 
 
 @pytest.mark.parametrize("period", [4, 8])
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
+@pytest.mark.parametrize("HEADS", [32, 48])  # of Qwen3.5-4B and 9B, and of the 27B
 @pytest.mark.parametrize(
     "case",
     [
@@ -27,7 +29,7 @@ SIZES = (4, 8, uneven.DENSE)
         "zero keys", "huge", "tiny",
     ],
 )  # fmt: skip
-def test_fold_of_unusual_states(case, int8, period):
+def test_fold_of_unusual_states(case, HEADS, int8, period):
     from lowrank_qwen.sglang_adaptive.cuda.fold import fold
     from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore, pack_int8
 
@@ -36,7 +38,7 @@ def test_fold_of_unusual_states(case, int8, period):
     def random(*shape):
         return torch.randn(*shape, generator=generator, device="cuda")
 
-    sizes = torch.tensor([4, 8, 8, uneven.DENSE, 4, 8, 4, 4] * (HEADS // 8))
+    sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
     shape = (INT8_ROW, 16 + period + 1) if int8 else (2 * DIM, 16 + period)
     pool = torch.full((LAYERS, SLOTS, HEADS, *shape), float("nan"), dtype=torch.bfloat16, device="cuda")
     store = DelayedStore(pool, 16, DIM, DIM, torch.stack([sizes, sizes.flip(0)]), period, "rebasis", int8)
@@ -120,20 +122,23 @@ def test_fold_of_unusual_states(case, int8, period):
         assert cuda.mean() < 1.2 * triton.mean() + 0.001 and cuda.max() < 1.2 * triton.max() + 0.01
 
 
+@pytest.mark.parametrize("period", [4, 8])
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
-def test_rows_gigabytes_apart(int8, monkeypatch):
+@pytest.mark.parametrize("HEADS, LAYERS, many", [(32, 2, 12_000), (48, 48, 513)], ids=["two layers", "27B"])
+def test_rows_gigabytes_apart(HEADS, LAYERS, many, int8, period, monkeypatch):
     """A state may sit in another layer than its buffer, with many requests more than 2^31 bytes away."""
     from lowrank_qwen.sglang_adaptive.cuda import fold
     from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore, pack_int8
 
-    sizes, period = torch.tensor([4, 8, 8, uneven.DENSE, 4, 8, 4, 4] * (HEADS // 8)), 8
+    sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
     shape = (INT8_ROW, 16 + period + 1) if int8 else (2 * DIM, 16 + period)
     slots, everything, folded = torch.tensor([5, 0, 7], dtype=torch.int32, device="cuda"), slice(0, LAYERS), []
-    for slots_in_pool in (SLOTS, 11_000):
+    for slots_in_pool in (SLOTS, many):
         torch.manual_seed(0)  # the same states, and the same rounding of both kinds
         monkeypatch.setattr(fold, "_seeds", itertools.count(1))
         pool = torch.zeros(LAYERS, slots_in_pool, HEADS, *shape, dtype=torch.bfloat16, device="cuda")
-        store = DelayedStore(pool, 16, DIM, DIM, torch.stack([sizes, sizes.flip(0)]), period, "rebasis", int8)
+        columns = torch.stack([sizes, sizes.flip(0)] * (LAYERS // 2))
+        store = DelayedStore(pool, 16, DIM, DIM, columns, period, "rebasis", int8)
         state = torch.randn(LAYERS, len(slots), HEADS, DIM, DIM, device="cuda")
         store.compress(everything, slots, state * 0.7 ** torch.arange(DIM, device="cuda"))
         tokens = torch.randn(LAYERS, HEADS, len(slots), period, 2 * DIM, device="cuda")
@@ -148,3 +153,50 @@ def test_rows_gigabytes_apart(int8, monkeypatch):
         del pool, store
     assert distance > 2**31 and folded[0].isfinite().all()
     assert torch.equal(*folded)
+
+
+@pytest.mark.parametrize("period", [4, 8])
+@pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
+@pytest.mark.parametrize("HEADS", [32, 48])  # of Qwen3.5-4B and 9B, and of the 27B
+@pytest.mark.parametrize("case", ["rank 8, a", "rank 8, b", "rank 16"])
+def test_nearly_dependent_keys(case, HEADS, int8, period):
+    """States on which the write-back once divided rounding errors by rounding errors, and lost up to 5 times the state.
+
+    A late token wipes out most of a state, and the keys of the others nearly repeat. Each of the 1152 or 1728 states
+    here is the same one with its columns in another order and with other signs, which changes only the rounding.
+    A period of 4 gets the last 4 of the 8 tokens, whose keys nearly repeat too.
+    """
+    from lowrank_qwen.sglang_adaptive.cuda.fold import fold
+    from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore, pack_int8
+
+    saved = torch.load(Path(__file__).parent / "data" / "nearly_dependent_keys.pt")[case]
+    rank = len(saved["rows"]) - 8
+    kept = [*range(rank), *range(rank + 8 - period, rank + 8)]
+    batch, slots = (LAYERS, HEADS, 18), torch.arange(18, dtype=torch.int32, device="cuda")
+    generator = torch.Generator("cuda").manual_seed(0)
+    halves = []
+    for half in saved["rows"][kept].cuda().float().split(DIM, dim=-1):
+        order = torch.rand(*batch, 1, DIM, generator=generator, device="cuda").argsort(-1)
+        signs = torch.randint(0, 2, (*batch, 1, DIM), generator=generator, device="cuda") * 2 - 1
+        halves.append(half.expand(*batch, -1, -1).gather(-1, order.expand(*batch, len(half), DIM)) * signs)
+    rows = torch.cat(halves, dim=-1)
+
+    shape = (INT8_ROW, rank + period + 1) if int8 else (2 * DIM, rank + period)
+    pool = torch.zeros(LAYERS, len(slots), HEADS, *shape, dtype=torch.bfloat16, device="cuda")
+    store = DelayedStore(pool, 16, DIM, DIM, torch.full((LAYERS, HEADS), rank), period, "rebasis", int8)
+    everything = slice(0, LAYERS)
+    store.compress(everything, slots, (rows[..., :rank, :DIM].mT @ rows[..., :rank, DIM:]).transpose(1, 2))
+    for first_rows, layer in zip(store.buffer_rows, rows[..., rank:, :], strict=True):
+        store.pool.view(-1, store.row)[store._rows(first_rows, period, slots)] = (
+            pack_int8(layer) if int8 else layer.bfloat16()
+        )
+    if not int8:  # exactly the rows that failed
+        for first_rows, layer in zip(store.first_rows, rows[..., :rank, :], strict=True):
+            store.pool.view(-1, store.row)[store._rows(first_rows, rank, slots)] = layer.bfloat16()
+    store.totals[:, slots.long()] = saved["totals"][-period:].cuda()
+    exact = store.expand(everything, slots).double()
+    fold(store, slots)
+    store.reset(slots)
+    lost = (store.expand(everything, slots).double() - exact).flatten(-2).norm(dim=-1) / exact.flatten(-2).norm(dim=-1)
+    print(f"{case}: lost {lost.mean():.5f} of the state, at most {lost.max():.5f}")
+    assert lost.max() < 0.02  # false for NaN too
