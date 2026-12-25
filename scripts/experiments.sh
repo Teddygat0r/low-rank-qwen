@@ -265,7 +265,7 @@ code)
                 LABEL=$config-49k MAX_BATCH=44 bench 00:28:00 $config livecodebench:131 --part $part/3 --max-tokens 49152 \
                     --out-dir results/compare/Qwen3.5-27B
             done
-            echo "then: python scripts/bench.py --merge --label $config-49k --out-dir results/compare/Qwen3.5-27B livecodebench:131" >&2
+            echo "then: python scripts/bench.py --merge --label $config-49k --max-tokens 49152 --out-dir results/compare/Qwen3.5-27B livecodebench:131" >&2
         done
         ;;
     *)
