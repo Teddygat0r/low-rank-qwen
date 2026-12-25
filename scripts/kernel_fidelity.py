@@ -76,8 +76,8 @@ def make_store(columns: torch.Tensor, config: AdaptiveState, requests: int, key_
     return DelayedStore(pool, key_heads, dim, dim, columns[None], config.period, config.rule, int8)
 
 
-def use_store(layer, columns: torch.Tensor, config: AdaptiveState) -> list:
-    """Make the PyTorch `layer` keep its states in a store. Returns the hooks to remove."""
+def use_store(layer, columns: torch.Tensor, config: AdaptiveState, change=None) -> list:
+    """Make the PyTorch `layer` keep its states in a store, which `change` may modify. Returns the hooks to remove."""
     seen = {}
     hooks = [
         module.register_forward_hook(lambda _, inputs, output, name=name: seen.update({name: output}))
@@ -88,6 +88,8 @@ def use_store(layer, columns: torch.Tensor, config: AdaptiveState) -> list:
         requests, length, heads, dim = value.shape
         each = heads // layer.num_k_heads
         store = make_store(columns, config, requests, layer.num_k_heads, dim)
+        if change is not None:
+            change(store)
         slots = torch.arange(requests, dtype=torch.int32, device="cuda")
         store.compress(slice(0, 1), slots, torch.zeros(1, requests, heads, dim, dim, device="cuda"))
         mixed = torch.cat([x.flatten(2) for x in (query[:, :, ::each], key[:, :, ::each], value)], dim=-1).bfloat16()

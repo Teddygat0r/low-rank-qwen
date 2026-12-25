@@ -1,0 +1,250 @@
+"""Where along a text, and from which states, does the drift from full-size states come? (needs one GPU)
+
+    sbatch -p background --time=00:10:00 slurm/python.sbatch scripts/drift_where.py --save FOLDER \\
+        adaptive-u16-rebasis-bf16-w8 adaptive-u16-rebasis-bf16-w8+full:size=8 adaptive-u16-rebasis-bf16+sizes:w8
+
+Like `scripts/kernel_fidelity.py`, but it keeps the numbers of every single token. The texts are HMMT answers of the
+dense model: `--whole` of them end before `--length` tokens, the others are the start of longer ones. Behind
+the name of a configuration may stand changes, each after a `+`:
+
+* `cuda`: the kernels in plain CUDA;
+* `equal:R`: rank R for every state; `avg:N`: another average; `sizes:w8`, `sizes:w8r16` or `sizes:w1`: the sizes that
+  are chosen when states are cut back every 8 tokens (without and with rank 16) or every token;
+* `full:WHICH`: full size for some of the states, and `only:WHICH`: full size for all others. WHICH is `size=4`,
+  `layers=0-5` (of the linear-attention layers), or `top=32`, the most costly ones at the size they have;
+* `weighted`: a cut counts every coordinate of the values and of the keys with a weight per head, from `--weights`
+  (`scripts/cut_lab.py`). Simulated around the kernels, by scaling the rows before a cut and back after it;
+* `costs:WAY`: sizes from the costs that `scripts/cut_lab.py` measured in `--weights` for a WAY to cut.
+
+Per token it saves the KL divergence, how likely each model finds the token that follows, the first choice of each and
+its probability, the entropy of the dense model, and how much the two distributions that a server samples from
+(presence penalty, top 20, top 95%) differ: the probability that the two pick a different token at best.
+"""
+
+import argparse
+import functools
+import json
+import os
+import time
+
+import torch
+
+os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis-bf16")
+
+from kernel_fidelity import SLICE, parse, use_store
+from lowrank_qwen import uneven
+from lowrank_qwen.data import BENCHMARKS, REASONING_SAMPLING
+from lowrank_qwen.hf_reference import linear_attention_layers, load_model, set_state_basis
+from lowrank_qwen.sglang_adaptive import cuda
+
+
+def answers(tokenizer, paths: list[str], count: int, length: int, complete: int):
+    """`count` texts of at most `length` tokens, `complete` of them whole answers: ids `[count, length]`, where each ends and its answer starts, names."""
+    prompts = {problem.id: problem.prompt for problem in BENCHMARKS["hmmt"](10**6).problems}
+    texts, whole, seen = [], [], set()
+    for path in paths:
+        with open(path) as file:
+            for answer in json.load(file)["problems"]:
+                problem, size = answer["id"].split("/")[0], answer["prompt_tokens"] + answer["completion_tokens"]
+                ended = answer["finish_reason"] == "stop" and size < length - 64
+                room = sum(whole) < complete if ended else len(whole) - sum(whole) < count - complete
+                if problem in seen or not room or size < (length // 2 if ended else length + 64):
+                    continue
+                chat = [{"role": "user", "content": prompts[answer["id"]]}]
+                start = tokenizer.apply_chat_template(
+                    chat, tokenize=False, add_generation_prompt=True, enable_thinking=True
+                )
+                ids = tokenizer(start + answer["response"] + "<|im_end|>", add_special_tokens=False).input_ids[:length]
+                seen.add(problem)
+                whole.append(ended)
+                texts.append((ids, answer["prompt_tokens"], f"{os.path.basename(path)}:{answer['id']}"))
+                if len(texts) == count:
+                    break
+        if len(texts) == count:
+            break
+    assert len(texts) == count, f"only {len(texts)} texts"
+    tokens = torch.zeros(count, length, dtype=torch.long)
+    for row, (ids, *_) in zip(tokens, texts, strict=True):
+        row[: len(ids)] = torch.tensor(ids)
+    return tokens, [len(x[0]) for x in texts], [x[1] for x in texts], [x[2] for x in texts]
+
+
+def choose(text: str, columns: torch.Tensor, cost: torch.Tensor) -> torch.Tensor:
+    """Which states `[layers, heads]` a WHICH of the docstring means."""
+    kind, value = text.split("=")
+    if kind == "size":
+        return columns == int(value)
+    if kind == "layers":
+        first, last = map(int, value.split("-"))
+        return ((index := torch.arange(len(columns))) >= first).logical_and(index <= last)[:, None].expand_as(columns)
+    assert kind == "top", text
+    here = cost.gather(1, columns.flatten()[:, None].clamp_max(128))[:, 0].where(columns.flatten() < uneven.DENSE, 0.0)
+    return (here.argsort(descending=True).argsort() < int(value)).view_as(columns)
+
+
+def costs_from_lab(lab: dict, way: str) -> torch.Tensor:
+    """The predicted KL divergence `[states, 129]` at ranks 4, 8 and 16, averaged over the texts; elsewhere it is 0."""
+    cost = torch.zeros(next(iter(lab["runs"].values()))["cost"].shape[1], 129)
+    for rank in (4, 8, 16):
+        found = [run["cost"][64:].mean(0) for (_, kind, size), run in lab["runs"].items() if (kind, size) == (way, rank)]
+        cost[:, rank] = torch.stack(found).mean(0)
+    return cost
+
+
+def weights_from_lab(lab: dict, shape: tuple[int, int], ridge: float = 0.03) -> torch.Tensor:
+    """What to scale the rows `left | right` with, `[layers, heads, 256]`."""
+    squared = []
+    for x in lab["weights"]:
+        x = x.diagonal(dim1=-2, dim2=-1)
+        squared.append(x / x.mean(-1, keepdim=True).clamp_min(1e-30) + ridge)
+    return torch.cat(squared, dim=-1).sqrt().view(*shape, -1).float()
+
+
+def cut_weighted(store, weights: torch.Tensor) -> None:
+    """Make the folds of `store` (one layer) work on rows scaled with `weights` `[heads, 256]`."""
+    fold, places, scales, kept = store.fold, [], [], []
+    slots = torch.arange(store.pool.shape[1], device="cuda")
+    for head, size in enumerate(store.columns[0].tolist()):
+        if size == uneven.DENSE:
+            continue
+        for first, count in ((store.first_rows, size), (store.buffer_rows, store.period)):
+            index = store._rows(first[0, head : head + 1], count, slots).flatten()
+            places.append(index)
+            scales.append(weights[head].expand(len(index), -1))
+            kept.append(torch.full_like(index, first is store.first_rows, dtype=torch.bool))
+    if not places:
+        return
+    places, scales, kept = torch.cat(places), torch.cat(scales), torch.cat(kept)
+    places_kept, scales_kept, rows = places[kept], scales[kept], store.pool.view(-1, store.row)
+
+    def weighted(slots):
+        rows[places] = (rows[places].float() * scales).to(rows.dtype)
+        fold(slots)
+        rows[places_kept] = (rows[places_kept].float() / scales_kept).to(rows.dtype)
+
+    store.fold = weighted
+
+
+def setup(text: str, model: str, shape: tuple[int, int], lab: dict | None = None):
+    """The configuration, its columns `[layers, heads]`, the kernels to take from `cuda`, and the weights of the cut."""
+    name, *changes = text.split("+")
+    config, full = parse(name)
+    cost, average = torch.load(uneven.cost_file(model), weights_only=True)["costs"]["output"], config.rank
+    ranks = uneven.ranks_for(config.period, config.rank_16)
+    kernels, final, weights = frozenset(), [], None
+    columns = torch.full(shape, uneven.DENSE) if full else None
+    for change in changes:
+        kind, _, value = change.partition(":")
+        if kind == "cuda":
+            kernels = frozenset(["decode", "fold"])
+        elif kind == "equal":
+            columns = torch.full(shape, int(value))
+        elif kind == "avg":
+            average = int(value)
+        elif kind == "weighted":
+            weights = weights_from_lab(lab, shape)
+        elif kind == "costs":
+            cost = costs_from_lab(lab, value)
+        elif kind == "sizes":
+            ranks = {"w8": (4, 8), "w8r16": (4, 8, 16), "w1": (4, 8, 16)}[value]
+        else:
+            final.append((kind, value))
+    if columns is None:
+        columns = uneven.allocate(cost, average, ranks).view(shape)
+    for kind, value in final:
+        chosen = choose(value, columns, cost)
+        columns = columns.where(chosen if kind == "only" else ~chosen, uneven.DENSE)
+    return config, columns, kernels, weights
+
+
+def sampled(logits: torch.Tensor, seen: torch.Tensor) -> torch.Tensor:
+    """The distribution that the server draws from. `seen` marks the tokens that the answer already has."""
+    logits = logits - REASONING_SAMPLING["presence_penalty"] * seen
+    p, order = logits.softmax(-1).topk(REASONING_SAMPLING["top_k"], dim=-1)
+    p = p * (p.cumsum(-1) - p < REASONING_SAMPLING["top_p"] * p.sum(-1, keepdim=True))
+    return torch.zeros_like(logits).scatter(-1, order, p / p.sum(-1, keepdim=True))
+
+
+def compare(model, ours: torch.Tensor, dense: torch.Tensor, tokens: torch.Tensor, first_seen: torch.Tensor) -> dict:
+    """The numbers `[tokens - 1]` of one text, from the last hidden states of both models."""
+    result = {}
+    for start in range(0, len(tokens) - 1, SLICE):
+        part = slice(start, min(start + SLICE, len(tokens) - 1))
+        a, b = (model.lm_head(x[part]).float() for x in (ours, dense))
+        seen = first_seen <= torch.arange(part.start, part.stop, device=tokens.device)[:, None]
+        overlap = torch.minimum(sampled(a, seen), sampled(b, seen)).sum(-1)
+        a, b = a.log_softmax(-1), b.log_softmax(-1)
+        following = tokens[part.start + 1 : part.stop + 1, None]
+        numbers = {
+            "kl": (b.exp() * (b - a)).sum(-1),
+            "entropy": -(b.exp() * b).sum(-1),
+            "differ": 1 - overlap,
+            "ours": a.gather(-1, following)[:, 0],  # log-probability of the token that follows
+            "dense": b.gather(-1, following)[:, 0],
+            "dense_top_p": b.amax(-1).exp(),
+            "ours_top_p": a.amax(-1).exp(),
+            "ours_of_dense_top": a.gather(-1, b.argmax(-1, keepdim=True))[:, 0].exp(),
+            "dense_top": b.argmax(-1).int(),
+            "ours_top": a.argmax(-1).int(),
+        }
+        for name, x in numbers.items():
+            result.setdefault(name, []).append(x.cpu())
+    return {name: torch.cat(x) for name, x in result.items()}
+
+
+@torch.no_grad()
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("configurations", nargs="+")
+    parser.add_argument("--model", default="Qwen/Qwen3.5-4B")
+    parser.add_argument("--transcripts", nargs="+", required=True)
+    parser.add_argument("--count", type=int, default=16)
+    parser.add_argument("--length", type=int, default=32768)
+    parser.add_argument("--whole", type=int, default=8, help="how many of the texts are answers up to their end")
+    parser.add_argument("--save", required=True)
+    parser.add_argument("--weights", help="a file of scripts/cut_lab.py, for `weighted` and `costs`")
+    args = parser.parse_args()
+
+    model, tokenizer = load_model(args.model)
+    tokens, ends, starts, names = answers(tokenizer, args.transcripts, args.count, args.length, args.whole)
+    tokens = tokens.cuda()
+    layers = list(linear_attention_layers(model).values())
+    os.makedirs(args.save, exist_ok=True)
+    torch.save({"tokens": tokens.cpu(), "ends": ends, "starts": starts, "names": names}, f"{args.save}/texts.pt")
+    print(args.model, list(zip(names, ends, strict=True)), flush=True)
+    dense = torch.cat([model.model(part, use_cache=False).last_hidden_state for part in tokens.split(4)])
+    vocabulary = model.lm_head.weight.shape[0]
+    first_seen = torch.full((args.count, vocabulary), 10**9, device="cuda")
+    for row, text, start, end in zip(first_seen, tokens, starts, ends, strict=True):
+        places = torch.arange(start, end, device="cuda")
+        row.scatter_reduce_(0, text[start:end], places, "amin")
+    lab = torch.load(args.weights, weights_only=False) if args.weights else None
+    for name in args.configurations:
+        torch.manual_seed(0)
+        started = time.time()
+        config, columns, cuda.ENABLED, weights = setup(name, args.model, (len(layers), layers[0].num_v_heads), lab)
+        change = [None] * len(layers)
+        if weights is not None:
+            change = [functools.partial(cut_weighted, weights=x) for x in weights.cuda()]
+        hooks = [hook for x in zip(layers, columns, change) for hook in use_store(x[0], x[1], config, x[2])]
+        hidden = model.model(tokens, use_cache=False).last_hidden_state
+        for hook in hooks:
+            hook.remove()
+        set_state_basis(model, None)
+        result = [
+            compare(model, hidden[i, :end], dense[i, :end], tokens[i, :end], first_seen[i])
+            for i, end in enumerate(ends)
+        ]
+        torch.save({"columns": columns, "texts": result}, f"{args.save}/{name}.pt")
+        kl = torch.stack([x["kl"][start:].mean() for x, start in zip(result, starts, strict=True)])
+        differ = torch.stack([x["differ"][start:].mean() for x, start in zip(result, starts, strict=True)])
+        sizes = {size: int((columns == size).sum()) for size in columns.unique().tolist()}
+        print(
+            f"{name:55} KL {kl.mean():.5f} +- {kl.std() / len(kl) ** 0.5:.5f} | another token {100 * differ.mean():.2f}% | "
+            f"average {columns.float().mean():.1f} {sizes} | {time.time() - started:.0f} s",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
