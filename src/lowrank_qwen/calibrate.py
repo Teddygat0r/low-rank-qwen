@@ -4,7 +4,7 @@
     python -m lowrank_qwen.calibrate --model-path my-org/my-qwen3.5 --texts my-texts.jsonl --out my-ranks.pt
     python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ranks.pt
 
-Needs one GPU that holds the model, and a few minutes. From Python: `calibrate(model_path, texts)`.
+Needs one GPU that holds the model, and 4 to 12 minutes. From Python: `calibrate(model_path, texts)`.
 
 The file holds the cost of every state at every rank, not the ranks themselves: `uneven.allocate` picks
 those when the server starts. So one calibration serves every average rank and every write-back period.
