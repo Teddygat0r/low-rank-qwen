@@ -979,12 +979,78 @@ Later, on SGLang 1.0 with the CUDA kernels, cutting back every 8 tokens. Dense g
 - The answers are graded by the official runner inside a sandbox (`src/lowrank_qwen/livecodebench.py`, which also says how
   to fetch the files). Grading all 346 programs a second time gave the same verdicts.
 
+### The CUDA kernels on Qwen3.5-27B
+
+The 27B has 48 linear-attention layers with 48 heads, three times as many states as the 4B and 9B (24 x 32).
+`adaptive-u16-rebasis-int8-w8` (uneven ranks 4, 8 or dense, average 16, written back every 8 tokens) with the kernels
+in CUDA runs there without a change to the kernels. **Its successor is `adaptive-u16-rebasis-int8-w8-r16`,** which may
+also give a state rank 16: without that it loses points on HMMT on the 4B and 9B, which GSM8K is too easy to show. The
+successor is as fast (second table); its accuracy on the 27B is untested beyond 200 GSM8K problems.
+
+Tokens per second on one H200, median of 2 runs, `src/` as of commit `f7e3033`. The last three rows use
+`--decode-attention-backend flashinfer`:
+
+| prompt tokens | 128 | 128 | 128 | 128 | 128 | 4k | 4k | 4k | 4k | 16k | 16k | 16k | state per request |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **requests at once** | **1** | **8** | **32** | **128** | **256** | **1** | **8** | **32** | **128** | **1** | **8** | **32** | |
+| SGLang as shipped | 69.4 | 511 | 1770 | 4400 | 5466 | 68.9 | 494 | 1594 | 3408 | 67.8 | 452 | 1202 | 144 MiB |
+| SGLang, bf16 | 69.7 | 530 | 1905 | 5206 | 6741 | 69.2 | 512 | 1703 | 3844 | 68.2 | 467 | 1267 | 72 MiB |
+| SGLang, bf16, FlashInfer kernel | **70.4** | 529 | 1920 | 5351 | 6938 | **69.9** | 512 | 1714 | 3885 | **68.8** | 467 | 1272 | 72 MiB |
+| LeapQuant | 68.0 | 520 | 1947 | 5736 | 7593 | 67.6 | 506 | 1740 | 4124 | 66.6 | 461 | 1296 | 144 MiB reserved |
+| ours, bf16 | 70.1 | 540 | 2062 | 6299 | 8515 | 69.6 | 522 | 1821 | 4373 | 68.6 | 475 | 1330 | 27 MiB |
+| ours, int8 | 70.2 | **543** | **2074** | **6471** | **8818** | 69.8 | **525** | **1836** | **4459** | 68.7 | **477** | **1341** | 15 MiB |
+| *ours, int8, against the best baseline* | 1.00x | 1.03x | 1.07x | 1.13x | 1.16x | 1.00x | 1.03x | 1.06x | 1.08x | 1.00x | 1.02x | 1.03x | |
+| SGLang, bf16, FlashInfer kernel | **70.0** | 528 | 1916 | 5380 | 6839 | **69.7** | 511 | 1722 | 4094 | **68.7** | 468 | 1302 | |
+| LeapQuant | 67.3 | 518 | 1942 | 5796 | 7723 | 67.0 | 502 | 1747 | 4363 | 66.0 | 460 | 1332 | |
+| ours, int8 | 69.8 | **541** | **2067** | **6491** | **8781** | 69.5 | **524** | **1844** | **4748** | 68.5 | **478** | **1374** | |
+
+Runs in one server differ by at most 2.4%, except ours with FlashInfer attention at 256 requests (8607 and 8955).
+Each server was started once. Larger batches with long prompts, and 64k prompts, were left out.
+
+With rank 16 (`-r16`), tokens per second with 128-token prompts, median of 3 runs, commit `d524133`:
+
+| requests at once | 32 | 128 | 256 | state per request |
+|---|---:|---:|---:|---:|
+| average 16, without rank 16 | 2074 | 6471 | 8843 | 15 MiB |
+| average 16, with rank 16 | 2072 | 6460 | 8803 | 15 MiB |
+| average 20, with rank 16 | 2068 | 6409 | 8757 | 17 MiB |
+
+Another server with the second setup gave 2072, 6316 and 8783. It solves 195 of 200 GSM8K problems, dense 194.
+
+Milliseconds per decode step at 256 chats, without rank 16:
+
+| | state, every token | state, writing back | attention | rest | GPU idle | step |
+|---|---:|---:|---:|---:|---:|---:|
+| dense, bf16 | 12.50 | | 2.47 | 23.27 | 0.29 | 38.53 |
+| ours, int8 | 1.46 | 0.38 | 2.59 | 24.07 | 0.31 | 28.82 |
+
+States that cost nothing would make our step only 7% faster: the rest of the model takes 84% of it.
+
+GSM8K, 1000 problems, paired by problem: dense 96.6%, ours int8 97.0% (+0.4 ± 0.6), LeapQuant 96.5% (-0.1 ± 0.2).
+
+Estimated change of the output (KL divergence per token, `scripts/calibrate_ranks.py`) and the ranks chosen for it:
+
+| | average | 4B | 9B | 27B | 27B: states at rank 4 / 8 / 16 / dense |
+|---|---:|---:|---:|---:|---:|
+| ranks 4, 8, dense (used above) | 16 | 0.0074 | 0.0055 | 0.0146 | 1216 / 672 / - / 416 |
+| ranks 4, 8, 16, dense | 16 | 0.0037 | 0.0029 | 0.0080 | 1054 / 489 / 416 / 345 |
+| ranks 4, 8, dense | 12 | 0.0124 | 0.0090 | 0.0356 | 1532 / 498 / - / 274 |
+| ranks 4, 8, 16, dense | 12 | 0.0070 | 0.0054 | 0.0203 | 1374 / 417 / 292 / 221 |
+
+- **Rank 16 nearly halves the estimated error**, on the 27B as on the smaller models.
+- The 27B's mean is about twice the 4B's because of one of the 24 texts (0.17 at average 16 without rank 16). Its median
+  text is better: 0.0032 against 0.0058.
+
+To repeat it: `scripts/experiments.sh 27b ranks`, `speed`, `profile` and `code CONFIG...` (LiveCodeBench, with answers cut
+at 49,152 tokens to fit into jobs of 30 minutes; dense solves 96 of 131, with 21 answers cut off). `hmmt CONFIG...` is
+prepared but has not been run.
+
 ### Limits
 
 - `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is much better. That uneven
   ranks lose nothing on HMMT holds to about 2 points at average 16 and 4 points at average 12: 63 problems and 3
   runs per model cannot show less.
-- Uneven ranks are calibrated per model, on the 4B and the 9B so far, and only built for `rebasis`.
+- Uneven ranks are calibrated per model, on the 4B, 9B and 27B so far, and only built for `rebasis`.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
   the price of the extra prompt work.
