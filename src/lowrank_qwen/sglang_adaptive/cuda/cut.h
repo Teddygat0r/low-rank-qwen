@@ -50,7 +50,7 @@ struct alignas(16) CutSpace {
     float K[16][18];
     float solved[2][2][16][4], factor[2][2][16][4];  // [step / 4][columns of U, rows of L][place][step % 4]
     float XY[2][2][16][4];                           // [kept row / 4][Y, X][row of the state][kept row % 4]
-    float M[8][8], least[8];
+    float M[8][8];
     int row_at[16];  // the pivots, then the other rows
     FN float& at(float (&a)[2][2][16][4], int side, int row, int k) { return a[k >> 2][side][row][k & 3]; }
 };
@@ -207,11 +207,6 @@ FN void cut(CutSpace& sm, Gram GA, const Gram& GB, Coefficients& to, int t) {
         mma_tf32(c, y0, row_y[k] - y0, y1, row_y[k + 1] - y1, row_x[k], row_x[k + 1]);
     }
     *(float2*)&sm.M[g][c0] = {c[0] + c[2], c[1] + c[3]};
-    // A row may be a mix of others, or empty. What rounding leaves of it is relative to its coefficients.
-    float square = row_x[0] * row_x[0] + row_x[1] * row_x[1] + row_x[2] * row_x[2] + row_x[3] * row_x[3];
-    square += __shfl_sync(ALL, square, t ^ 1);
-    square += __shfl_sync(ALL, square, t ^ 2);
-    if (l == 0) sm.least[g] = 4 * NEGLIGIBLE * square + 1e-30f;
     __syncwarp();
 
     // Forward substitution on the columns of M (`m`) and those of X and Y (`v`).
@@ -221,13 +216,15 @@ FN void cut(CutSpace& sm, Gram GA, const Gram& GB, Coefficients& to, int t) {
         m[k] = x.x, m[k + 1] = x.y, m[k + 2] = x.z, m[k + 3] = x.w;
         v[k] = y.x, v[k + 1] = y.y, v[k + 2] = y.z, v[k + 3] = y.w;
     }
-    const float least = sm.least[t & 7];
     UNROLL for (int k = 0; k < R; k++) {
         UNROLL for (int s = 0; s < k; s++) {
             const float u = __shfl_sync(ALL, m[s], k);
             m[k] -= u * m[s], v[k] -= u * v[s];
         }
-        const float root = __shfl_sync(ALL, reciprocal_root(fmaxf(m[k], least)), k);
+        // What is left of a row may be nothing but rounding errors, for example where keys repeat. They grow with the
+        // square of its coefficients, which half of the threads have here: `v` is still to be scaled.
+        const float most = real(__reduce_max_sync(ALL, side ? bits(fabsf(v[k])) : 0));
+        const float root = __shfl_sync(ALL, reciprocal_root(fmaxf(m[k], 4 * NEGLIGIBLE * most * most + 1e-30f)), k);
         m[k] *= root, v[k] *= root;
     }
     UNROLL for (int k = 0; k < R; k++) to[k][side][me] = v[k];
