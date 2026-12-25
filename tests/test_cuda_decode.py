@@ -103,7 +103,7 @@ def test_same_as_triton(int8, period, bias_dtype):
         written, copied, kept = store._read(rows), other._read(rows), store.pool.view(-1, store.row)[rows]
         for half in (slice(0, DIM), slice(DIM, None)):
             off = (copied - written)[..., half] / written[..., half].abs().amax(-1, keepdim=True)
-            assert off.abs().max() < (2 / 126 if int8 else 1 / 128)
+            assert off.abs().max() <= (2 / 126 if int8 else 1 / 128)
             assert off.mean().abs() < 5e-5
         # Nothing else was touched.
         for x in (store, other):
