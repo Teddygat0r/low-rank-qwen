@@ -3,6 +3,8 @@ name = "lowrank-qwen"
 version = "0.1.0"
 description = "Low-rank compression of the recurrent state of Qwen3.5's Gated DeltaNet layers, served with SGLang"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Joshua Zhang" }]
 requires-python = ">=3.12,<3.13"
 dependencies = [
