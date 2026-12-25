@@ -49,6 +49,8 @@ EOF
 # low-rank factors; `adaptive-u16-rebasis[-bf16]` with uneven ranks that average 16), a published method (`record-spectra` only records dense states; see
 # sglang_baselines/plugin.py), or the name of a basis in artifacts/bases/ (one fixed basis).
 # `dense-flashinfer[-bf16]` and `dense-cutedsl[-bf16]` are stock SGLang with one of its other decode kernels.
+# `dense-mtp<n>-bf16` guesses n tokens ahead with the model's extra head; it needs more memory outside the cache, so use at
+# most MAX_BATCH=256 MEM_FRACTION=0.65.
 # Other engines, installed by scripts/setup_engines.sh: `vllm[-bf16]`, `vllm-replay[-bf16]` (with ReplaySSM) and
 # `trtllm[-bf16]`. They speak the OpenAI protocol, so $ENGINE is `openai` for them and `sglang` otherwise.
 # $MAX_BATCH (default 256) is the most requests that run at once. Every server gets the same limits.
@@ -64,6 +66,11 @@ start_server() {
     dense-flashinfer-bf16 | dense-cutedsl-bf16)
         local kernel=${config#dense-}
         SGLANG_ARGS="${SGLANG_ARGS:-} --linear-attn-decode-backend ${kernel%-bf16} --mamba-ssm-dtype bfloat16"
+        ;;
+    dense-mtp[1-9]-bf16)
+        local guesses=${config:9:1}
+        SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16 --speculative-algorithm NEXTN --speculative-eagle-topk 1"
+        SGLANG_ARGS+=" --speculative-num-steps $guesses --speculative-num-draft-tokens $((guesses + 1))"
         ;;
     vllm* | trtllm*) ;;
     dense-replay) SGLANG_ARGS="${SGLANG_ARGS:-} --enable-linear-replayssm" ;;
