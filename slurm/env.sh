@@ -4,6 +4,7 @@
 CLUSTER_ENV="$HOME/.claude/skills/coriander-slurm/scripts/env.sh"
 if [ -f "$CLUSTER_ENV" ]; then source "$CLUSTER_ENV"; fi
 
+export DO_NOT_TRACK=1 VLLM_NO_USAGE_STATS=1 MODULAR_TELEMETRY_ENABLED=false MAX_SERVE_DISABLE_TELEMETRY=1  # send nothing out
 export HF_HUB_OFFLINE=1             # the model and datasets are already in the shared cache
 export PATH="$PWD/${VENV:-.venv}/bin:$PATH"  # SGLang compiles a few kernels at startup with the venv's ninja
 
