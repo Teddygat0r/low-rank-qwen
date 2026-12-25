@@ -238,6 +238,7 @@ FN void fold_low_rank_int8(const Pool& pool) {
             UNROLL for (int h = 0; h < 2; h++) load(raw[side][s][h], from + side * DIM + 64 * h);
     }
 
+    Random random = {pool.seed ^ (blockIdx.y * 0x85ebca6b + blockIdx.x * 0xc2b2ae35 + t) * 0x27d4eb2f};
     float unit;
     {
         const Weights<P> weights(total);
@@ -260,12 +261,15 @@ FN void fold_low_rank_int8(const Pool& pool) {
         unit = reciprocal(to_unit);
         const float factor = BYTE * (side ? mine : weight * to_unit * reciprocal(row_unit));
         UNROLL for (int q = 0; q < 4; q += 2) {
-            const u32 both = to_f16(s[q] * factor, s[q + 1] * factor);
+            const u32 both = round_factors(s[q] * factor, s[q + 1] * factor, random.next());
             sm.factor[side][q][n] = both, sm.factor[side][q + 1][n] = both >> 16;
         }
         const float scale = side ? 0.25f : 4 * weights.stored * to_unit;
-        const u32 top[4] = {to_f16(x[0] * scale, x[2] * scale), to_f16(x[1] * scale, x[3] * scale),
-                            to_f16(x[4] * scale, x[6] * scale), to_f16(x[5] * scale, x[7] * scale)};
+        u32 top[4];
+        UNROLL for (int k = 0; k < 4; k++) {  // the numbers have 8 bits, so a decay very close to 1 is lost here as well
+            const int at = 4 * (k >> 1) + (k & 1);
+            top[k] = round_factors(x[at] * scale, x[at + 2] * scale, random.next());
+        }
         store((char*)&sm.top[side][4 * me], top);
         __syncwarp();
     }
@@ -307,7 +311,6 @@ FN void fold_low_rank_int8(const Pool& pool) {
             const char* from = row(old[n] + i) + 16 * g;
             UNROLL for (int side = 0; side < 2; side++) load(raw[side][n][i], from + side * DIM);
         }
-    Random random = {pool.seed ^ (blockIdx.y * 0x85ebca6b + blockIdx.x * 0xc2b2ae35 + t) * 0x27d4eb2f};
     u32 noise[4] = {random.next()}, more_noise = random.next();
     UNROLL for (int k = 1; k < 4; k++) noise[k] = noise[k - 1], step(noise[k], FACTOR_A);
     UNROLL for (int side = 0; side < 2; side++) {
@@ -349,7 +352,8 @@ FN void fold_low_rank_int8(const Pool& pool) {
         most = larger_f16(most, __shfl_sync(ALL, most, t ^ 4));
         const float in_unit = side ? 1.f : unit;
         const float scale[2] = {scale_for(low_f16(most) * in_unit), scale_for(high_f16(most) * in_unit)};
-        const u32 factors = to_f16(in_unit * STEP * reciprocal(scale[0]), in_unit * STEP * reciprocal(scale[1]));
+        const u32 factors = round_factors(in_unit * STEP * reciprocal(scale[0]), in_unit * STEP * reciprocal(scale[1]),
+                                          random.next());
         if (!(g & 1)) UNROLL for (int n = 0; n < 2; n++) sm.scales[2 * l + n][side][g >> 1] = bits(scale[n]) >> 16;
         u32 made[2][4];
         UNROLL for (int k = 0; k < 4; k++) {
@@ -467,8 +471,9 @@ FN void fold_dense_int8(const Pool& pool) {
         u32 new_scales[2][2];
         UNROLL for (int h = 0; h < 2; h++) {
             u32 c[2][8], most[2];
-            const Scale scale0(old_scale[i][h] * to_unit, old_scale[i][h] * to_unit);
-            const Scale scale1(old_scale[i + 1][h] * to_unit, old_scale[i + 1][h] * to_unit);
+            const u32 old = round_factors(old_scale[i][h] * to_unit * BYTE, old_scale[i + 1][h] * to_unit * BYTE,
+                                          random.next());
+            const Scale scale0(bytes(old, 0, 0x1010)), scale1(bytes(old, 0, 0x3232));
             UNROLL for (int k = 0; k < 4; k++) {
                 c[0][2 * k] = scale0(unpack.even(state[i][h][k])), c[0][2 * k + 1] = scale0(unpack.odd(state[i][h][k]));
                 c[1][2 * k] = scale1(unpack.even(state[i + 1][h][k]));
@@ -483,11 +488,11 @@ FN void fold_dense_int8(const Pool& pool) {
             both = larger_f16(both, __shfl_sync(ALL, both, t ^ 1));
             u32 more[4];
             UNROLL for (int k = 0; k < 4; k++) more[k] = step(more_noise, FACTOR_B);
+            const float to[2] = {scale_for(low_f16(both) * unit), scale_for(high_f16(both) * unit)};
+            const u32 by = round_factors(unit * STEP * reciprocal(to[0]), unit * STEP * reciprocal(to[1]), random.next());
             UNROLL for (int n = 0; n < 2; n++) {
-                const float to = scale_for((n ? high_f16(both) : low_f16(both)) * unit);
-                const float factor = unit * STEP * reciprocal(to);
-                const u32 factors = to_f16(factor, factor);
-                new_scales[n][h] = bits(to);
+                const u32 factors = bytes(by, 0, n ? 0x3232 : 0x1010);
+                new_scales[n][h] = bits(to[n]);
                 u32 made[4];
                 UNROLL for (int k = 0; k < 4; k++)
                     made[k] = bytes(round_f16(c[n][2 * k], factors, noise[2 * n], more[k]),

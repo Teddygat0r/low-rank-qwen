@@ -113,5 +113,5 @@ def test_fold_of_unusual_states(case, int8, period):
             f"size {size}: extra {cuda.mean():.5f}, at most {cuda.max():.4f}, "
             f"with Triton {triton.mean():.5f}, at most {triton.max():.4f}"
         )
-        # The margins are 0.1% of the state on average and 0.6% at most. False for NaN too.
-        assert cuda.mean() < 1.2 * triton.mean() + 0.001 and cuda.max() < 1.2 * triton.max() + 0.006
+        # The margins are 0.1% of the largest state on average and 1% at most. False for NaN too.
+        assert cuda.mean() < 1.2 * triton.mean() + 0.001 and cuda.max() < 1.2 * triton.max() + 0.01
