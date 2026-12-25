@@ -87,19 +87,47 @@ def block(read, r: dict, part: slice):
     return output, now[..., -1:], write * since[:, None, :, -1], k
 
 
+batched_eigh = torch.linalg.eigh
+eigh_failures: list[tuple[str, torch.Tensor]] = []  # what the solver said, and the matrices it could not do
+
+
+def eigh(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`torch.linalg.eigh` for `[states, n, n]`. Its batched GPU solver fails on some real states: LAPACK on the CPU does those.
+
+    Matrices with NaN or infinity are an error, for they come from a mistake elsewhere. A wrong answer without an error
+    counts as a failure too.
+    """
+    finite = x.isfinite().flatten(1).all(1)
+    if not finite.all():
+        raise ValueError(f"not finite: the matrices of states {(~finite).nonzero()[:, 0].tolist()}")
+    try:
+        values, vectors = batched_eigh(x)
+        off = (x @ vectors - vectors * values[:, None]).flatten(1).norm(dim=1)
+        failed = ~(off <= 1e-10 * x.flatten(1).norm(dim=1))  # also true for NaN
+        message = f"wrong answers for states {failed.nonzero()[:, 0].tolist()}"
+    except torch.linalg.LinAlgError as error:
+        # One matrix that fails takes the answers for all others with it.
+        values, vectors = x.new_empty(x.shape[:2]), torch.empty_like(x)
+        failed, message = torch.ones(len(x), dtype=torch.bool, device=x.device), str(error)
+    if failed.any():
+        eigh_failures.append((message, x[failed].cpu()))
+        values[failed], vectors[failed] = (y.to(x) for y in torch.linalg.eigh(x[failed].cpu()))
+    return values, vectors
+
+
 def cut(left, right, rank: int, on_values=None, on_keys=None):
     """The best factors of rank `rank` for `left right^T` `[states, 128, n]`, in the given metrics `[states, 128, 128]`."""
     left, right = left.double(), right.double()
     left_gram = left.mT @ (left if on_values is None else on_values.double() @ left)
     right_gram = right.mT @ (right if on_keys is None else on_keys.double() @ right)
     # `right = basis @ to_right^-1` with an orthonormal basis; directions of (almost) no length are left out.
-    length, turn = torch.linalg.eigh((right_gram + right_gram.mT) / 2)
+    length, turn = eigh((right_gram + right_gram.mT) / 2)
     present = length > 1e-12 * length[:, -1:]
     length = length.where(present, 1.0).sqrt()[:, None]
     to_left, to_right = turn * length * present[:, None], turn / length * present[:, None]
     gram = to_left.mT @ left_gram @ to_left
     scale = gram.diagonal(dim1=-2, dim2=-1).sum(-1)[:, None, None].clamp_min(1e-300)
-    kept = torch.linalg.eigh((gram + gram.mT) / (2 * scale))[1][..., -rank:]
+    kept = eigh((gram + gram.mT) / (2 * scale))[1][..., -rank:]
     return (left @ (to_left @ kept)).float(), (right @ (to_right @ kept)).float()
 
 
@@ -289,6 +317,9 @@ def main() -> None:
             if args.transcripts:
                 saved["single"][name] = single_cuts(r, args.length, [1023, 2047], on_values, on_keys)
         torch.save(saved, args.save)
+        if eigh_failures:
+            torch.save(eigh_failures, args.save + ".eigh")
+            print(f"  the GPU eigensolver failed {len(eigh_failures)} times so far, first: {eigh_failures[0][0]}", flush=True)
         del r, exact, futures
     levels = {w8: uneven.allocate(file_cost, 16, uneven.ranks_for(8, w8)) for w8 in (False, True)}
     for (name, way, rank), run in saved["runs"].items():
