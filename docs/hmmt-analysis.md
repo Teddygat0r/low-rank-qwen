@@ -11,11 +11,12 @@ columns. All states average 16 columns, unless it says otherwise.
 - **What it does:** a small, steady noise on every token, not rare accidents. It hardly touches sure tokens (numbers, copies).
   It moves the choice where several next words are plausible: fewer "Wait", more "So".
 - **How that costs points:** the model makes the mistakes that dense also makes, more often, and finds the right answer later.
-  Up to 32k tokens the scores are level; the gap opens between 32k and 48k.
+  Up to 32k tokens the scores are nearly level; the gap opens between 32k and 48k (at rank 8 it is there by 32k).
 - **Where it sits:** in the states with 8 columns, mostly in layers 6 to 17 (counting only the 24 layers with such states).
   Leaving out size 16 pushes 192 more states down to 8 columns and doubles the drift.
 - **What to change:** the cut keeps what is *large* in a state, not what is *read later*. One fixed scale per coordinate, applied
-  before the cut and undone after it, removes 44% to 49% of the drift on 4B at the same size.
+  before the cut and undone after it, removes 44% to 49% of the drift on 4B at the same size. Size 16 alone halves the drift, and
+  on HMMT it brought back 5.2 ± 2.3 points.
 
 Drift is measured as KL divergence per token: how far our next-word probabilities are from dense's, on texts that dense wrote.
 0 means no difference.
@@ -31,7 +32,7 @@ brackets also draws other problems.
 | every token, sizes 4/8/16/full | +5.3 | -3.0 | +1.1 (-2.8 to +5.1) |
 | equal ranks 8, and average 8 | -5.1 | -12.1 | -8.6 (-13.3 to -4.4) |
 
-One setup on one model is never clear of the noise by itself; the pooled rows are.
+A single "every 8" setup on one model is not clear of the noise; all of them together are. Rank 8 on 9B is clear by itself.
 
 **The gap opens after 32k tokens.** Points against dense if every answer had been stopped at that length, both models:
 
@@ -107,20 +108,63 @@ Replaying all 768 states of 4B outside the model (`scripts/cut_lab.py`, job 2538
 The replay sees each state alone and predicts 2 to 3 times too little drift. It is good for ranking the ways, not for the level.
 So I also measured the weighted cut in the model:
 
-@@WEIGHTED@@
+| KL in the model, 4B, every 8, fp32 (job 25393) | sizes 4/8/full | with size 16 |
+|---|---|---|
+| the cut as it is | 0.0100 | 0.0047 |
+| weighted cut | 0.0057 | 0.0024 |
+| the cut as it is, sizes chosen by the replay | 0.0048 | – |
+| weighted cut, sizes chosen by the replay | **0.0024** | **0.0013** |
+
+In bf16 the weighted cut gives 0.0057 too. The last two rows are a little optimistic: the replay chose the sizes from one HMMT
+answer. It is not among the 16 test answers, but one of those is for the same problem. **Not measured yet:** 9B, and sizes chosen
+without any HMMT text (jobs 25417 to 25423, waiting).
 
 The weights come from chats and worked GSM8K problems, no HMMT. "Wait" goes back to 0.986 ± 0.025 of dense's probability
 without size 16, and 0.993 ± 0.012 with it.
 
-The rank files are also not ideal: they judge one cut by the next token only. That is the wrong distance, as shown above.
+The rank files can be better too: they judge a cut by the next token only (`scripts/calibrate_ranks.py`), and most of the loss
+comes later. Of the 129 full states, the replay would give 55 to other states.
 
 ## 4. State or text?
 
-@@CONTINUE@@
+**Not measured yet** (jobs 25404 to 25407, waiting). Dense and rank 8 each finish the same half-written answers, cut off after 32k
+tokens: 37 by dense and 40 by rank 8, on five middle problems of 9B. A server reads such a text with full-size states, so only
+the text carries over. By themselves, dense solved 26 of its 37, rank 8 solved 11 of its 40.
+
+What we know so far speaks against a state that goes bad over time: an error in the state shrinks, and the drift on a text by dense is no larger at token
+30,000 than at token 2,000. So the state does not wear out; it gives slightly worse choices at every token, and the text keeps them. This is indirect.
 
 ## 5. Which change matters, and does drift predict HMMT?
 
-@@PREDICT@@
+KL at the same average size (4B, 12,288 tokens, every 8, bf16; jobs 25376 and 25378):
+
+| average columns | 12 | 16 | 20 | 24 |
+|---|---|---|---|---|
+| sizes 4/8/full | – | 0.0100 | 0.0056 | 0.0034 |
+| with size 16 | 0.0075 | 0.0047 | 0.0026 | 0.0017 |
+
+Size 16 is worth about 5 columns on average. The weighted cut at average 16 (0.0024) is as good as the present cut at 20.
+
+**On HMMT, size 16 brings the points back.** With it, every 8: +5.2 ± 2.3 points over the runs without it (+1.1 to +9.8 with other
+problems too), and +0.8 ± 3.0 against dense. That is 4 runs with it (one on 4B) against 12 without.
+
+**Drift sorts the setups well, but does not give exact points.**
+
+| | KL | points | | KL | points |
+|---|---|---|---|---|---|
+| 4B every 8, with 16 | 0.0045 | +3.0 (1 run) | 9B every 8, with 16 | 0.0038 | -1.5 |
+| 4B every token, with 16 | 0.0051 | +5.3 | 9B every token, with 16 | 0.0043 | -3.0 |
+| 4B average 12, every token | 0.0087 | +2.7 | 9B every 8 | 0.0067 | -6.4 |
+| 4B equal ranks 16, every token | 0.0092 | -0.4 | 9B every 8, int8 | 0.0085 | -5.3 |
+| 4B every 8 | 0.0098 | -4.2 | | | |
+| 4B every 8, fp32 | 0.0100 | -2.3 | | | |
+| 4B every 8, int8 | 0.0116 | -3.8 | | | |
+| 4B average 8, every token | 0.0213 | -6.8 | | | |
+| 4B equal ranks 8, every token | 0.0282 | -5.7 | | | |
+
+The order agrees well (rank correlation -0.92 over nine setups on 4B, -0.8 over four on 9B). A straight line through both models
+says **-3.9 ± 1.3 points per 0.01 KL**, but the setups scatter around it about 1.5 times more than their noise explains, and 9B
+loses about twice as much as 4B at the same drift. Use drift to choose what to run, not instead of running it.
 
 ## Ruled out
 
@@ -131,11 +175,14 @@ The rank files are also not ideal: they judge one cut by the next token only. Th
 
 ## What would prove this wrong
 
-- The weighted cut with size 16 drifts four times less than what we ship. If it still loses 4 points or more over both models,
-  drift is not what costs the points.
+- More runs with size 16. If they lose 4 points or more against dense over both models, as the runs without it do, then drift
+  is not what costs the points.
+- The continued answers of section 4. If dense ends the texts by rank 8 as badly as rank 8 does, the harm is already in the
+  text at 32k. If dense ends them as well as its own, the harm comes from how rank 8 goes on.
 - All of this rests on 33 problems. The gap itself is only just clear of the noise.
 
 ## Repeat it
 
 `scripts/hmmt_answers.py` (section 1), `scripts/drift_where.py` and `scripts/drift_kinds.py` (2), `scripts/cut_lab.py` and
-`scripts/cut_lab_report.py` (3), `scripts/continue_answers.py` (4).
+`scripts/cut_lab_report.py` (3), `scripts/continue_answers.py` and `scripts/continue_report.py` (4). Tokens that a continued
+answer uses for the first time after the cut-off get no presence penalty; this holds for both servers.
