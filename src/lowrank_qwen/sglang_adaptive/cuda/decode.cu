@@ -385,6 +385,8 @@ __device__ __forceinline__ void low_rank(Low& shared, const Place& at, const Inp
         fetch_rows(&shared.arrived, shared.stored, at.state, at.rank * ROW, shared.buffer, at.tokens, at.filled);
     // Before the first return, or the compiler makes sure at every shuffle that the threads are still together.
     const Key probe = load_key(at.row, at.head, lane, in.query_scale);
+    const float total = quad < at.filled && !absent ? at.totals[quad] : EMPTY;
+    const float before = total_before(total);
     if (absent) {
         if (!idle) reinterpret_cast<uint2*>(at.results)[lane] = {0, 0};
         return;
@@ -392,11 +394,9 @@ __device__ __forceinline__ void low_rank(Low& shared, const Place& at, const Inp
     uint2 raw_strongest;
     if (INT8) raw_strongest = reinterpret_cast<const uint2*>(at.strongest)[lane];
     const uint2 raw_value = reinterpret_cast<const uint2*>(at.row + (2 * KEY_HEADS + at.head) * DIM)[lane];
-    const float total = quad < at.filled ? at.totals[quad] : EMPTY;
     const Decay gate = load_decay(in, at.request, at.head);
     cut(shared.probe, 0, lane, probe.query, probe.per_unit);
     cut(shared.probe, 2, lane, probe.key, probe.per_unit);
-    const float before = total_before(total);
     const float stored_weight = fast_exp(before), token_weight = fast_exp(before - total);
     __syncwarp();
     const Parts parts(shared.probe, lane);
