@@ -11,7 +11,7 @@ from lowrank_qwen.sglang_adaptive.cuda.launch import function, launch
 
 RANKS, PERIODS = (4, 8), (4, 8)
 EXTRA = ()  # more defines, for experiments
-LINES = 32  # of a full-size state per group of threads
+WARPS = 4  # per group: a full-size state, or 4 low-rank ones
 
 
 class _Member(ctypes.Structure):
@@ -66,13 +66,15 @@ def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
     assert mixed.data_ptr() % 8 == 0 and out.data_ptr() % 8 == 0 and store.pool.data_ptr() % 16 == 0
     defines = (f"INT8={int(store.int8)}", f"PERIOD={store.period}", f"HEADS={heads}", f"KEY_HEADS={store.key_heads}", *EXTRA)
     if table.full + table.low:
-        groups = requests * (table.full * (value_dim // LINES) + table.low)
+        states = requests * max(table.full, table.low)
+        assert states * requests < 2**31  # for the kernel's way to divide by `requests`
+        groups = requests * table.full + -(-requests * table.low // WARPS)
         launch(
             function("decode.cu", "decode", defines),
             (groups, 1, 1),
-            (32, 1, 1),
+            (32 * WARPS, 1, 1),
             *(mixed, a, b, A_log, dt_bias, out, store.pool, store.totals[layer], slots, store.position),
-            *(store.key_dim**-0.5, requests, table),
+            *(store.key_dim**-0.5, requests, ctypes.c_uint32(2**31 // requests + 1), table),
         )
     if others:
         store.append(layer, others, *inputs)
