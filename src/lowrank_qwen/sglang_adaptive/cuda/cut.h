@@ -13,7 +13,7 @@
 // This is the subspace that dropping the weakest direction again and again leads to, and at least as close to
 // the best one as the Triton kernel's `_drop_weakest`, in a quarter of the operations.
 #pragma once
-#include "warp.h"
+#include "half.h"
 
 constexpr float NEGLIGIBLE = 1.1920929e-06f;  // `adaptive.negligible`: the precision of a Gram matrix
 constexpr int ROUNDS = 3;
@@ -28,16 +28,6 @@ struct Small {
     float x, y;
 };
 
-FN Small operator+(Small a, Small b) { return {a.x + b.x, a.y + b.y}; }
-FN Small operator*(float a, Small b) { return {a * b.x, a * b.y}; }
-
-// `start + a b`, in TF32
-FN Small multiply(Small a, Small b_transposed, Small start = {0, 0}) {
-    float c[4] = {start.x, start.y, 0, 0};
-    mma_tf32(c, a.x, 0, a.y, 0, b_transposed.x, b_transposed.y);
-    return {c[0], c[1]};
-}
-
 // `start - a b` with 22 bits of `a` and `b`
 FN Small subtract_product(Small start, Small a, Small b_transposed) {
     Small a1 = {leading(a.x), leading(a.y)}, b1 = {leading(b_transposed.x), leading(b_transposed.y)};
@@ -48,18 +38,26 @@ FN Small subtract_product(Small start, Small a, Small b_transposed) {
     return {c[0] + c[2], c[1] + c[3]};
 }
 
-// Shared memory of a cut.
-struct CutSpace {
-    float K[16][16];
-    float solved[2][16][8], factor[2][16][8];  // [columns of U, rows of L][place][step]
-    float X[16][8], Y[16][8];                  // [row of the state][kept row]
+// The same in f16, `start + a b`: both numbers in one register.
+FN u32 multiply(u32 a, u32 b_transposed, u32 start = 0) {
+    u32 unused = 0;
+    mma_f16(start, unused, a, 0, b_transposed);
+    return start;
+}
+
+// Shared memory of a cut. The layouts keep the threads of an access in different banks.
+struct alignas(16) CutSpace {
+    float K[16][18];
+    float solved[2][2][16][4], factor[2][2][16][4];  // [step / 4][columns of U, rows of L][place][step % 4]
+    float XY[2][2][16][4];                           // [kept row / 4][Y, X][row of the state][kept row % 4]
     float M[8][8], least[8];
     int row_at[16];  // the pivots, then the other rows
+    FN float& at(float (&a)[2][2][16][4], int side, int row, int k) { return a[k >> 2][side][row][k & 3]; }
 };
+using Coefficients = float[8][2][16];  // [r][side][n]: how much of row n goes into kept row r
 
-// `to[side][n][r]`: how much of row n goes into kept row r.
 template <int R, int P, bool STRONGEST_FIRST>
-FN void cut(CutSpace& sm, Gram GA, const Gram& GB, float (&to)[2][16][8], int t) {
+FN void cut(CutSpace& sm, Gram GA, const Gram& GB, Coefficients& to, int t) {
     const int g = t >> 2, l = t & 3;
     const int side = t >> 4, me = t & 15;
 
@@ -104,7 +102,7 @@ FN void cut(CutSpace& sm, Gram GA, const Gram& GB, float (&to)[2][16][8], int t)
         const u32 key = step < 0 ? (bits(fmaxf(diagonal, 0.f)) & ~31u) | 16 | me : 0;
         const int p = __reduce_max_sync(ALL, key) & 15;
         const int other = p + (side ? 0 : 16);
-        float x = side ? line[p] : line[16 * p];
+        float x = side ? line[p] : line[18 * p];
         UNROLL for (int s = 0; s < k; s++) x -= __shfl_sync(ALL, f[s], other) * f[s];
         const float size = __shfl_sync(ALL, x, p);
         pivot[k] = p;
@@ -126,71 +124,82 @@ FN void cut(CutSpace& sm, Gram GA, const Gram& GB, float (&to)[2][16][8], int t)
     const int place = step < 0 ? 8 + __popc(others & ((1u << me) - 1)) : step;
     if (!side) sm.row_at[place] = me;
     UNROLL for (int k = 0; k < 8; k += 4) {
-        *(float4*)&sm.solved[side][place][k] = {x[k], x[k + 1], x[k + 2], x[k + 3]};
-        *(float4*)&sm.factor[side][place][k] = {f[k], f[k + 1], f[k + 2], f[k + 3]};
+        *(float4*)sm.solved[k >> 2][side][place] = {x[k], x[k + 1], x[k + 2], x[k + 3]};
+        *(float4*)sm.factor[k >> 2][side][place] = {f[k], f[k + 1], f[k + 2], f[k + 3]};
     }
     __syncwarp();
 
-    // 2. In the order of the places from here on.
+    // 2. In the order of the places from here on, and in f16.
     const int c0 = 2 * l, c1 = 2 * l + 1;
-    const Small one = {g == c0 ? 1.f : 0.f, g == c1 ? 1.f : 0.f};
+    const float one_x = g == c0 ? 1.f : 0.f, one_y = g == c1 ? 1.f : 0.f;
+    const u32 here = g >> 1 != l ? 0 : g & 1 ? 0xffff0000 : 0x0000ffff;
+    const u32 two = here & 0x40004000, minus_one = here & 0xbc00bc00;
     const int other_g = sm.row_at[8 + g], other_0 = sm.row_at[8 + c0], other_1 = sm.row_at[8 + c1];
-    Small Z = {sm.solved[0][8 + c0][g], sm.solved[0][8 + c1][g]};
+    auto pair = [&](float (&a)[2][2][16][4], int side, int from, float scale = 1.f) {
+        return to_f16(sm.at(a, side, from + c0, g) * scale, sm.at(a, side, from + c1, g) * scale);
+    };
+    u32 Z = pair(sm.solved, 0, 8);
     {
-        const Small U_inverse = {sm.solved[0][c0][g], sm.solved[0][c1][g]};
-        const Small L_inverse_t = {sm.solved[1][c0][g], sm.solved[1][c1][g]};
-        const Small W_t = {sm.solved[1][8 + c0][g], sm.solved[1][8 + c1][g]};
-        const float2 L = *(float2*)&sm.factor[1][8 + g][c0], U_t = *(float2*)&sm.factor[0][8 + g][c0];
-        // What the pivots leave of K, and (1 + Z W)^-1 by Newton's method.
-        Small S = subtract_product({sm.K[other_g][other_0], sm.K[other_g][other_1]}, {L.x, L.y}, {U_t.x, U_t.y});
-        Small S_t = subtract_product({sm.K[other_0][other_g], sm.K[other_1][other_g]}, {U_t.x, U_t.y}, {L.x, L.y});
-        const Small minus = multiply({-Z.x, -Z.y}, W_t, -1.f * one), minus_t = multiply({-W_t.x, -W_t.y}, Z, -1.f * one);
+        const float2 L = *(float2*)&sm.at(sm.factor, 1, 8 + g, c0), U_t = *(float2*)&sm.at(sm.factor, 0, 8 + g, c0);
+        // What the pivots leave of K. Its largest entry is the unit of S, and the inverse of that the unit of N.
+        const Small S0 = subtract_product({sm.K[other_g][other_0], sm.K[other_g][other_1]}, {L.x, L.y}, {U_t.x, U_t.y});
+        const Small S0_t = subtract_product({sm.K[other_0][other_g], sm.K[other_1][other_g]}, {U_t.x, U_t.y}, {L.x, L.y});
+        const float unit = fmaxf(real(__reduce_max_sync(ALL, bits(fmaxf(fabsf(S0.x), fabsf(S0.y))))), 1e-20f);
+        const float to_unit = reciprocal(unit);
+        u32 S = to_f16(S0.x * to_unit, S0.y * to_unit), S_t = to_f16(S0_t.x * to_unit, S0_t.y * to_unit);
+        const u32 U_inverse = pair(sm.solved, 0, 0), L_inverse_t = pair(sm.solved, 1, 0, unit), W_t = pair(sm.solved, 1, 8);
+        // (1 + Z W)^-1 by Newton's method.
+        const u32 minus = multiply(Z ^ 0x80008000, W_t, minus_one);
+        const u32 minus_t = multiply(W_t ^ 0x80008000, Z, minus_one);
         // It starts from 1 / (1 + trace of Z W). The trace is an integer sum in units of 2^-12, with 3072 = 1.5 * 2^11.
-        const float mine = fminf(fmaxf((-minus.x - 1) * one.x + (-minus.y - 1) * one.y, 0.f), 500.f);
+        const float mx = low_f16(minus), my = high_f16(minus);
+        const float mine = fminf(fmaxf((-mx - 1) * one_x + (-my - 1) * one_y, 0.f), 500.f);
         const u32 sum = __reduce_add_sync(ALL, bits(mine + 3072.f)) - 32 * bits(3072.f);
-        const float start = reciprocal(1 + (float)(int)sum * (1.f / 4096));
-        Small Y = 2 * start * one + start * start * minus, Y_t = 2 * start * one + start * start * minus_t;
+        const float start = reciprocal(1 + (float)(int)sum * (1.f / 4096)), square = start * start;
+        u32 Y = to_f16(2 * start * one_x + square * mx, 2 * start * one_y + square * my);
+        u32 Y_t = to_f16(2 * start * one_x + square * low_f16(minus_t), 2 * start * one_y + square * high_f16(minus_t));
         UNROLL for (int k = 0; k < 3; k++) {
-            const Small E = multiply(minus, Y_t, 2.f * one), E_t = multiply(Y_t, minus, 2.f * one);
-            const Small Y_next = multiply(Y, E_t);
+            const u32 E_t = multiply(Y_t, minus, two);
+            const u32 Y_next = multiply(Y, E_t);
             Y_t = multiply(E_t, Y), Y = Y_next;
         }
-        const Small inverse = multiply(U_inverse, L_inverse_t);
-        Small N = multiply(inverse, Y_t), N_t = multiply(Y_t, inverse);
+        const u32 inverse = multiply(U_inverse, L_inverse_t);
+        u32 N = multiply(inverse, Y_t), N_t = multiply(Y_t, inverse);
         UNROLL for (int k = 0; k < ROUNDS; k++) {
-            const Small change = multiply(N, multiply(S_t, Z));
+            const u32 change = multiply(N, multiply(S_t, Z));
             // A huge change means that the pivots were a poor choice. It has the right direction, but would leave X
             // without precision.
-            const float size = real(__reduce_max_sync(ALL, bits(fmaxf(fabsf(change.x), fabsf(change.y)))));
+            const u32 low = change & 0x7fff, high = change >> 16 & 0x7fff;  // as integers, so that a NaN is the largest
+            const float size = low_f16(__reduce_max_sync(ALL, low > high ? low : high));
             const float limit = size < 2 ? 1.f : 2 * reciprocal(size);
-            if (size < 1e18f) Z = Z + limit * change;
+            if (size < 65504) Z = fma_f16(change, to_f16(limit, limit), Z);
             if (k + 1 < ROUNDS) {
-                const Small N_next = multiply(N, N_t), S_next = multiply(S, S_t);
+                const u32 N_next = multiply(N, N_t), S_next = multiply(S, S_t);
                 N_t = multiply(N_t, N), S_t = multiply(S_t, S), N = N_next, S = S_next;
             }
         }
     }
 
     // 3. X by the rows of the state, in numbers that TF32 holds exactly.
-    sm.X[sm.row_at[c0]][g] = one.x, sm.X[sm.row_at[c1]][g] = one.y;
-    sm.X[other_0][g] = leading(Z.x), sm.X[other_1][g] = leading(Z.y);
+    sm.at(sm.XY, 1, sm.row_at[c0], g) = one_x, sm.at(sm.XY, 1, sm.row_at[c1], g) = one_y;
+    sm.at(sm.XY, 1, other_0, g) = low_f16(Z), sm.at(sm.XY, 1, other_1, g) = high_f16(Z);
     __syncwarp();
     if (STRONGEST_FIRST) {  // or close to it: a step of the power iteration from the first pivot
-        if (!side) sm.X[me][0] = leading(f[0]);
+        if (!side) sm.XY[0][1][me][0] = leading(f[0]);
         __syncwarp();
     }
     const int column[4] = {c0, c1, c0 + 8, c1 + 8};
     float row_x[4], row_y[4], c[4] = {0, 0, 0, 0};
-    UNROLL for (int k = 0; k < 4; k++) row_x[k] = sm.X[column[k]][g];
+    UNROLL for (int k = 0; k < 4; k++) row_x[k] = sm.at(sm.XY, 1, column[k], g);
     UNROLL for (int k = 0; k < 4; k += 2)
         mma_tf32(c, GB2.at[0][k], GB2.at[1][k], GB2.at[0][k + 1], GB2.at[1][k + 1], row_x[k], row_x[k + 1]);
     UNROLL for (int k = 0; k < 4; k += 2)
         mma_tf32(c, GB1.at[0][k], GB1.at[1][k], GB1.at[0][k + 1], GB1.at[1][k + 1], row_x[k], row_x[k + 1]);
-    *(float2*)&sm.Y[g][c0] = {c[0], c[1]};
-    *(float2*)&sm.Y[g + 8][c0] = {c[2], c[3]};
+    *(float2*)&sm.at(sm.XY, 0, g, c0) = {c[0], c[1]};
+    *(float2*)&sm.at(sm.XY, 0, g + 8, c0) = {c[2], c[3]};
     __syncwarp();
     // M = X GB X^T, the overlaps of the rows `X right`.
-    UNROLL for (int k = 0; k < 4; k++) row_y[k] = sm.Y[column[k]][g], c[k] = 0;
+    UNROLL for (int k = 0; k < 4; k++) row_y[k] = sm.at(sm.XY, 0, column[k], g), c[k] = 0;
     UNROLL for (int k = 0; k < 4; k += 2) {
         const float y0 = leading(row_y[k]), y1 = leading(row_y[k + 1]);
         mma_tf32(c, y0, row_y[k] - y0, y1, row_y[k + 1] - y1, row_x[k], row_x[k + 1]);
@@ -205,8 +214,11 @@ FN void cut(CutSpace& sm, Gram GA, const Gram& GB, float (&to)[2][16][8], int t)
 
     // Forward substitution on the columns of M (`m`) and those of X and Y (`v`).
     float m[8], v[8];
-    const float* from = side ? sm.X[me] : sm.Y[me];
-    UNROLL for (int k = 0; k < R; k++) m[k] = sm.M[t & 7][k], v[k] = from[k];
+    UNROLL for (int k = 0; k < R; k += 4) {
+        const float4 x = *(const float4*)&sm.M[t & 7][k], y = *(const float4*)sm.XY[k >> 2][side][me];
+        m[k] = x.x, m[k + 1] = x.y, m[k + 2] = x.z, m[k + 3] = x.w;
+        v[k] = y.x, v[k + 1] = y.y, v[k + 2] = y.z, v[k + 3] = y.w;
+    }
     const float least = sm.least[t & 7];
     UNROLL for (int k = 0; k < R; k++) {
         UNROLL for (int s = 0; s < k; s++) {
@@ -216,6 +228,6 @@ FN void cut(CutSpace& sm, Gram GA, const Gram& GB, float (&to)[2][16][8], int t)
         const float root = __shfl_sync(ALL, reciprocal_root(fmaxf(m[k], least)), k);
         m[k] *= root, v[k] *= root;
     }
-    UNROLL for (int k = 0; k < R; k++) to[side][me][k] = v[k];
+    UNROLL for (int k = 0; k < R; k++) to[k][side][me] = v[k];
     __syncwarp();
 }

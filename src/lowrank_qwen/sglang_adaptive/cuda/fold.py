@@ -26,5 +26,7 @@ def fold(store, slots: torch.Tensor) -> None:
         name = f"{'dense' if dense else 'low_rank'}_{'int8' if store.int8 else 'bf16'}"
         kernel = function("fold.cu", name, (f"RANK={8 if dense else size}", f"PERIOD={store.period}"))
         grid = (len(slots), len(table[0]), store.value_dim // LINES if dense else 1)
+        if dense and store.int8:
+            grid = (4, len(slots), len(table[0]))
         seed = ctypes.c_uint32(next(_seeds) * 0x9E3779B1 & 0xFFFFFFFF)
         launch(kernel, grid, (32, 1, 1), store.pool, store.totals, slots, *table, store.slot_rows, store.heads, seed)
