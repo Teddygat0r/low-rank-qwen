@@ -1,7 +1,7 @@
 """Time published decode kernels of Gated DeltaNet and ours in isolation, and measure their error. (needs one GPU)
 
     source slurm/local.sh
-    LOWRANK_QWEN_CUDA=decode sbatch -p background --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --only "ours, average 16"
+    LOWRANK_QWEN_CUDA=decode,fold sbatch -p background --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --only "ours, average 16"
     KERNELS=... VENV=.venv-vllm sbatch -p background --time=00:05:00 slurm/python.sbatch scripts/kernel_race.py --environment vllm
     python scripts/kernel_race.py --table results/kernels/*.jsonl
 
@@ -19,8 +19,11 @@ import os
 import time
 from pathlib import Path
 
+import lowrank_qwen
 import torch
 from race_kernels import DIM, HEADS, LAYERS, REGISTRY, Inputs, Reference
+
+from lowrank_qwen.sglang_adaptive import cuda
 
 TOKENS = 96
 CHECKED = 32
@@ -102,7 +105,8 @@ def table(paths: list[Path]) -> None:
     print("| kernel | MiB per request | " + " | ".join(map(str, BATCHES)) + " | error, few | error, any |")
     print("|---" * (len(BATCHES) + 4) + "|")
     for name, row in rows.items():
-        cells = [f"{sum(ms) / len(ms):.2f}" if (ms := row["ms"].get(batch)) else "–" for batch in BATCHES]
+        means = [sum(ms) / len(ms) if (ms := row["ms"].get(batch)) else None for batch in BATCHES]
+        cells = ["–" if mean is None else f"{mean:.3f}" if mean < 1 else f"{mean:.2f}" for mean in means]
         errors = [f"{row[key]:.2%}" if key in row else "–" for key in ("few", "any")]
         print(f"| {name} | {row.get('bytes', 0) / 2**20:.1f} | " + " | ".join([*cells, *errors]) + " |")
 
@@ -127,6 +131,8 @@ def main() -> None:
         with output.open("a") as file:
             file.write(json.dumps(entry) + "\n")
 
+    if args.environment != "vllm":
+        print(f"our code: {lowrank_qwen.__file__}, kernels in CUDA: {sorted(cuda.ENABLED)}", flush=True)
     for name, (environment, make) in REGISTRY.items():
         chosen = any(part in name for part in args.only) and not any(part in name for part in args.skip)
         if environment != args.environment or not chosen:
