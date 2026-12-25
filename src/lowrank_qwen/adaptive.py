@@ -59,6 +59,7 @@ class AdaptiveState:
     between in a buffer. `adaptive-u12-fastrebase-bf16-w8` does so with the update of FastRebase.
     `adaptive-u16-rebasis-int8-w8` keeps states and buffer in int8, with a scale per 32 numbers, except for
     the strongest direction of each state (`sglang_adaptive/delayed.py`).
+    `adaptive-u12-rebasis-int8-w8-r16` may also give a state rank 16, which without `-r16` only other periods do.
     """
 
     rank: int
@@ -66,6 +67,7 @@ class AdaptiveState:
     dtype: torch.dtype = torch.float32
     uneven: bool = False
     period: int = 1
+    rank_16: bool = False
 
     def __post_init__(self):
         if self.rule not in [*RULES, "fastrebase"]:
@@ -80,15 +82,18 @@ class AdaptiveState:
             raise ValueError("states can be cut back every 4, 8 or 16 tokens, by the rebasis or fastrebase rule")
         if self.dtype == torch.int8 and not (self.uneven and self.rule == "rebasis" and self.period in (4, 8)):
             raise ValueError("int8 is only built for uneven ranks and the rebasis rule, cut back every 4 or 8 tokens")
+        if self.rank_16 and not (self.uneven and self.period in (4, 8)):
+            raise ValueError("-r16 is for uneven ranks cut back every 4 or 8 tokens; the others have rank 16 anyway")
 
     @classmethod
     def parse(cls, name: str) -> AdaptiveState | None:
         """The configuration called `name`, or None if `name` is not an adaptive configuration."""
-        match = re.fullmatch(r"adaptive-([ru])(\d+)-(\w+)(?:-(bf16|int8))?(?:-w(\d+))?", name)
+        match = re.fullmatch(r"adaptive-([ru])(\d+)-(\w+)(?:-(bf16|int8))?(?:-w(\d+))?(-r16)?", name)
         if not match:
             return None
         dtype = {"bf16": torch.bfloat16, "int8": torch.int8, None: torch.float32}[match[4]]
-        return cls(int(match[2]), match[3], dtype, uneven=match[1] == "u", period=int(match[5] or 1))
+        period, rank_16 = int(match[5] or 1), match[6] is not None
+        return cls(int(match[2]), match[3], dtype, uneven=match[1] == "u", period=period, rank_16=rank_16)
 
     @property
     def name(self) -> str:
@@ -96,7 +101,7 @@ class AdaptiveState:
         name = f"adaptive-{kind}{self.rank}-{self.rule}" + {torch.bfloat16: "-bf16", torch.int8: "-int8"}.get(
             self.dtype, ""
         )
-        return name + (f"-w{self.period}" if self.period > 1 else "")
+        return name + (f"-w{self.period}" if self.period > 1 else "") + ("-r16" if self.rank_16 else "")
 
     @property
     def columns(self) -> int:

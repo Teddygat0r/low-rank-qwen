@@ -1,0 +1,123 @@
+"""How far does the model drift from full-size states with the kernels that the server runs? (needs one GPU)
+
+    sbatch -p background --time=00:05:00 slurm/python.sbatch scripts/kernel_fidelity.py \\
+        adaptive-u12-rebasis-int8-w8 adaptive-u12-rebasis-int8-w8-r16
+
+`scripts/fidelity.py` asks the same of the PyTorch reference, which has no int8 and takes minutes per
+configuration. Here the PyTorch model reads whole texts, and its recurrent states go through a
+`DelayedStore` token by token, one store per layer. `full-<bf16 or int8>-w<period>` keeps every state at full size
+in that format: what rounding costs alone. Reported is the mean KL divergence of the next-token distribution from the
+stock model's, with its standard error over the texts, and the same paired against the first configuration.
+"""
+
+import argparse
+import re
+import time
+
+import torch
+
+from lowrank_qwen import uneven
+from lowrank_qwen.adaptive import AdaptiveState
+from lowrank_qwen.data import text_sequences
+from lowrank_qwen.hf_reference import linear_attention_layers, load_model, set_state_basis
+from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
+
+SLICE = 128  # positions whose next-token distributions are held at once
+
+
+def parse(name: str) -> tuple[AdaptiveState, bool]:
+    """The configuration, and whether all its states have full size."""
+    if match := re.fullmatch(r"full-(bf16|int8)-w(\d+)", name):
+        return AdaptiveState.parse(f"adaptive-u64-rebasis-{match[1]}-w{match[2]}"), True
+    return AdaptiveState.parse(name), False
+
+
+def make_store(columns: torch.Tensor, config: AdaptiveState, requests: int, key_heads: int, dim: int) -> DelayedStore:
+    """A store for the states of one layer, `columns` `[heads]`."""
+    heads, int8 = len(columns), config.dtype == torch.int8
+    stored = -(-int(columns.sum()) // uneven.DENSE) * uneven.DENSE
+    rows, row = stored + heads * config.period + heads * int8, INT8_ROW if int8 else 2 * dim
+    pool = torch.zeros(1, requests, rows * row, dtype=torch.bfloat16 if int8 else config.dtype, device="cuda")
+    return DelayedStore(pool, key_heads, dim, dim, columns[None], config.period, config.rule, int8)
+
+
+def use_store(layer, columns: torch.Tensor, config: AdaptiveState) -> list:
+    """Make the PyTorch `layer` keep its states in a `DelayedStore`. Returns the hooks to remove."""
+    seen = {}
+    hooks = [
+        module.register_forward_hook(lambda _, inputs, output, name=name: seen.update({name: output}))
+        for name, module in (("a", layer.in_proj_a), ("b", layer.in_proj_b))
+    ]
+
+    def rule(query, key, value, **_):
+        requests, length, heads, dim = value.shape
+        each = heads // layer.num_k_heads
+        store = make_store(columns, config, requests, layer.num_k_heads, dim)
+        slots = torch.arange(requests, dtype=torch.int32, device="cuda")
+        store.compress(slice(0, 1), slots, torch.zeros(1, requests, heads, dim, dim, device="cuda"))
+        mixed = torch.cat([x.flatten(2) for x in (query[:, :, ::each], key[:, :, ::each], value)], dim=-1).bfloat16()
+        A_log, dt_bias = layer.A_log.float(), layer.dt_bias.float()
+        output = torch.empty(length, requests, heads, dim, dtype=torch.bfloat16, device="cuda")
+        a, b = (seen.pop(name).bfloat16().transpose(0, 1).contiguous() for name in ("a", "b"))
+        mixed = mixed.transpose(0, 1).contiguous()
+        for t in range(length):
+            store.before_decode()
+            store.decode(0, mixed[t], a[t], b[t], A_log, dt_bias, slots, output[t])
+            store.after_decode(slots)
+        return output.transpose(0, 1), None
+
+    layer.chunk_gated_delta_rule = rule
+    return hooks
+
+
+@torch.no_grad()
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("configurations", nargs="+")
+    parser.add_argument("--model", default="Qwen/Qwen3.5-4B")
+    parser.add_argument("--sources", default="longchat")
+    parser.add_argument("--count", type=int, default=16)
+    parser.add_argument("--length", type=int, default=2048)
+    args = parser.parse_args()
+
+    model, tokenizer = load_model(args.model)
+    tokens = text_sequences(tokenizer, args.sources, args.count, args.length, seed=1, split="test").cuda()
+    layers = list(linear_attention_layers(model).values())
+    costs = uneven.cost_file(args.model)
+    dense = model.model(tokens, use_cache=False).last_hidden_state[:, :-1]
+    print(f"{args.model}: {args.count} texts of {args.length} tokens from {args.sources}", flush=True)
+    first = None
+    for name in args.configurations:
+        torch.manual_seed(0)
+        started = time.time()
+        config, full = parse(name)
+        shape = len(layers), layers[0].num_v_heads
+        if full:
+            columns = torch.full(shape, uneven.DENSE)
+        else:
+            columns = uneven.load_columns(costs, config.rank, *shape, config.period, config.rank_16)
+        hooks = [hook for layer, mine in zip(layers, columns) for hook in use_store(layer, mine, config)]
+        hidden = model.model(tokens, use_cache=False).last_hidden_state[:, :-1]
+        for hook in hooks:
+            hook.remove()
+        set_state_basis(model, None)
+        kl = torch.zeros(len(tokens), dtype=torch.float64, device="cuda")
+        for ours, exact in zip(hidden.split(SLICE, dim=1), dense.split(SLICE, dim=1), strict=True):
+            ours, exact = (model.lm_head(x).float().log_softmax(-1) for x in (ours, exact))
+            kl += (exact.exp() * (exact - ours)).sum(-1).double().sum(1)
+        kl = kl.cpu() / (args.length - 1)
+        first = kl if first is None else first
+
+        def with_error(x):
+            return f"{x.mean():.5f} +- {x.std() / len(x) ** 0.5:.5f}"
+
+        sizes = {size: int((columns == size).sum()) for size in columns.unique().tolist()}
+        print(
+            f"{name:40} KL {with_error(kl)} | against the first {with_error(kl - first)}, ratio "
+            f"{(kl / first).log().mean().exp():.3f} | states by size {sizes} | {time.time() - started:.0f} s",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()

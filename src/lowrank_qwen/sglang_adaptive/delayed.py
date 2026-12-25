@@ -543,8 +543,6 @@ class DelayedStore(StateStore):
         assert rule in ("rebasis", "fastrebase"), rule
         self.rule, self.int8 = rule, int8
         assert not int8 or (pool.dtype == torch.bfloat16 and rule == "rebasis" and period <= 8)
-        # A strip of the fold is then 32 columns, all under one scale.
-        assert not int8 or columns[columns != uneven.DENSE].max() <= 8
         assert value_dim * key_dim == uneven.DENSE * (value_dim + key_dim) and value_dim == key_dim
         assert period in (4, 8, 16), period
         self.value_dim, self.key_dim, self.columns, self.period = value_dim, key_dim, columns.cpu(), period
@@ -655,7 +653,9 @@ class DelayedStore(StateStore):
             rebase = self.rule == "fastrebase"
             rows = 1 << (size + self.period - 1).bit_length()
             kept = 1 << (max(size, 8 if rebase else 4) - 1).bit_length()
-            sizes |= dict(R=size, N=rows, KEPT=kept, STRIP=8, OUT=32 if rows <= 16 else 16, REBASE=rebase)
+            # In int8 the 32 columns that share a scale are made at once, though that is slow for 32 rows.
+            out = 32 if rows <= 16 or self.int8 else 16
+            sizes |= dict(R=size, N=rows, KEPT=kept, STRIP=8, OUT=out, REBASE=rebase)
             _fold_kernel[(programs,)](*inputs, **sizes, num_warps=FOLD_WARPS.get(rows, 1))
 
     def _rows(self, first_rows: torch.Tensor, count: int, slots: torch.Tensor) -> torch.Tensor:
