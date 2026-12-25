@@ -194,9 +194,12 @@ uneven)
     done
     ;;
 code)
-    for config in dense adaptive-u{16,12}-rebasis-bf16; do
-        MODEL=Qwen/Qwen3.5-9B MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
-            bench 00:50:00 "$config" livecodebench:131 --out-dir results/compare/Qwen3.5-9B
+    export MODEL=Qwen/Qwen3.5-9B MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132"
+    for config in dense adaptive-u{16,12}-rebasis-bf16 adaptive-r15-rebasis adaptive-r16-rebasis-bf16; do
+        bench 00:50:00 "$config" livecodebench:131 --out-dir results/compare/Qwen3.5-9B
+    done
+    for config in dense adaptive-u{16,12}-rebasis-bf16; do  # a second answer to every problem
+        LABEL=$config-run2 bench 00:50:00 "$config" livecodebench:131 --out-dir results/compare/Qwen3.5-9B
     done
     ;;
 *)

@@ -689,18 +689,23 @@ the same on chats with the slower reference.)
 ### Code: LiveCodeBench
 
 HMMT is math, and so is half of the text the ranks were chosen on. So we also ran the 131 LiveCodeBench problems of
-the ReBasis paper (contests of February to April 2025) on Qwen3.5-9B, one answer of up to 81,920 tokens each:
+the ReBasis paper (contests of February to April 2025) on Qwen3.5-9B, with answers of up to 81,920 tokens. Dense and
+uneven ranks answered each problem twice, the others once; "/" separates the two runs:
 
 | | per request | solved | against dense | easy (31) | medium (39) | hard (61) | cut off |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| dense | 48 MiB | 64.1% | | 31 | 29 | 24 | 19 |
-| uneven, average 16, `rebasis`, bf16 | 6 MiB | 65.6% | +1.5 ± 5.7 | 31 | 31 | 24 | 14 |
-| uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 65.6% | +1.5 ± 7.1 | 31 | 31 | 24 | 14 |
+| dense | 48 MiB | 64.9% | | 31 / 31 | 29 / 30 | 24 / 25 | 19 / 17 |
+| rank 15 everywhere, `rebasis`, float32 | 12 MiB | 61.8% | -3.1 ± 5.2 | 31 | 25 | 25 | 22 |
+| rank 16 everywhere, `rebasis`, bf16 | 6 MiB | 65.6% | +0.8 ± 5.7 | 31 | 31 | 24 | 13 |
+| uneven, average 16, `rebasis`, bf16 | 6 MiB | 64.9% | +0.0 ± 4.8 | 31 / 31 | 31 / 30 | 24 / 23 | 14 / 17 |
+| uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 64.9% | +0.0 ± 5.1 | 31 / 30 | 31 / 26 | 24 / 28 | 14 / 20 |
 
-- **No sign of a loss on code**, although no code was put into the calibration text on purpose. One run each can only
-  rule out a loss of more than about 4 (average 16) to 6 points (average 12).
+- **No sign of a loss on code**, although no code was put into the calibration text on purpose. Dense and both
+  uneven formats each solved 170 of 262. This can only rule out a loss of more than about 5 points.
 - Our dense score agrees with the 65.1% of the paper. Its own format, rank 15 in float32, loses 4.4 points there
-  with four answers per problem. We have not run rank 15 or rank 16 everywhere on this benchmark.
+  with four answers per problem. Our one run points the same way (-3.1) but cannot confirm it.
+- **This test does not separate the formats from each other.** Unlike on HMMT, rank 16 everywhere does as well as uneven ranks
+  here. Two dense runs already disagree on 12 of the 131 problems.
 - The answers are graded by the official runner inside a sandbox (`src/lowrank_qwen/livecodebench.py`, which also says how
   to fetch the files). Grading all 346 programs a second time gave the same verdicts.
 
