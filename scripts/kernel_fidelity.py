@@ -115,6 +115,7 @@ def main() -> None:
     parser.add_argument("--length", type=int, default=2048)
     parser.add_argument("--transcripts", help="take the texts from this result of scripts/bench.py")
     parser.add_argument("--parts", type=int, default=1, help="also report the KL divergence per N-th of the text")
+    parser.add_argument("--save", help="folder for a file per configuration with the KL divergence [texts, parts]")
     args = parser.parse_args()
 
     model, tokenizer = load_model(args.model)
@@ -147,7 +148,11 @@ def main() -> None:
             ours, exact = (model.lm_head(x).float().log_softmax(-1) for x in (ours, exact))
             kl.append((exact.exp() * (exact - ours)).sum(-1).double().cpu())
         kl = torch.cat(kl, dim=1)  # [texts, positions]
-        parts = " ".join(f"{part.mean():.5f}" for part in kl.chunk(args.parts, dim=1))
+        by_part = torch.stack([part.mean(1) for part in kl.chunk(args.parts, dim=1)], dim=1)
+        parts = " ".join(f"{part:.5f}" for part in by_part.mean(0))
+        if args.save:
+            os.makedirs(args.save, exist_ok=True)
+            torch.save(by_part, os.path.join(args.save, f"{name}.pt"))
         kl = kl.mean(1)
         first = kl if first is None else first
 
