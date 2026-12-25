@@ -12,8 +12,8 @@ over the time in between. The prompt time runs from sending to the last request'
 
 The text matters only to servers that guess tokens ahead (`dense-mtp3-bf16`): repetitive text is easier to guess. For them
 use `--text aime` or `--text code`, contest problems that the model reasons about for thousands of tokens, with a window
-of 1024: the first few hundred tokens mostly repeat the question. For SGLang the results also hold the tokens gained per
-check of the guesses, and the share of timed tokens after the natural end of an answer, which should be zero.
+of 1024. For SGLang the results also hold the tokens gained per check of the guesses, and the share of tokens after the
+natural end of an answer, which should be zero.
 
 The server must send tokens in groups (`--stream-interval 16` or the like), or this client becomes the bottleneck.
 Points whose tokens do not fit the server's cache are skipped, see `--cache-tokens`. The results, with every repeat and
@@ -44,16 +44,15 @@ STREAM_INTERVAL = 16  # what slurm/env.sh starts every server with
 PREFILL_CHUNK = 8192  # likewise; prompt tokens per step
 KEPT_CHARACTERS = 160  # of each answer
 
-POSITIONS = 128  # tokens gained per check are listed for this many tokens at a time
 
-# When a group of tokens arrived, how many tokens there were by then, and how many checks of guesses it took.
-Events = list[tuple[float, int, int]]
+Events = list[tuple[float, int]]  # when a group of tokens arrived, and how many tokens there were by then
 
 
 @dataclass
 class Answer:
     events: Events
     text: str
+    checks: int  # how many times the server checked guesses; 0 if it does not guess
     natural_end: float  # how many tokens the answer had when the model wanted to stop; infinity if it did not
 
 
@@ -148,7 +147,7 @@ STOP_TOKENS = {248044, 248046}  # <|endoftext|> and <|im_end|>
 
 
 async def answer(session: aiohttp.ClientSession, url: str, engine, input_ids: list[int], new_tokens: int) -> Answer:
-    events, text, output_ids = [], "", []
+    events, text, checks, output_ids = [], "", 0, []
     async with session.post(url + engine.path, json=engine.request(input_ids, new_tokens)) as response:
         response.raise_for_status()
         async for line in response.content:
@@ -156,12 +155,13 @@ async def answer(session: aiohttp.ClientSession, url: str, engine, input_ids: li
                 continue
             now, body = time.perf_counter(), json.loads(line[6:])
             assert "error" not in body, body
-            count, checks, text = engine.read(body, text)
+            count, checks, text = engine.read(body, text)  # SGLang sends the checks with the last group only
             output_ids = body.get("output_ids", [])  # all of them so far; only SGLang sends them
             if count > (events[-1][1] if events else 0):
-                events.append((now, count, checks))
+                events.append((now, count))
     assert events[-1][1] == new_tokens, f"{events[-1][1]} tokens instead of {new_tokens}"
-    return Answer(events, text, next((i for i, token in enumerate(output_ids) if token in STOP_TOKENS), math.inf))
+    natural_end = next((i for i, token in enumerate(output_ids) if token in STOP_TOKENS), math.inf)
+    return Answer(events, text, checks, natural_end)
 
 
 async def decode(url: str, engine, batch: list[list[int]], new_tokens: int) -> tuple[float, list[Answer]]:
@@ -176,10 +176,10 @@ async def decode(url: str, engine, batch: list[list[int]], new_tokens: int) -> t
 
 def tokens_at(events: Events, moment: float) -> float:
     """How many tokens a request had at `moment`, taking the tokens of a group as evenly spread."""
-    after = next(i for i, (arrived, *_) in enumerate(events) if arrived >= moment)
+    after = next(i for i, (arrived, _) in enumerate(events) if arrived >= moment)
     if after == 0:
         return events[0][1]
-    (t0, n0, _), (t1, n1, _) = events[after - 1 : after + 1]
+    (t0, n0), (t1, n1) = events[after - 1 : after + 1]
     return n0 + (n1 - n0) * (moment - t0) / (t1 - t0)
 
 
@@ -193,33 +193,13 @@ def decode_speed(answers: list[Events]) -> tuple[float, float]:
     return tokens / (stop - start), tokens / len(answers)
 
 
-def per_check(answers: list[Answer], start: float, stop: float) -> float | None:
-    """Tokens gained per check of the guesses, over the groups that hold tokens `start` to `stop` of an answer."""
-    tokens = checks = 0
-    for events in (answer.events for answer in answers):
-        for (_, n0, c0), (_, n1, c1) in zip(events, events[1:]):
-            if start <= n0 and n1 <= stop:
-                tokens, checks = tokens + n1 - n0, checks + c1 - c0
-    return tokens / checks if checks else None
-
-
 def text_statistics(answers: list[Answer], new_tokens: int) -> dict:
-    """What the text of the answers does to the speed of guessing ahead."""
-    counted = sum(answer.events[-1][1] for answer in answers)
-    past_end = sum(max(0, answer.events[-1][1] - answer.natural_end) for answer in answers)
-    # Groups do not start at round numbers, so every position reaches a little into the next one.
-    positions = range(0, new_tokens, POSITIONS)
-    split = {"answer": [0, 0], "past_end": [0, 0]}
-    for answer in answers:
-        for (_, n0, c0), (_, n1, c1) in zip(answer.events, answer.events[1:]):
-            if n1 <= answer.natural_end or n0 >= answer.natural_end:
-                part = split["answer" if n1 <= answer.natural_end else "past_end"]
-                part[0], part[1] = part[0] + n1 - n0, part[1] + c1 - c0
+    """What decides how much guessing ahead gains: whether the answers go on after their end, and how often it is right."""
+    checks = sum(answer.checks for answer in answers)
     return {
         "ended": sum(answer.natural_end < math.inf for answer in answers),
-        "share_past_end": past_end / counted,
-        "per_check": {part: tokens / checks if checks else None for part, (tokens, checks) in split.items()},
-        "per_check_by_position": [per_check(answers, start, start + POSITIONS + STREAM_INTERVAL) for start in positions],
+        "share_past_end": sum(max(0, new_tokens - answer.natural_end) for answer in answers) / new_tokens / len(answers),
+        "tokens_per_check": (new_tokens - 1) * len(answers) / checks if checks else None,  # the prompt gives the first one
     }
 
 
@@ -276,7 +256,8 @@ def main() -> None:
                 f"[{args.label}] {batch_size} x {context}: {statistics.median(speeds):.0f} tokens/s "
                 f"({min(speeds):.0f}-{max(speeds):.0f}, over {min(point['window']):.0f}+ tokens each), "
                 f"prompts {statistics.median(point['prompt_seconds']):.2f} s, "
-                f"{point['statistics'][-1]['ended']} ended, per check {point['statistics'][-1]['per_check']}",
+                f"{point['statistics'][-1]['share_past_end']:.1%} past the end, "
+                f"{point['statistics'][-1]['tokens_per_check'] or 1:.2f} tokens per check",
                 flush=True,
             )
 
