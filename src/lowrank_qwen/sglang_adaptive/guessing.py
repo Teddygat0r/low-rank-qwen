@@ -11,7 +11,7 @@ agrees with. So a check has to give the output of `tokens` tokens per request, a
 
 How many tokens were accepted is only known on the GPU, and waiting for it would cost time. So `before_check` counts on
 the CPU the most rows that each request can have, and a request it does not know may have a full buffer. If a buffer had
-no room in spite of that, `check` would leave it alone and count the case, and one of the next write-backs raises an error.
+no room in spite of that, `check` would leave it alone and count the case, and a later write-back raises an error.
 
 In float32 and bfloat16, for any rank, with the kernel below. See docs/spec-dec.md.
 """
@@ -178,6 +178,7 @@ class GuessingStore(DelayedStore):
         self.overflows = torch.zeros(1, dtype=torch.int32, device=device)
         self.overflows_seen = torch.zeros(1, dtype=torch.int32, pin_memory=True)  # as of the last write-back
         self.most_rows: dict[str, int] = {}  # by request: `filled` is at most this
+        self.awaits_accept = False
 
     def reset(self, slots):
         super().reset(slots)
@@ -191,6 +192,9 @@ class GuessingStore(DelayedStore):
         self.most_rows.update(dict.fromkeys(requests, 0))
 
     def before_check(self, requests, slots):
+        if self.awaits_accept:  # SGLang has changed, or records this step in a CUDA graph
+            raise RuntimeError("nobody said how many tokens of the last check are accepted")
+        self.awaits_accept = True
         if any(self.most_rows.get(request, self.period) + self.tokens > self.period for request in requests):
             self.fold(slots)
             self.most_rows.update(dict.fromkeys(requests, 0))
@@ -225,6 +229,7 @@ class GuessingStore(DelayedStore):
 
     def accept(self, slots, accepted):
         self.filled.index_add_(0, slots.long(), accepted.to(torch.int32))
+        self.awaits_accept = False
 
     def decode(self, *args):
         raise NotImplementedError("with guessing, every step of the server is a check")

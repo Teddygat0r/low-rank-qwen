@@ -88,7 +88,7 @@ class StateStore:
         raise NotImplementedError("this state format does not support speculative decoding")
 
     def check(self, layer: int, queries, keys, values, a, b, A_log, dt_bias, slots, out) -> None:
-        """Run the same number of tokens per request through layer `layer`, so that `accept` can take back the last ones.
+        """Run the same number of tokens per request through layer `layer`. `accept` may take back the last ones.
 
         `queries`, `keys` `[tokens of all requests, key_heads, key_dim]`, `values`, `out` `[..., heads, value_dim]` and
         `a`, `b` `[..., heads]` hold the tokens of the first request, then those of the second, and so on. The rest is
@@ -290,4 +290,5 @@ def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], St
     backend._prefill_graph_extend_supported = lambda self: False
     backend.__init__, backend.forward_decode, backend.forward_extend = backend_init, forward_decode, forward_extend
     ModelRunner._forward_raw, MambaPool.clear_slots = forward_raw, clear_and_reset
+    assert hasattr(hybrid_linear_attn_backend, "_reconstruct_ssm_from_tuples"), "another version of SGLang"
     hybrid_linear_attn_backend._reconstruct_ssm_from_tuples = accept_tokens

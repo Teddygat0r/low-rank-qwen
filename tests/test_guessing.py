@@ -226,11 +226,24 @@ def test_an_unknown_request_may_have_a_full_buffer():
     folds = []
     fold = store.fold
     store.fold = lambda s: (folds.append(s.tolist()), fold(s))
+
+    def step(requests, slots):
+        store.before_check(requests, slots)
+        store.accept(slots, torch.ones_like(slots))
+
     store.after_prompt(["a"])
-    store.before_check(["a", "b"], slots)
+    step(["a", "b"], slots)
     assert folds == [[3, 5]] and store.most_rows == {"a": TOKENS, "b": TOKENS}
-    store.before_check(["a"], slots[:1])
-    store.before_check(["b"], slots[1:])
+    step(["a"], slots[:1])
+    step(["b"], slots[1:])
     assert len(folds) == 1 and store.most_rows == {"a": 2 * TOKENS, "b": 2 * TOKENS}
-    store.before_check(["b"], slots[1:])
+    step(["b"], slots[1:])
     assert folds[1:] == [[5]] and store.most_rows == {"a": 2 * TOKENS, "b": TOKENS}
+
+
+def test_every_check_needs_an_answer():
+    store = make_stores()[0]
+    slots = torch.tensor([3], dtype=torch.int32, device="cuda")
+    store.before_check(["a"], slots)
+    with pytest.raises(RuntimeError, match="accepted"):
+        store.before_check(["a"], slots)

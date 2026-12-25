@@ -2,14 +2,129 @@
 
 Speculative decoding means: guess a few tokens cheaply, let the model check all guesses in one pass, keep the ones it
 agrees with. Qwen3.5 ships a small extra head for guessing (MTP). With 3 guesses a check covers 4 tokens per request and
-keeps about 3.5 of them. This page asks how our low-rank states can work with it. Nothing here runs in the server yet.
-What was measured: SGLang's MTP inside the server, and a prototype kernel of ours on its own.
+keeps about 3.5 of them. This page asks how our low-rank states can work with it. A first version runs in the server,
+with fp32 states and an untuned kernel: see the next section. The rest is the design study from before it. It measured
+SGLang's MTP inside the server, and a prototype of a fast int8 kernel on its own.
 
 **Short answer.** They fit together well. Wrong guesses are undone by forgetting rows of the buffer, which needs no copy
 and no extra memory. The prototype checks 4 tokens at 256 requests in 1.23 ms, write-back included; SGLang needs 12.85
 ms. Expected from 32 requests on with prompts up to 4k tokens: 1.3x to 1.5x the speed of dense MTP as SGLang ships it,
 and 1.2x to 1.3x of its fastest setting. Against ours alone: 1.1x (256 requests, short prompts) to 2.5x (few requests or
 long prompts).
+
+## The first version in the server
+
+`adaptive-u16-rebasis-w8-mtp3`: average rank 16 with sizes 4, 8 and full, fp32, 3 guesses, buffers written back after
+every second check. It was built to be right, not fast. Qwen3.5-4B, one H200, at most 256 requests at once.
+
+**The head guesses as well with our states as with dense ones.** Tokens kept per check, greedy, same prompts:
+
+| | ours | dense fp32 |
+|---|---:|---:|
+| GSM8K, 1000 answers of about 350 tokens, two runs | 3.488, 3.481 | 3.474, 3.473 |
+| AIME with reasoning, 64 answers of 4096 tokens | 3.501 | 3.487 |
+| 16 prompts of 16,384 tokens, 1000 new tokens | 3.464 | 3.469 |
+
+**Guessing changes our answers no more than running the server a second time does.** Greedy answers go apart at some
+point, since numbers are rounded differently in another batch, and one other token changes the rest:
+
+| | GSM8K, identical answers | GSM8K, tokens until the first difference | AIME | 16k prompts |
+|---|---:|---:|---:|---:|
+| ours: with against without guessing, two pairs | 310, 296 of 1000 | 240, 233 | 227, 201 | 213, 222 |
+| ours without guessing: second run against first | 337 | 263 | 185 | 204 |
+| dense: with against without guessing, two pairs | 544, 529 | 498, 476 | 446, 446 | 305, 305 |
+| dense without guessing: second run against first | 1000 | none | none | none |
+
+Two runs of ours without guessing differ because the write-backs of all requests share one clock, which stands somewhere
+else when the second run begins, and what a write-back drops depends on where the tokens are in the buffer. With
+guessing the clock starts again with every new batch, and there the second run gave the same 64 AIME answers and the
+same 16 answers to long prompts, token by token.
+
+**GSM8K, 1000 problems, solved in two runs each:** dense 922 and 922, dense with guessing 921 and 919, ours 919 and 916,
+ours with guessing 914 and 915. Paired by problem, average of both runs: guessing changes ours by -0.3 ± 0.9 points and
+dense by -0.2 ± 0.9. Ours against dense: -0.5 ± 1.1 without and -0.6 ± 1.2 with guessing. So no loss is visible, and one
+of up to about a point could hide. HMMT and LiveCodeBench were not run.
+
+**Speed of this untuned version**, AIME prompts of 1024 tokens, tokens per second, all with fp32 states:
+
+| requests | dense | dense + MTP | ours | ours + MTP |
+|---|---:|---:|---:|---:|
+| 32 | 6848 | 12891 | 7842 | 13758 |
+| 256 | 16969 | 19434 | 24063 | 24927 |
+
+Milliseconds per check:
+
+| requests | | whole check | state: check | state: write-back or undo | copies | nothing runs |
+|---|---|---:|---:|---:|---:|---:|
+| 32 | dense + MTP | 8.87 | 1.76 | 0.93 | 0.14 | 0.26 |
+| | ours + MTP | 8.72 | 1.28 | 0.46 | 0.32 | 0.62 |
+| 256 | dense + MTP | 46.24 | 15.28 | 7.71 | 0.75 | 0.40 |
+| | ours + MTP | 36.17 | 8.45 | 3.60 | 1.39 | 0.45 |
+
+- **The GPU does wait at 32 requests**, 0.36 ms per check longer than with dense states. Nearly all of it is one gap per
+  check (0.33 ms, against 0.04), after a copy and before a lookup by index. I take it that the CPU falls behind while it
+  starts our write-back in many small steps; I did not trace it. At 256 requests there is no such gap.
+- The Triton kernel takes 8.45 ms at 256 requests. The int8 prototype below takes 0.77 ms.
+- The extra copies are ours: SGLang hands out queries, keys and values as strided views, and our kernel wants them
+  packed.
+
+**The kernel alone** (`tests/test_guessing.py`): 40 checks with random numbers of accepted tokens, ranks 4, 8, 16 and
+full together. Requests sit out checks (138 times) and write-backs (81), end (62), and are thrown out and start again
+(20). Largest difference of the outputs in fp32:
+
+| | guessing to one token at a time | control: last bit of the inputs changed | control: tokens in other rows | guessing to float64 |
+|---|---:|---:|---:|---:|
+| keys from 3 directions, a cut loses nothing | 1.5e-6 | 1.4e-6 | 2.3e-6 | 1.3e-6 |
+| random keys, before the first cut | 3.0e-7 | 2.2e-7 | 0 | |
+| random keys, over all | 1.6e-4 | 5.4e-4 | 0.25 | 0.65, as one at a time |
+
+So the kernel is right to the last bits, and the cuts make such differences grow.
+
+Jobs: 25340, 25341, 25346, 25347 (answers and first profile), 25357 to 25360 (speed and profile), 25352 and 25354
+(kernel test). Command: `AGAIN=1 MEM_FRACTION=0.65 sbatch ... slurm/same_answers.sbatch adaptive-u16-rebasis-w8-mtp3
+gsm8k:1000 aime:64x4096 long:16x1000`, then `python scripts/same_answers.py compare LABEL LABEL`. For speed and profile,
+no texts but `PROFILE="32x1024 256x1024" SPEED="32 256"`.
+
+### How it hangs on SGLang
+
+`sglang_adaptive/guessing.py` holds the kernel and `GuessingStore`. `sglang_states.py` connects it. No SGLang file is
+edited; these functions are replaced when our plug-in loads (paths inside `sglang/srt/`, version 1.0.1):
+
+| function | where | what ours does | for guessing |
+|---|---|---|---|
+| `_reconstruct_ssm_from_tuples` | `layers/attention/hybrid_linear_attn_backend.py:1540` | instead of redoing the accepted tokens, moves the fill level on | **new** |
+| `ModelRunner._forward_raw` | `model_executor/model_runner.py:2383` | calls the store before and after each pass; before a check, writes back if a buffer may get too full | extended |
+| `GDNAttnBackend.__init__` | `layers/attention/linear/gdn_backend.py:735` | makes the store; does nothing for the head that guesses, which shares the pool | extended |
+| `GDNAttnBackend.forward_extend` | `gdn_backend.py:1552` | says which layer is running; expands states for prompts, not for checks | extended |
+| `GDNAttnBackend.forward_decode` | `gdn_backend.py:1144` | says which layer is running | as before |
+| `GDNAttnBackend._prefill_graph_extend_supported` | `gdn_backend.py:852` | no recorded graphs for prompts | as before |
+| `MambaPool.clear_slots` | `mem_cache/memory_pool.py:1436` | also empties the buffer | as before |
+
+The kernel object, a subclass of SGLang's `TritonGDNKernel`, now also has `target_verify`, which runs the check. SGLang
+still takes care of the short convolution, also when guesses are wrong.
+
+**The buffer cannot overflow unseen.** The CPU does not know how many tokens were accepted, so it counts 4 per check for
+each request, and writes the whole batch back when one request might not have room. A request it does not know counts as
+full. Should this ever fail, the kernel leaves the buffer alone and counts the case, and one of the next write-backs
+stops the server with an error. No run hit it.
+
+### What is fragile
+
+- `_reconstruct_ssm_from_tuples` is a private function of SGLang. It is only used for a chain of guesses with Triton's
+  check kernel, without `--enable-linear-replayssm-spec` and without prefix caching. If SGLang renames it, our plug-in
+  does not load. If SGLang stops calling it, for example because `SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH` records
+  this step, the next check stops the server with an error.
+- No request was thrown out for lack of memory in the server runs. Only the kernel test covers that.
+- SGLang still reserves its three vectors per token, which we do not use.
+
+### What is missing
+
+- **Rank 16** (branch `cuda-rank16`): the kernel reads any number of stored rows that is a multiple of 4, and its test
+  has states of rank 16. Only the name and the choice of ranks have to be merged. A write-back then takes longer.
+- **bf16**: the kernel test passes, and `adaptive-u16-rebasis-bf16-w8-mtp3` should start. It has not run in the server.
+- **int8, and speed**: `verify_prototype.cu` has to take the place of the Triton kernel behind `GuessingStore.check`. It
+  needs the fill level per slot and the overflow check, and rank 16 was not tried there. Also worth doing: packed inputs
+  without the extra copies, and fewer small steps around the write-back.
 
 ## Recommendation
 
@@ -213,9 +328,8 @@ middle between 2 and 4 tokens; it was not timed.
   So guessing changes the result no more than another random seed does. The first run of this test (job 25163) failed: I
   had set a fixed limit of 10% for the state difference with random keys. The control showed that this limit was wrong,
   not the kernel, and replaced it.
-- **In the server, test:** the same prompts with and without guessing, compared with two runs without guessing; tokens
-  kept per check against dense (3.5); GSM8K, HMMT and LiveCodeBench as for the other variants. Whether the head guesses
-  as well from our slightly different hidden values is unknown.
+- **In the server** the head guesses as well from our slightly different hidden values as from dense ones, and GSM8K
+  shows no loss (fp32, see "The first version in the server"). HMMT and LiveCodeBench are still to do.
 
 ## Prior work
 
@@ -247,6 +361,8 @@ I read parts of ReplaySSM, SpecLA, HybridSpec and TreeWY, the GitHub pages by su
 
 ## Plan
 
+Steps 2 to 4 are done for fp32, with a Triton kernel in place of step 1.
+
 | step | what | size |
 |---|---|---|
 | 1 | Kernel: move the prototype next to `decode.cu`, for 2, 3 and 4 tokens; `decode.cu` reads `position` per request as well | the prototype is 400 lines and works; about 100 lines to change, plus its test |
@@ -263,7 +379,6 @@ I read parts of ReplaySSM, SpecLA, HybridSpec and TreeWY, the GitHub pages by su
 - **A request that skips a step.** All write-backs happen together, so a request that sits out one of them would
   overflow its buffer. Today's code relies on the same thing. The kernel should refuse to write past the buffer, and a
   test should count such cases.
-- **New requests** join with an empty buffer between two write-backs. The write-back handles it (tested with missing
-  rows), the server path is untested.
-- **Fewer accepted guesses** with our states would lower all estimates in proportion.
+- **New requests** join with an empty buffer between two write-backs. The write-back handles it, also in the server.
+- **Fewer accepted guesses** with our states would lower all estimates in proportion. (In fp32 there are not fewer.)
 - **The gain over dense shrinks with long prompts**, to about 1.07x at 32 x 64k. Faster attention helps more there.
