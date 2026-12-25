@@ -55,12 +55,26 @@ def unpack_int8(rows: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
-def _load_int8(pool, rows, columns, mask, INT8_ROW: tl.constexpr):
-    """`columns` `[M]` of the packed `rows` `[N]`, as float32 `[N, M]`."""
-    p_rows = pool + rows[:, None] * INT8_ROW
-    numbers = tl.load(p_rows.to(tl.pointer_type(tl.int8)) + columns[None, :], mask=mask, other=0)
-    scales = tl.load(p_rows + 128 + columns[None, :] // 32, mask=mask, other=0.0)
-    return numbers.to(tl.float32) * scales.to(tl.float32)
+def _load_int8(p_rows, start, mask, N: tl.constexpr, M: tl.constexpr):
+    """Columns `start` to `start + M` of the packed rows at `p_rows` `[N]`, as float32 `[N, M]`.
+
+    Four numbers at a time, so that a thread loads one scale for them and not four. `start` and `M` are multiples of 4.
+    """
+    o_word, o_byte = tl.arange(0, M // 4), tl.arange(0, 4)
+    words = tl.load(p_rows.to(tl.pointer_type(tl.int32))[:, None] + start // 4 + o_word[None, :], mask=mask, other=0)
+    scales = tl.load(p_rows[:, None] + 128 + (start // 4 + o_word[None, :]) // 8, mask=mask, other=0.0)
+    numbers = (words[:, :, None] << (24 - 8 * o_byte)[None, None, :]) >> 24
+    return tl.reshape(numbers.to(tl.float32) * scales.to(tl.float32)[:, :, None], [N, M])
+
+
+@triton.jit
+def _load_int8_singly(p_rows, columns, mask):
+    """The same for any `columns` (broadcast with `p_rows`), with one load of a scale per number.
+
+    For dense states: there Triton moves everything `_load_int8` has loaded between threads (2.5 times slower).
+    """
+    numbers = tl.load(p_rows.to(tl.pointer_type(tl.int8)) + columns, mask=mask, other=0)
+    return numbers.to(tl.float32) * tl.load(p_rows + 128 + columns // 32, mask=mask, other=0.0).to(tl.float32)
 
 
 @triton.jit
@@ -144,10 +158,8 @@ def _append_kernel(
         first_row = tl.load(first_rows + i_member) + slot * slot_rows
         if DENSE:
             if INT8:  # two lines per row
-                p_line = pool + (first_row + o_v[:, None] // 2) * INT8_ROW
-                half = (o_v[:, None] % 2) * K
-                stored = tl.load(p_line.to(tl.pointer_type(tl.int8)) + half + o_k[None, :]).to(tl.float32)
-                stored *= tl.load(p_line + 128 + (half + o_k[None, :]) // 32).to(tl.float32)
+                p_lines = pool + (first_row + o_v // 2)[:, None] * INT8_ROW
+                stored = _load_int8_singly(p_lines, ((o_v % 2) * K)[:, None] + o_k[None, :], True)
             else:
                 stored = tl.load(pool + first_row * (V + K) + o_v[:, None] * K + o_k[None, :]).to(tl.float32)
             at_query, at_key = tl.sum(stored * query[None, :], axis=1), tl.sum(stored * key[None, :], axis=1)
@@ -161,8 +173,9 @@ def _append_kernel(
             for start in range(0, tl.load(ranks + i_member), CHUNK):
                 if INT8:
                     others = (start + o_c > 0)[:, None]
-                    right = _load_int8(pool, first_row + start + o_c, V + o_k, others, INT8_ROW)
-                    left = _load_int8(pool, first_row + start + o_c, o_v, others, INT8_ROW)
+                    p_rows = pool + (first_row + start + o_c) * INT8_ROW
+                    right = _load_int8(p_rows, V, others, CHUNK, K)
+                    left = _load_int8(p_rows, i_rows * ROWS, others, CHUNK, ROWS)
                 else:
                     p_rows = pool + (first_row + start + o_c)[:, None] * (V + K)
                     right = tl.load(p_rows + V + o_k[None, :]).to(tl.float32)
@@ -177,8 +190,13 @@ def _append_kernel(
             weight = tl.exp(before - tl.load(p_totals + start + o_c, mask=start + o_c < filled, other=float("inf")))
             if INT8:
                 written = (start + o_c < filled)[:, None]
-                right = _load_int8(pool, first_token + start + o_c, V + o_k, written, INT8_ROW)
-                left = _load_int8(pool, first_token + start + o_c, o_v, written, INT8_ROW)
+                p_rows = pool + (first_token + start + o_c) * INT8_ROW
+                if DENSE:
+                    right = _load_int8_singly(p_rows[:, None], V + o_k[None, :], written)
+                    left = _load_int8_singly(p_rows[:, None], o_v[None, :], written)
+                else:
+                    right = _load_int8(p_rows, V, written, CHUNK, K)
+                    left = _load_int8(p_rows, i_rows * ROWS, written, CHUNK, ROWS)
             else:
                 p_rows = pool + (first_token + start + o_c)[:, None] * (V + K)
                 right = tl.load(p_rows + V + o_k[None, :]).to(tl.float32)
@@ -298,15 +316,12 @@ def _turn_towards_new(left_gram, right_gram, R: tl.constexpr, N: tl.constexpr, K
 
 
 @triton.jit
-def _load_strip(pool, p_first, rows, start, o_strip, present, N: tl.constexpr, INT8_ROW: tl.constexpr):
+def _load_strip(pool, p_first, rows, start, o_strip, present, N: tl.constexpr, M: tl.constexpr, INT8_ROW: tl.constexpr):
     """Columns `start + o_strip` of the packed `rows`, all under one scale; row 0 comes from `p_first`."""
     is_first = (tl.arange(0, N) == 0)[:, None]
-    p_rows = pool + rows * INT8_ROW
-    p_numbers = p_rows.to(tl.pointer_type(tl.int8))[:, None] + start + o_strip[None, :]
-    numbers = tl.load(p_numbers, mask=present & ~is_first, other=0).to(tl.float32)
-    scales = tl.load(p_rows + 128 + start // 32, mask=tl.arange(0, N) >= 0)[:, None].to(tl.float32)
-    first = tl.load(p_first + start + o_strip).to(tl.float32)
-    return tl.where(is_first, first[None, :], tl.where(present, numbers * scales, 0.0))
+    others = _load_int8(pool + rows * INT8_ROW, start, present & ~is_first, N, M)
+    first = tl.load(p_first + start + o_strip[None, :] + 0 * rows[:, None], mask=is_first, other=0.0).to(tl.float32)
+    return others + first
 
 
 @triton.jit
@@ -376,13 +391,13 @@ def _fold_kernel(
     o_strip = tl.arange(0, STRIP)
     for start in range(0, V, STRIP):
         if INT8:
-            strip = _load_strip(pool, p_left_0, rows, start, o_strip, present, N, INT8_ROW)
+            strip = _load_strip(pool, p_left_0, rows, start, o_strip, present, N, STRIP, INT8_ROW)
         else:
             strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
         left_gram += _matmul(strip, tl.trans(strip))
     for start in range(V, V + K, STRIP):
         if INT8:
-            strip = _load_strip(pool, p_right_0, rows, start, o_strip, present, N, INT8_ROW)
+            strip = _load_strip(pool, p_right_0, rows, start, o_strip, present, N, STRIP, INT8_ROW)
         else:
             strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
         right_gram += _matmul(strip, tl.trans(strip))
@@ -403,7 +418,7 @@ def _fold_kernel(
     o_out = tl.arange(0, OUT)
     for start in range(0, V, OUT):
         if INT8:
-            old = _load_strip(pool, p_left_0, rows, start, o_out, present, N, INT8_ROW)
+            old = _load_strip(pool, p_left_0, rows, start, o_out, present, N, OUT, INT8_ROW)
         else:
             old = tl.load(p_rows + start + o_out[None, :], mask=present, other=0.0).to(tl.float32)
         new = _matmul(to_left, old)
@@ -417,7 +432,7 @@ def _fold_kernel(
             _store_rows(pool + (first_row + o_r)[:, None] * (V + K) + start + o_out[None, :], new, seed, is_kept, BF16)
     for start in range(V, V + K, OUT):
         if INT8:
-            old = _load_strip(pool, p_right_0, rows, start, o_out, present, N, INT8_ROW)
+            old = _load_strip(pool, p_right_0, rows, start, o_out, present, N, OUT, INT8_ROW)
         else:
             old = tl.load(p_rows + start + o_out[None, :], mask=present, other=0.0).to(tl.float32)
         new = _matmul(to_right, old)
@@ -463,12 +478,10 @@ def _fold_dense_kernel(
     first_row, seed = tl.load(first_rows + i_member) + slot * slot_rows, tl.sum(new_weight, axis=0)
     seed = seed.to(tl.int32, bitcast=True)
     if INT8:
-        left = _load_int8(pool, rows, o_v, present & (new_weight[:, None] > 0), INT8_ROW) * new_weight[:, None]
-        right = _load_int8(pool, rows, V + o_k, present & (new_weight[:, None] > 0), INT8_ROW)
-        p_lines, half = pool + (first_row + o_v // 2) * INT8_ROW, (o_v % 2) * K
-        p_numbers = p_lines.to(tl.pointer_type(tl.int8))[:, None] + half[:, None] + o_k[None, :]
-        stored = tl.load(p_numbers).to(tl.float32)
-        stored *= tl.load(p_lines[:, None] + 128 + (half[:, None] + o_k[None, :]) // 32).to(tl.float32)
+        p_rows, written = pool + rows * INT8_ROW, present & (new_weight[:, None] > 0)
+        left = _load_int8(p_rows, i_rows * ROWS, written, N, ROWS) * new_weight[:, None]
+        right = _load_int8(p_rows, V, written, N, K)
+        stored = _load_int8(pool + (first_row + o_v // 2) * INT8_ROW, ((o_v % 2) * K)[:, None], True, ROWS, K)
         stored = stored * stored_weight + _matmul(tl.trans(left), right)
         tl.debug_barrier()  # the scales are shared between threads
         o_group = tl.arange(0, ROWS * K // 32)
