@@ -22,7 +22,7 @@ from lowrank_qwen.sglang_adaptive import delayed
 from lowrank_qwen.sglang_adaptive.gdn_adaptive import UnevenStore
 
 LAYERS, KEY_HEADS, HEADS, DIM = 24, 16, 32, 128
-RANKS = "artifacts/ranks/Qwen3.5-4B.pt"
+RANKS = uneven.cost_file("Qwen3.5-4B")
 
 
 def recorded(function):
