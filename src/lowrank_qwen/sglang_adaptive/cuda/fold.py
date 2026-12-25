@@ -1,4 +1,4 @@
-"""Write the buffers of a `DelayedStore` back with the kernels in `fold.cu`."""
+"""Write the buffers of a `DelayedStore` back with the kernels in `fold.cu` and, for rank 16, `fold16.cu`."""
 
 import ctypes
 import itertools
@@ -12,18 +12,22 @@ _seeds = itertools.count(1)  # so that every fold rounds with other random numbe
 
 
 def fold(store, slots: torch.Tensor) -> None:
-    """`DelayedStore.fold` without resetting the buffers. What `fold.cu` does not have is left to Triton."""
+    """`DelayedStore.fold` without resetting the buffers. Other sizes and periods are left to Triton."""
     slots = slots.int()
     for group in store.fold_groups:
         size, *table = group
         dense = size == uneven.DENSE
-        built = (dense or size in (4, 8)) and store.period in (4, 8) and store.pool.dtype == torch.bfloat16
+        built = (dense or size in (4, 8, 16)) and store.period in (4, 8) and store.pool.dtype == torch.bfloat16
         if not built or store.rule != "rebasis":
             store.fold_group(group, slots)
             continue
         assert store.key_dim == store.value_dim == 128 and all(x.dtype == torch.int64 for x in table)
-        name = f"{'dense' if dense else 'low_rank'}_{'int8' if store.int8 else 'bf16'}"
-        kernel = function("fold.cu", name, (f"RANK={8 if dense else size}", f"PERIOD={store.period}"))
+        kind = "dense" if dense else "rank_16" if size == 16 else "low_rank"
+        name, defines = f"{kind}_{'int8' if store.int8 else 'bf16'}", (f"PERIOD={store.period}",)
+        if size == 16:
+            kernel = function("fold16.cu", name, defines)
+        else:
+            kernel = function("fold.cu", name, (f"RANK={8 if dense else size}", *defines))
         # Blocks of the same dense state follow each other, so that they find its buffer in a cache.
         parts = store.value_dim // (32 if store.int8 else 16)
         grid = (parts, len(slots), len(table[0])) if dense else (len(slots), len(table[0]), 1)

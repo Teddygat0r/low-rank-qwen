@@ -423,7 +423,7 @@ def test_uneven_ranks(tiny_model, tokens, dense_logits, restore_dense, tmp_path,
     layers = len(linear_attention_layers(tiny_model))
     heads = tiny_model.config.linear_num_value_heads
     columns = torch.tensor([16, uneven.DENSE]).repeat(layers, heads // 2)
-    monkeypatch.setattr(uneven, "load_columns", lambda path, average, layers, heads, period: columns)
+    monkeypatch.setattr(uneven, "load_columns", lambda path, average, layers, heads, period, rank_16: columns)
     config = AdaptiveState.parse("adaptive-u40-rebasis")
     with torch.no_grad():
         set_adaptive_state(tiny_model, config)
