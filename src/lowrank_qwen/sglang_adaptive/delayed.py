@@ -602,9 +602,13 @@ class DelayedStore(StateStore):
             from lowrank_qwen.sglang_adaptive.cuda.decode import decode
 
             return decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out)
+        self.append(layer, self.append_groups[layer], mixed, a, b, A_log, dt_bias, slots, out)
+
+    def append(self, layer, groups, mixed, a, b, A_log, dt_bias, slots, out):
+        """`decode` for the heads in `groups`, some of `append_groups[layer]`."""
         requests, heads, value_dim = out.shape
         assert mixed.is_contiguous() and a.is_contiguous() and b.is_contiguous()
-        for dense, members, first_rows, ranks in self.append_groups[layer]:
+        for dense, members, first_rows, ranks in groups:
             # In int8 a program holds all values that share a scale, on two warps to keep its registers.
             rows = (SHARED if self.int8 else DENSE_ROWS) if dense else value_dim
             _append_kernel[(requests * len(members) * (value_dim // rows),)](
