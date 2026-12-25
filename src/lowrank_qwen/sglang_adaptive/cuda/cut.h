@@ -7,7 +7,7 @@
 //   1. Gaussian elimination on K, R steps, each on the largest diagonal entry left ("pivot"). It finds R rows that
 //      span the state well, and Z with X = [1, Z] (the 1 at the pivots): one step of subspace iteration from there.
 //   2. More steps of subspace iteration, Z <- Z + N Z S, by doubling: ROUNDS rounds make 2^ROUNDS steps.
-//      They only improve the choice, so 11-bit products (TF32) will do.
+//      They only improve the choice, so 11-bit products (f16) will do.
 //   3. Make `X right` orthonormal (Cholesky): `to_right`. With these rows `to_left = to_right GB`.
 //
 // This is the subspace that dropping the weakest direction again and again leads to, and at least as close to
@@ -143,11 +143,13 @@ FN void cut(CutSpace& sm, Gram GA, const Gram& GB, Coefficients& to, int t) {
         const float2 L = *(float2*)&sm.at(sm.factor, 1, 8 + g, c0), U_t = *(float2*)&sm.at(sm.factor, 0, 8 + g, c0);
         // What the pivots leave of K. Its largest entry is the unit of S, and the inverse of that the unit of N.
         const Small S0 = subtract_product({sm.K[other_g][other_0], sm.K[other_g][other_1]}, {L.x, L.y}, {U_t.x, U_t.y});
-        const Small S0_t = subtract_product({sm.K[other_0][other_g], sm.K[other_1][other_g]}, {U_t.x, U_t.y}, {L.x, L.y});
+        const Small S0_t =
+            subtract_product({sm.K[other_0][other_g], sm.K[other_1][other_g]}, {U_t.x, U_t.y}, {L.x, L.y});
         const float unit = fmaxf(real(__reduce_max_sync(ALL, bits(fmaxf(fabsf(S0.x), fabsf(S0.y))))), 1e-20f);
         const float to_unit = reciprocal(unit);
         u32 S = to_f16(S0.x * to_unit, S0.y * to_unit), S_t = to_f16(S0_t.x * to_unit, S0_t.y * to_unit);
-        const u32 U_inverse = pair(sm.solved, 0, 0), L_inverse_t = pair(sm.solved, 1, 0, unit), W_t = pair(sm.solved, 1, 8);
+        const u32 U_inverse = pair(sm.solved, 0, 0), L_inverse_t = pair(sm.solved, 1, 0, unit);
+        const u32 W_t = pair(sm.solved, 1, 8);
         // (1 + Z W)^-1 by Newton's method.
         const u32 minus = multiply(Z ^ 0x80008000, W_t, minus_one);
         const u32 minus_t = multiply(W_t ^ 0x80008000, Z, minus_one);
