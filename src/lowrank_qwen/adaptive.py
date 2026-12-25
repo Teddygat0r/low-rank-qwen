@@ -55,12 +55,15 @@ class AdaptiveState:
 
     `adaptive-r16-greedy-bf16` stores the factors in bfloat16. `adaptive-u16-rebasis` has uneven
     ranks that take the memory of rank 16 everywhere (`uneven.py`); `rank` is then their average.
+    `adaptive-u12-rebasis-bf16-w8` cuts the states back every 8 tokens only and keeps the tokens in
+    between in a buffer.
     """
 
     rank: int
     rule: str
     dtype: torch.dtype = torch.float32
     uneven: bool = False
+    period: int = 1
 
     def __post_init__(self):
         if self.rule not in RULES:
@@ -69,19 +72,23 @@ class AdaptiveState:
             raise ValueError("nothing repairs the basis of the svd rule, which bfloat16 rounding would wear out")
         if self.uneven and self.rule != "rebasis":
             raise ValueError("uneven ranks are only built for the rebasis rule")
+        if self.period not in (1, 4, 8, 16) or (self.period > 1 and self.rule != "rebasis"):
+            raise ValueError("states can be cut back every 4, 8 or 16 tokens, by the rebasis rule")
 
     @classmethod
     def parse(cls, name: str) -> AdaptiveState | None:
         """The configuration called `name`, or None if `name` is not an adaptive configuration."""
-        match = re.fullmatch(r"adaptive-([ru])(\d+)-(\w+)(-bf16)?", name)
+        match = re.fullmatch(r"adaptive-([ru])(\d+)-(\w+)(-bf16)?(?:-w(\d+))?", name)
         if not match:
             return None
-        return cls(int(match[2]), match[3], torch.bfloat16 if match[4] else torch.float32, uneven=match[1] == "u")
+        dtype = torch.bfloat16 if match[4] else torch.float32
+        return cls(int(match[2]), match[3], dtype, uneven=match[1] == "u", period=int(match[5] or 1))
 
     @property
     def name(self) -> str:
         kind = "u" if self.uneven else "r"
-        return f"adaptive-{kind}{self.rank}-{self.rule}" + ("-bf16" if self.dtype == torch.bfloat16 else "")
+        name = f"adaptive-{kind}{self.rank}-{self.rule}" + ("-bf16" if self.dtype == torch.bfloat16 else "")
+        return name + (f"-w{self.period}" if self.period > 1 else "")
 
     @property
     def columns(self) -> int:
@@ -89,9 +96,11 @@ class AdaptiveState:
 
         Ranks 15 and 7 are those of the ReBasis paper. It stores the column that the new direction
         goes into along with the state, so its rank 15 takes the memory of our rank 16. We leave
-        the last column empty for them. With uneven ranks this is the average over all states.
+        the last column empty for them. With uneven ranks this is the average over all states. A
+        buffered token takes as much as a column.
         """
-        return self.rank if self.uneven else 1 << (self.rank - 1).bit_length()
+        columns = self.rank if self.uneven else 1 << (self.rank - 1).bit_length()
+        return columns + (self.period if self.period > 1 else 0)
 
     @property
     def repairs_in_turn(self) -> bool:
@@ -100,7 +109,7 @@ class AdaptiveState:
         In float32 the reflections of `rebasis` keep the basis to 1e-5 by themselves over 8192 tokens.
         In bfloat16, without repair, 2% of the states ended in NaN on the same texts.
         """
-        return self.rule == "rebasis" and self.dtype != torch.float32
+        return self.rule == "rebasis" and self.dtype != torch.float32 and self.period == 1
 
     def state_bytes(self, layers: int, heads: int, value_dim: int, key_dim: int) -> int:
         """Bytes of recurrent state per request: both factors of every head."""

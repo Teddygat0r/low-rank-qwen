@@ -4,7 +4,10 @@
 
 All problems of a benchmark are sent at once, so the server batches them. Decoding is greedy,
 except for benchmarks that use the model's reasoning mode (see `Benchmark.sampling`).
-Results land in `<out-dir>/<benchmark>/<label>.json`.
+Results land in `<out-dir>/<benchmark>/<label>.json`. With `--part 2/3` a run takes every third problem from the
+second on and its file is called `<label>.part2of3.json`; `--merge` joins the parts of a benchmark:
+
+    python scripts/bench.py --merge --label dense livecodebench:131
 """
 
 import argparse
@@ -48,13 +51,16 @@ async def solve(session: aiohttp.ClientSession, url: str, benchmark: Benchmark, 
     }
 
 
-async def run(url: str, benchmark: Benchmark) -> dict:
+async def run(url: str, benchmark: Benchmark, chosen: slice) -> dict:
     connector = aiohttp.TCPConnector(limit=0)
     timeout = aiohttp.ClientTimeout(total=None)
     started = time.time()
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-        problems = await asyncio.gather(*(solve(session, url, benchmark, p) for p in benchmark.problems))
-    seconds = time.time() - started
+        problems = await asyncio.gather(*(solve(session, url, benchmark, p) for p in benchmark.problems[chosen]))
+    return summary(problems, time.time() - started)
+
+
+def summary(problems: list[dict], seconds: float) -> dict:
     generated = sum(p["completion_tokens"] for p in problems)
     return {
         "accuracy": sum(p["correct"] for p in problems) / len(problems),
@@ -69,19 +75,38 @@ async def run(url: str, benchmark: Benchmark) -> dict:
     }
 
 
+def merge(folder: Path, label: str, ids: list[str]) -> dict:
+    """The run that the parts of `label` make up, with the problems `ids`; `seconds` is the sum over the parts."""
+    parts = [json.loads(path.read_text()) for path in folder.glob(f"{label}.part*of*.json")]
+    problems = {p["id"]: p for part in parts for p in part["problems"]}
+    if set(problems) != set(ids) or sum(len(part["problems"]) for part in parts) != len(ids):
+        raise ValueError(f"the {len(parts)} parts of {label} in {folder} do not make up the {len(ids)} problems")
+    return summary([problems[i] for i in ids], sum(part["seconds"] for part in parts))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("benchmarks", nargs="+", help=f"NAME:LIMIT with NAME from {sorted(BENCHMARKS)}")
-    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--port", type=int, help="of the server; not needed for --merge")
     parser.add_argument("--label", required=True, help="name of the served configuration")
     parser.add_argument("--out-dir", default="results")
+    parser.add_argument("--part", default="1/1", help="I/N: only every Nth problem, from the Ith on")
+    parser.add_argument("--merge", action="store_true", help="join the parts that were run before")
     args = parser.parse_args()
+    if not args.merge and args.port is None:
+        parser.error("--port is needed")
+    part, parts = map(int, args.part.split("/"))
 
     url = f"http://127.0.0.1:{args.port}/v1/chat/completions"
     for spec in args.benchmarks:
         name, limit = spec.split(":")
-        result = {"benchmark": name, "label": args.label, **asyncio.run(run(url, BENCHMARKS[name](int(limit))))}
-        path = Path(args.out_dir) / name / f"{args.label}.json"
+        benchmark, folder = BENCHMARKS[name](int(limit)), Path(args.out_dir) / name
+        if args.merge:
+            graded = merge(folder, args.label, [p.id for p in benchmark.problems])
+        else:
+            graded = asyncio.run(run(url, benchmark, slice(part - 1, None, parts)))
+        result = {"benchmark": name, "label": args.label, **graded}
+        path = folder / (args.label + (f".part{part}of{parts}" if parts > 1 else "") + ".json")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(result, indent=1))
         print(

@@ -143,7 +143,8 @@ def _factored_rule(config: AdaptiveState, columns: torch.Tensor | None = None):
     """A gated-delta-rule kernel whose state is a pair of per-request factors (`adaptive.step`).
 
     With uneven ranks, `columns` `[heads]` says how much each head gets, and the state is a list
-    with the factors, or the dense state, of every group of `uneven.groups`.
+    with the factors, or the dense state, of every group of `uneven.groups`. A state that is cut
+    back every few tokens is held as the dense matrix that factors and buffer stand for.
     """
     groups = [uneven.Group(config.rank, slice(None))] if columns is None else uneven.groups(columns)
     turns = itertools.count()  # goes on from call to call, for decoding token by token
@@ -155,10 +156,11 @@ def _factored_rule(config: AdaptiveState, columns: torch.Tensor | None = None):
         states = list(initial_state or [None] * len(groups))
         output = torch.empty_like(value)
         for t in range(query.shape[1]):
-            turn = next(turns) if config.repairs_in_turn else None
+            count = next(turns)
+            turn = count if config.repairs_in_turn else None
             for i, group in enumerate(groups):
                 token = [x[:, t, group.heads] for x in (query, key, value, decay, beta)]
-                dense = columns is not None and group.dense
+                dense = config.period > 1 or (columns is not None and group.dense)
                 if states[i] is None:
                     *batch_shape, value_dim = token[2].shape
                     if dense:
@@ -169,10 +171,23 @@ def _factored_rule(config: AdaptiveState, columns: torch.Tensor | None = None):
                     output[:, t, group.heads], *new = adaptive.dense_step(*states[i], *token)
                 else:
                     output[:, t, group.heads], *new = adaptive.step(*states[i], *token, config.rule, turn=turn)
-                states[i] = tuple(adaptive.round_factors(x, config.dtype) for x in new)
+                if config.period > 1:
+                    if (count + 1) % config.period == 0:
+                        new = [_cut(new[0], group, config)]
+                    states[i] = tuple(new)
+                else:
+                    states[i] = tuple(adaptive.round_factors(x, config.dtype) for x in new)
         return output.to(output_dtype), states if output_final_state else None
 
     return rule
+
+
+def _cut(state: torch.Tensor, group: uneven.Group, config: AdaptiveState) -> torch.Tensor:
+    """Dense states as they read back after being stored in the format of `group`."""
+    if group.dense:
+        return adaptive.round_factors(state, config.dtype)
+    factors = adaptive.factor(state, group.columns, iterations=4)  # close to the best cut, like the kernel
+    return adaptive.expand(*(adaptive.round_factors(x, config.dtype) for x in factors))
 
 
 def set_adaptive_state(model: torch.nn.Module, config: AdaptiveState) -> None:
@@ -194,7 +209,7 @@ def _columns(model: torch.nn.Module, config: AdaptiveState) -> list[torch.Tensor
         return [None] * len(layers)
     heads = next(iter(layers.values())).num_v_heads
     path = uneven.cost_file(model.config._name_or_path)
-    return list(uneven.load_columns(path, config.rank, len(layers), heads).to(model.device))
+    return list(uneven.load_columns(path, config.rank, len(layers), heads, config.period).to(model.device))
 
 
 def compress_cached_states(model: torch.nn.Module, cache, config: AdaptiveState) -> None:
@@ -206,7 +221,10 @@ def compress_cached_states(model: torch.nn.Module, cache, config: AdaptiveState)
     for layer_id, columns in zip(linear_attention_layers(model), _columns(model, config)):
         states = cache.layers[layer_id].recurrent_states  # a dictionary; Gated DeltaNet uses entry 0
         state = states[0].float().mT  # cached as [key, value]
-        if columns is None:
+        if config.period > 1:
+            groups = [uneven.Group(config.rank, slice(None))] if columns is None else uneven.groups(columns)
+            states[0] = [(_cut(state[:, g.heads], g, config),) for g in groups]
+        elif columns is None:
             states[0] = [adaptive.factor(state, config.rank)]
         else:
             states[0] = [
