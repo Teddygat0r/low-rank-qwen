@@ -33,12 +33,13 @@ def cost_file(model: str) -> Path:
     return Path("artifacts/ranks") / f"{model.rstrip('/').split('/')[-1]}.pt"
 
 
-def ranks_for(period: int) -> tuple[int, ...]:
+def ranks_for(period: int, rank_16: bool = False) -> tuple[int, ...]:
     """The ranks to choose from when states are cut back every `period` tokens (`sglang_adaptive.delayed`).
 
-    Up to 8 tokens, ranks up to 8 keep the work on 16 rows. For 16 tokens it takes 32 rows at any rank.
+    Up to 8 tokens, ranks up to 8 keep the work on 16 rows, and rank 16 is only used where `rank_16` asks for it. For
+    16 tokens it takes 32 rows at any rank.
     """
-    return (4, 8) if 1 < period <= 8 else RANKS
+    return (4, 8) if 1 < period <= 8 and not rank_16 else RANKS
 
 
 def allocate(cost: torch.Tensor, average: int, ranks: tuple[int, ...] = RANKS) -> torch.Tensor:
@@ -78,12 +79,14 @@ def allocate(cost: torch.Tensor, average: int, ranks: tuple[int, ...] = RANKS) -
         level[best // len(columns)] = best % len(columns)
 
 
-def load_columns(path: str | Path, average: int, layers: int, heads: int, period: int = 1) -> torch.Tensor:
+def load_columns(
+    path: str | Path, average: int, layers: int, heads: int, period: int = 1, rank_16: bool = False
+) -> torch.Tensor:
     """The columns `[layers, heads]` of every state of the model whose costs are in `path`."""
     cost = torch.load(path, weights_only=True)["costs"]["output"]
     if len(cost) != layers * heads:
         raise ValueError(f"{path} holds {len(cost)} states, the model has {layers * heads}")
-    return allocate(cost, average, ranks_for(period)).view(layers, heads)
+    return allocate(cost, average, ranks_for(period, rank_16)).view(layers, heads)
 
 
 @dataclasses.dataclass(frozen=True)

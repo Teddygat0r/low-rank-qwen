@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kerne
 pytest.importorskip("lowrank_qwen.sglang_states")
 
 HEADS, DIM, LAYERS, SLOTS = 32, 128, 2, 9
-SIZES = (4, 8, uneven.DENSE)
+SIZES = (4, 8, 16, uneven.DENSE)
 
 
 @pytest.mark.parametrize("period", [4, 8])
@@ -37,7 +37,7 @@ def test_fold_of_unusual_states(case, int8, period):
     def random(*shape):
         return torch.randn(*shape, generator=generator, device="cuda")
 
-    sizes = torch.tensor([4, 8, 8, uneven.DENSE, 4, 8, 4, 4] * (HEADS // 8))
+    sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
     shape = (INT8_ROW, 16 + period + 1) if int8 else (2 * DIM, 16 + period)
     pool = torch.full((LAYERS, SLOTS, HEADS, *shape), float("nan"), dtype=torch.bfloat16, device="cuda")
     store = DelayedStore(pool, 16, DIM, DIM, torch.stack([sizes, sizes.flip(0)]), period, "rebasis", int8)
@@ -127,7 +127,7 @@ def test_rows_gigabytes_apart(int8, monkeypatch):
     from lowrank_qwen.sglang_adaptive.cuda import fold
     from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore, pack_int8
 
-    sizes, period = torch.tensor([4, 8, 8, uneven.DENSE, 4, 8, 4, 4] * (HEADS // 8)), 8
+    sizes, period = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8)), 8
     shape = (INT8_ROW, 16 + period + 1) if int8 else (2 * DIM, 16 + period)
     slots, everything, folded = torch.tensor([5, 0, 7], dtype=torch.int32, device="cuda"), slice(0, LAYERS), []
     for slots_in_pool in (SLOTS, 11_000):
@@ -152,7 +152,7 @@ def test_rows_gigabytes_apart(int8, monkeypatch):
 
 
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
-@pytest.mark.parametrize("case", ["rank 8, a", "rank 8, b"])
+@pytest.mark.parametrize("case", ["rank 8, a", "rank 8, b", "rank 16"])
 def test_nearly_dependent_keys(case, int8):
     """States on which the write-back once divided rounding errors by rounding errors, and lost up to 5 times the state.
 
