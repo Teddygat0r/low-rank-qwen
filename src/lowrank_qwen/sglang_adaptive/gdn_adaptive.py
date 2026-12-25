@@ -44,6 +44,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
 from lowrank_qwen import adaptive, sglang_states, uneven
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.sglang_adaptive import kernels
+from lowrank_qwen.sglang_adaptive.delayed import DelayedStore
 
 CONFIG_ENV = "LOWRANK_QWEN_ADAPTIVE"
 RANKS_ENV = "LOWRANK_QWEN_RANKS"
@@ -215,10 +216,16 @@ def _factored_cache_params(config: Qwen3_5TextConfig):
 
 
 def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> sglang_states.StateStore:
+    shape = (len(pool), config.linear_num_value_heads)
+    sizes = (config.linear_num_key_heads, config.linear_value_head_dim, config.linear_key_head_dim)
     if CONFIG.uneven:
-        columns = uneven.load_columns(os.environ[RANKS_ENV], CONFIG.rank, len(pool), config.linear_num_value_heads)
-        value_dim, key_dim = config.linear_value_head_dim, config.linear_key_head_dim
-        return UnevenStore(pool, config.linear_num_key_heads, value_dim, key_dim, columns)
+        columns = uneven.load_columns(os.environ[RANKS_ENV], CONFIG.rank, *shape, CONFIG.period)
+    else:
+        columns = torch.full(shape, CONFIG.rank)
+    if CONFIG.period > 1:
+        return DelayedStore(pool, *sizes, columns, CONFIG.period)
+    if CONFIG.uneven:
+        return UnevenStore(pool, *sizes, columns)
     return AdaptiveStore(pool, config.linear_num_key_heads, config.linear_value_head_dim, CONFIG.rule, CONFIG.rank)
 
 

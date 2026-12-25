@@ -423,7 +423,7 @@ def test_uneven_ranks(tiny_model, tokens, dense_logits, restore_dense, tmp_path,
     layers = len(linear_attention_layers(tiny_model))
     heads = tiny_model.config.linear_num_value_heads
     columns = torch.tensor([16, uneven.DENSE]).repeat(layers, heads // 2)
-    monkeypatch.setattr(uneven, "load_columns", lambda path, average, layers, heads: columns)
+    monkeypatch.setattr(uneven, "load_columns", lambda path, average, layers, heads, period: columns)
     config = AdaptiveState.parse("adaptive-u40-rebasis")
     with torch.no_grad():
         set_adaptive_state(tiny_model, config)
@@ -447,6 +447,20 @@ def test_uneven_ranks(tiny_model, tokens, dense_logits, restore_dense, tmp_path,
         set_adaptive_state(tiny_model, config)
         changed = (tiny_model(tokens).logits - dense_logits).abs().max()
     assert changed > 1e-3
+
+
+def test_states_cut_back_every_few_tokens(tiny_model, tokens, dense_logits, restore_dense):
+    config = AdaptiveState.parse("adaptive-r8-rebasis-w8")
+    assert config.name == "adaptive-r8-rebasis-w8" and config.columns == 16
+    assert AdaptiveState.parse("adaptive-u12-rebasis-bf16-w4") == AdaptiveState(12, "rebasis", torch.bfloat16, True, 4)
+    with torch.no_grad():
+        set_adaptive_state(tiny_model, config)
+        delayed = (tiny_model(tokens).logits - dense_logits).abs()
+        set_adaptive_state(tiny_model, AdaptiveState(rank=8, rule="rebasis"))
+        every_token = (tiny_model(tokens).logits - dense_logits).abs()
+    # Exact up to the first cut, and no worse than a cut at every token after it.
+    assert delayed[:, :8].max() < 5e-4
+    assert delayed.max() < 1.5 * every_token.max() + 5e-4
 
 
 def test_periodic_truncation(tiny_model, tokens, dense_logits, restore_dense):

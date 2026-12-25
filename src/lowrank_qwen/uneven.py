@@ -33,21 +33,29 @@ def cost_file(model: str) -> Path:
     return Path("artifacts/ranks") / f"{model.rstrip('/').split('/')[-1]}.pt"
 
 
-def allocate(cost: torch.Tensor, average: int) -> torch.Tensor:
+def ranks_for(period: int) -> tuple[int, ...]:
+    """The ranks to choose from when states are cut back every `period` tokens (`sglang_adaptive.delayed`).
+
+    Up to 8 tokens, ranks up to 8 keep the work on 16 rows. For 16 tokens it takes 32 rows at any rank.
+    """
+    return (4, 8) if 1 < period <= 8 else RANKS
+
+
+def allocate(cost: torch.Tensor, average: int, ranks: tuple[int, ...] = RANKS) -> torch.Tensor:
     """Columns for every state, `average` per state in total, with a small summed cost.
 
     `cost` `[states, 129]` holds the cost of every state at ranks 0 to 128. Returns
-    `[states]` with values from `RANKS` and `DENSE`.
+    `[states]` with values from `ranks` and `DENSE`.
 
     With a fixed price per column every state picks its own best rank, and that choice is optimal
     for the number of columns it adds up to. The price is raised until the memory suffices; what
     is then left over goes to the states where it saves most per column.
     """
-    columns = torch.tensor([*RANKS, DENSE])
-    cost = torch.cat([cost[:, list(RANKS)], torch.zeros_like(cost[:, :1])], dim=1).double()
+    columns = torch.tensor([*ranks, DENSE])
+    cost = torch.cat([cost[:, list(ranks)], torch.zeros_like(cost[:, :1])], dim=1).double()
     budget = average * len(cost)
-    if budget < len(cost) * RANKS[0]:
-        raise ValueError(f"at least {RANKS[0]} columns per state are needed, got {average}")
+    if budget < len(cost) * ranks[0]:
+        raise ValueError(f"at least {ranks[0]} columns per state are needed, got {average}")
 
     def choice(price: float) -> torch.Tensor:
         return (cost + price * columns).argmin(dim=1)
@@ -70,12 +78,12 @@ def allocate(cost: torch.Tensor, average: int) -> torch.Tensor:
         level[best // len(columns)] = best % len(columns)
 
 
-def load_columns(path: str | Path, average: int, layers: int, heads: int) -> torch.Tensor:
+def load_columns(path: str | Path, average: int, layers: int, heads: int, period: int = 1) -> torch.Tensor:
     """The columns `[layers, heads]` of every state of the model whose costs are in `path`."""
     cost = torch.load(path, weights_only=True)["costs"]["output"]
     if len(cost) != layers * heads:
         raise ValueError(f"{path} holds {len(cost)} states, the model has {layers * heads}")
-    return allocate(cost, average).view(layers, heads)
+    return allocate(cost, average, ranks_for(period)).view(layers, heads)
 
 
 @dataclasses.dataclass(frozen=True)

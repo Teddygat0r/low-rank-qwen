@@ -1,0 +1,413 @@
+"""Per-request low-rank states that are only brought back to their rank every few tokens.
+
+`kernels.step` cuts a state back to its rank at every token. Here a token only appends a row to a
+buffer next to the state (`append`), and every `period` tokens the whole buffer is folded in
+with one cut (`fold`). In between the state is read as `stored state + buffered tokens`, which is
+exact. SinkState, FastRebase and SGLang's ReplaySSM buffer in the same way.
+
+The pool is read as rows of `value_dim + key_dim` numbers, and a state is a few rows:
+
+* `columns` rows `left | right` of the stored state `sum left right^T`, or, for a dense state
+  (`uneven.DENSE`), its `value_dim * key_dim` numbers in the same space;
+* `period` rows `write | key`, one for every token since the last fold.
+
+A fold works on `columns + period` rows, padded to a power of two, and takes about 3 times as long for 32
+rows as for 16. So the ranks to choose from depend on the period (`uneven.ranks_for`).
+
+`totals` `[layers, slots, heads, period]` goes with the buffer: the sum of all log forget gates
+since the last fold, up to and including each token, and +inf where no token was written. What
+is stored counts with weight `exp(last total)` and token j with `exp(last total - totals[j])`, so
+a row without a token counts with 0. A program writes only its own token's entry, so
+several may work on one state.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from lowrank_qwen import adaptive, uneven
+from lowrank_qwen.sglang_adaptive.kernels import DENSE_ROWS, _load_token, _round_randomly, gram_schmidt
+from lowrank_qwen.sglang_baselines.kernels import _inverse_cholesky, _matmul
+from lowrank_qwen.sglang_states import StateStore
+
+EMPTY = float("inf")  # in `totals`
+
+
+@triton.jit
+def _append_kernel(
+    mixed,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    out,
+    pool,
+    totals,
+    slots,
+    position,
+    heads,
+    first_rows,
+    ranks,
+    scale,
+    slot_rows,
+    buffer_row,
+    MEMBERS: tl.constexpr,
+    KEY_HEADS: tl.constexpr,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    PERIOD: tl.constexpr,
+    DENSE: tl.constexpr,
+    ROWS: tl.constexpr,
+    CHUNK: tl.constexpr,
+):
+    """One token: read the state, append `write | key`. For `ROWS` of the `V` value rows of a state per program."""
+    i_state, i_rows = tl.program_id(0) // (V // ROWS), tl.program_id(0) % (V // ROWS)
+    i_request, i_member = i_state // MEMBERS, i_state % MEMBERS
+    i_head = tl.load(heads + i_member)
+    o_k, o_v, o_c = tl.arange(0, K), i_rows * ROWS + tl.arange(0, ROWS), tl.arange(0, CHUNK)
+    p_out = out + (i_request * HEADS + i_head) * V + o_v
+    slot = tl.load(slots + i_request).to(tl.int64)
+    if slot >= 0:
+        query, key, value, decay, beta = _load_token(
+            mixed, a, b, A_log, dt_bias, scale, i_request, i_head, o_v, KEY_HEADS, HEADS, K, V
+        )
+        p_totals = totals + (slot * HEADS + i_head) * PERIOD
+        # Only rows of earlier tokens may be read, by a mask: another program of the same state may have
+        # stored this token already.
+        filled, o_t = tl.load(position), tl.arange(0, PERIOD)
+        total = tl.load(p_totals + o_t, mask=o_t < filled, other=0.0)
+        before = tl.minimum(tl.min(total, axis=0), 0.0)  # totals only fall
+
+        first_row = tl.load(first_rows + i_member) + slot * slot_rows
+        if DENSE:
+            stored = tl.load(pool + first_row * (V + K) + o_v[:, None] * K + o_k[None, :]).to(tl.float32)
+            at_query, at_key = tl.sum(stored * query[None, :], axis=1), tl.sum(stored * key[None, :], axis=1)
+        else:
+            at_query, at_key = tl.zeros([ROWS], dtype=tl.float32), tl.zeros([ROWS], dtype=tl.float32)
+            for start in range(0, tl.load(ranks + i_member), CHUNK):
+                p_rows = pool + (first_row + start + o_c)[:, None] * (V + K)
+                right = tl.load(p_rows + V + o_k[None, :]).to(tl.float32)
+                left = tl.load(p_rows + o_v[None, :]).to(tl.float32)
+                at_query += tl.sum(left * tl.sum(right * query[None, :], axis=1)[:, None], axis=0)
+                at_key += tl.sum(left * tl.sum(right * key[None, :], axis=1)[:, None], axis=0)
+        at_query *= tl.exp(before)
+        at_key *= tl.exp(before)
+
+        p_buffer = pool + (buffer_row + slot * slot_rows + i_head * PERIOD) * (V + K)
+        for start in range(0, filled, CHUNK):
+            p_rows = p_buffer + (start + o_c)[:, None] * (V + K)
+            weight = tl.exp(before - tl.load(p_totals + start + o_c, mask=start + o_c < filled, other=float("inf")))
+            right = tl.load(p_rows + V + o_k[None, :]).to(tl.float32)
+            left = tl.load(p_rows + o_v[None, :]).to(tl.float32)
+            at_query += tl.sum(left * (weight * tl.sum(right * query[None, :], axis=1))[:, None], axis=0)
+            at_key += tl.sum(left * (weight * tl.sum(right * key[None, :], axis=1))[:, None], axis=0)
+
+        # The delta rule S <- decay S + write key^T, with write = beta (value - decay S key).
+        write = beta * (value - decay * at_key)
+        output = decay * at_query + write * tl.sum(key * query)
+        tl.store(p_out, output.to(out.dtype.element_ty))
+        p_row = p_buffer + filled * (V + K)
+        tl.store(p_row + o_v, write.to(pool.dtype.element_ty))
+        if i_rows == 0:
+            tl.store(p_row + V + o_k, key.to(pool.dtype.element_ty))
+            tl.store(p_totals + filled, before + tl.log(tl.maximum(decay, 1e-30)))
+    else:
+        tl.store(p_out, tl.zeros([ROWS], dtype=out.dtype.element_ty))
+
+
+@triton.jit
+def _weights(p_totals, o_n, is_new):
+    """How much the stored state counts, and each of its tokens (0 where there is none)."""
+    total = tl.load(p_totals + o_n, mask=is_new, other=float("inf"))
+    last = tl.minimum(tl.min(total, axis=0), 0.0)
+    return tl.exp(last), tl.exp(last - total)
+
+
+@triton.jit
+def _fold_kernel(
+    pool,
+    totals,
+    slots,
+    states,
+    first_rows,
+    buffer_rows,
+    n_slots,
+    slot_rows,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    R: tl.constexpr,
+    PERIOD: tl.constexpr,
+    N: tl.constexpr,
+    STRIP: tl.constexpr,
+    OUT: tl.constexpr,
+    BF16: tl.constexpr,
+):
+    """Cut `R + PERIOD` rows back to the `R` that keep the most of the state (almost; see `fold_reference`)."""
+    i_member, i_slot = tl.program_id(0) // n_slots, tl.program_id(0) % n_slots
+    slot = tl.load(slots + i_slot).to(tl.int64)
+    state = tl.load(states + i_member)  # in `totals`, for slot 0
+    o_n = tl.arange(0, N)
+    is_stored, is_new, used = o_n < R, (o_n >= R) & (o_n < R + PERIOD), o_n < R + PERIOD
+    p_totals = totals + (state + slot * HEADS) * PERIOD
+    stored_weight, new_weight = _weights(p_totals - R, o_n, is_new)
+    weight = tl.where(is_stored, stored_weight, new_weight)
+    first_row = tl.load(first_rows + i_member) + slot * slot_rows
+    buffer_row = tl.load(buffer_rows + i_member) + slot * slot_rows
+    p_rows = pool + tl.where(is_stored, first_row + o_n, buffer_row + (o_n - R))[:, None] * (V + K)
+    present = (used & (weight > 0))[:, None]
+
+    # In strips: a thread needs whole rows for its share of a matrix product, which 128 columns at once make too
+    # long for its registers (4 times slower at N = 32, 2 times at N = 16).
+    left_gram, right_gram = tl.zeros([N, N], dtype=tl.float32), tl.zeros([N, N], dtype=tl.float32)
+    o_strip = tl.arange(0, STRIP)
+    for start in range(0, V, STRIP):
+        strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32) * weight[:, None]
+        left_gram += _matmul(strip, tl.trans(strip))
+    for start in range(V, V + K, STRIP):
+        strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
+        right_gram += _matmul(strip, tl.trans(strip))
+
+    # Rows that hold the same state, `new_left = to_left @ left` and `new_right = to_right @ right`, with the
+    # rows of `new_right` at right angles and of unit length. No rounding error of the stored rows matters
+    # here: their overlaps are measured, whatever they are.
+    diagonal = o_n[:, None] == o_n[None, :]
+    ridge = 1.1920929e-06  # `adaptive.negligible`
+    triangle, to_right = _inverse_cholesky(right_gram + tl.where(diagonal, ridge, 0.0), N)
+    to_left = tl.trans(triangle)
+    gram = _matmul(to_left, _matmul(left_gram, triangle))
+    size = tl.sum(tl.where(diagonal, gram, 0.0), axis=0)
+    size += tl.sum(tl.where(diagonal, left_gram, 0.0), axis=0)  # what rounding errors are relative to
+    gram = gram * (1.0 / tl.maximum(tl.sum(size, axis=0), 1e-30))
+
+    # The inverse by sweeping, as in `kernels._mirror_of_weakest`.
+    inverse = gram + tl.where(diagonal & used[None, :], ridge, 0.0)
+    for j in range(R + PERIOD):
+        is_j = o_n == j
+        row = tl.sum(tl.where(is_j[:, None], inverse, 0.0), axis=0)
+        pivot = tl.maximum(tl.sum(tl.where(is_j, row, 0.0), axis=0), 0.1 * ridge)
+        row = tl.where(is_j, -1.0, row)
+        inverse = tl.where(is_j[:, None] | is_j[None, :], 0.0, inverse) - row[:, None] * (row / pivot)[None, :]
+    inverse = -inverse
+
+    # Turn the weakest direction into the last row, drop it, and go on with the rest.
+    for dropped in range(PERIOD):
+        is_last = o_n == R + PERIOD - 1 - dropped
+        weakest = (o_n == tl.argmax(tl.sum(tl.where(diagonal, inverse, 0.0), axis=1), axis=0)).to(tl.float32)
+        for _ in range(3):
+            weakest = tl.sum(inverse * weakest[None, :], axis=1)
+            weakest *= 1.0 / tl.sqrt(tl.sum(weakest * weakest, axis=0))
+        at_last = tl.sum(tl.where(is_last, weakest, 0.0), axis=0)
+        normal = weakest + tl.where(is_last, tl.where(at_last >= 0, 1.0, -1.0), 0.0)
+        normal *= 1.0 / tl.sqrt(tl.sum(normal * normal, axis=0))
+        image = tl.sum(inverse * normal[None, :], axis=1)
+        image -= normal * tl.sum(image * normal, axis=0)
+        inverse -= 2.0 * (normal[:, None] * image[None, :] + image[:, None] * normal[None, :])
+        inverse = tl.where(is_last[:, None] | is_last[None, :], 0.0, inverse)
+        to_left -= 2.0 * normal[:, None] * tl.sum(to_left * normal[:, None], axis=0)[None, :]
+        to_right -= 2.0 * normal[:, None] * tl.sum(to_right * normal[:, None], axis=0)[None, :]
+
+    # The first R rows are what is kept.
+    first = (tl.arange(0, N // R) == 0)[:, None, None]
+    to_left = tl.sum(tl.where(first, tl.reshape(to_left, [N // R, R, N]), 0.0), axis=0)
+    to_right = tl.sum(tl.where(first, tl.reshape(to_right, [N // R, R, N]), 0.0), axis=0)
+    p_kept = pool + (first_row + tl.arange(0, R))[:, None] * (V + K)
+    seed = tl.sum(weight, axis=0).to(tl.int32, bitcast=True)
+    o_out = tl.arange(0, OUT)[None, :]
+    for start in range(0, V, OUT):
+        old = tl.load(p_rows + start + o_out, mask=present, other=0.0).to(tl.float32) * weight[:, None]
+        new = _matmul(to_left, old)
+        tl.debug_barrier()  # some of the rows just read are overwritten here
+        if BF16:
+            tl.store(p_kept + start + o_out, _round_randomly(new, seed))
+        else:
+            tl.store(p_kept + start + o_out, new)
+    for start in range(V, V + K, OUT):
+        old = tl.load(p_rows + start + o_out, mask=present, other=0.0).to(tl.float32)
+        new = _matmul(to_right, old)
+        tl.debug_barrier()
+        if BF16:
+            tl.store(p_kept + start + o_out, _round_randomly(new, seed))
+        else:
+            tl.store(p_kept + start + o_out, new)
+
+
+@triton.jit
+def _fold_dense_kernel(
+    pool,
+    totals,
+    slots,
+    states,
+    first_rows,
+    buffer_rows,
+    n_slots,
+    slot_rows,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    PERIOD: tl.constexpr,
+    N: tl.constexpr,
+    ROWS: tl.constexpr,
+    BF16: tl.constexpr,
+):
+    i_state, i_rows = tl.program_id(0) // (V // ROWS), tl.program_id(0) % (V // ROWS)
+    i_member, i_slot = i_state // n_slots, i_state % n_slots
+    slot = tl.load(slots + i_slot).to(tl.int64)
+    state = tl.load(states + i_member)
+    o_n, o_k, o_v = tl.arange(0, N), tl.arange(0, K), i_rows * ROWS + tl.arange(0, ROWS)
+    is_token = o_n < PERIOD
+    stored_weight, new_weight = _weights(totals + (state + slot * HEADS) * PERIOD, o_n, is_token)
+    p_rows = pool + (tl.load(buffer_rows + i_member) + slot * slot_rows + o_n)[:, None] * (V + K)
+    left = tl.load(p_rows + o_v[None, :], mask=is_token[:, None], other=0.0).to(tl.float32) * new_weight[:, None]
+    right = tl.load(p_rows + V + o_k[None, :], mask=is_token[:, None], other=0.0).to(tl.float32)
+    p_stored = pool + (tl.load(first_rows + i_member) + slot * slot_rows) * (V + K) + o_v[:, None] * K + o_k[None, :]
+    stored = tl.load(p_stored).to(tl.float32) * stored_weight + _matmul(tl.trans(left), right)
+    if BF16:
+        tl.store(p_stored, _round_randomly(stored, tl.sum(new_weight, axis=0).to(tl.int32, bitcast=True)))
+    else:
+        tl.store(p_stored, stored)
+
+
+# 4 is the most that divides every rank. One warp (32 threads) per program lets the GPU hold the most programs.
+CHUNK, APPEND_WARPS = 4, 1
+
+
+class DelayedStore(StateStore):
+    """`columns` `[layers, heads]` says how much each state gets: a rank (a multiple of 4), or `uneven.DENSE`.
+
+    `pool` is `[layers, slots, ...]` with room for `columns.mean() + period` rows per state. All requests
+    share one schedule. The buffer of one that joins halfway starts with empty rows.
+    """
+
+    def __init__(self, pool: torch.Tensor, key_heads: int, value_dim: int, key_dim: int, columns, period: int):
+        super().__init__(pool, key_heads)
+        assert value_dim * key_dim == uneven.DENSE * (value_dim + key_dim) and value_dim == key_dim
+        assert period in (4, 8, 16), period
+        self.value_dim, self.key_dim, self.columns, self.period = value_dim, key_dim, columns.cpu(), period
+        (layers, slots), heads, device = pool.shape[:2], columns.shape[1], pool.device
+        self.heads, self.row = heads, value_dim + key_dim
+        self.slot_rows = pool[0, 0].numel() // self.row
+        stored_rows = self.slot_rows - heads * period  # per layer and slot, before the buffers
+        places = uneven.places(self.columns, stored_rows)
+        # The first row of every state and of its buffer in slot 0, `[layers, heads]`.
+        self.first_rows = (places[..., 0] * slots * self.slot_rows + places[..., 1]).to(device)
+        self.layer_buffers = [layer * slots * self.slot_rows + stored_rows for layer in range(layers)]
+        self.buffer_rows = torch.tensor(self.layer_buffers, device=device)[:, None] + torch.arange(
+            0, heads * period, period, device=device
+        )
+        self.states = torch.arange(layers, device=device)[:, None] * slots * heads + torch.arange(heads, device=device)
+        self.totals = torch.full((layers, slots, heads, period), EMPTY, device=device)
+        self.steps = 0
+        self.position = torch.zeros(1, dtype=torch.int32, device=device)  # also read inside CUDA graphs
+
+        dense = self.columns == uneven.DENSE
+        self.append_groups = [
+            [
+                (kind, *self._table(layer, mask[layer]))
+                for kind, mask in ((False, ~dense), (True, dense))
+                if mask[layer].any()
+            ]
+            for layer in range(layers)
+        ]
+        self.fold_groups = [
+            (size, *(x[(self.columns == size).to(device)] for x in (self.states, self.first_rows, self.buffer_rows)))
+            for size in self.columns.unique().tolist()
+        ]
+
+    def _table(self, layer: int, mask: torch.Tensor):
+        heads = mask.nonzero()[:, 0].to(self.pool.device)
+        ranks = self.columns[layer].to(self.pool.device)[heads]
+        return heads.int(), self.first_rows[layer][heads], ranks.int()
+
+    def reset(self, slots):
+        self.totals[:, slots.long()] = EMPTY
+
+    def before_decode(self):
+        self.position.fill_(self.steps % self.period)
+
+    def after_decode(self, slots):
+        self.steps += 1
+        if self.steps % self.period == 0:
+            self.fold(slots)
+
+    def decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out):
+        requests, heads, value_dim = out.shape
+        assert mixed.is_contiguous() and a.is_contiguous() and b.is_contiguous()
+        for dense, members, first_rows, ranks in self.append_groups[layer]:
+            rows = DENSE_ROWS if dense else value_dim
+            _append_kernel[(requests * len(members) * (value_dim // rows),)](
+                *(mixed, a, b, A_log, dt_bias, out, self.pool, self.totals[layer], slots, self.position),
+                *(members, first_rows, ranks, self.key_dim**-0.5, self.slot_rows, self.layer_buffers[layer]),
+                MEMBERS=len(members),
+                KEY_HEADS=self.key_heads,
+                HEADS=heads,
+                K=self.key_dim,
+                V=value_dim,
+                PERIOD=self.period,
+                DENSE=dense,
+                ROWS=rows,
+                CHUNK=CHUNK,
+                num_warps=APPEND_WARPS,
+            )
+
+    def fold(self, slots: torch.Tensor) -> None:
+        """Fold the buffers of the requests in `slots` into their states, in all layers."""
+        sizes = dict(HEADS=self.heads, K=self.key_dim, V=self.value_dim, PERIOD=self.period)
+        sizes["BF16"] = self.pool.dtype == torch.bfloat16
+        for size, *table in self.fold_groups:
+            inputs = (self.pool, self.totals, slots, *table, len(slots), self.slot_rows)
+            programs = len(table[0]) * len(slots)
+            if size == uneven.DENSE:
+                programs *= self.value_dim // DENSE_ROWS
+                rows = max(self.period, 8)  # the least that Triton multiplies
+                _fold_dense_kernel[(programs,)](*inputs, **sizes, N=rows, ROWS=DENSE_ROWS, num_warps=1)
+            else:
+                rows = 1 << (size + self.period - 1).bit_length()
+                _fold_kernel[(programs,)](
+                    *inputs, **sizes, R=size, N=rows, STRIP=8, OUT=32 if rows <= 16 else 16, num_warps=1
+                )
+        self.reset(slots)
+
+    def _rows(self, first_rows: torch.Tensor, count: int, slots: torch.Tensor) -> torch.Tensor:
+        """Indices `[states, requests, count]` of rows in `pool` taken as `[rows, value_dim + key_dim]`."""
+        rows = first_rows[:, None] + slots.long() * self.slot_rows
+        return rows[..., None] + torch.arange(count, device=rows.device)
+
+    def _members(self, layers: slice):
+        """For every size of state in `layers`: the size, and which layers (from the start of `layers`) and heads have it."""
+        for size in self.columns[layers].unique().tolist():
+            yield size, *(x.to(self.pool.device) for x in (self.columns[layers] == size).nonzero(as_tuple=True))
+
+    def expand(self, layers, slots):
+        rows = self.pool.view(-1, self.row)
+        shape = (*self.columns[layers].shape, len(slots), self.value_dim, self.key_dim)
+        dense = torch.empty(shape, device=self.pool.device)  # [layers, heads, requests, ...]
+        for size, layer, head in self._members(layers):
+            stored = rows[self._rows(self.first_rows[layers][layer, head], size, slots)].float()
+            if size == uneven.DENSE:
+                dense[layer, head] = stored.reshape(*stored.shape[:2], self.value_dim, self.key_dim)
+            else:
+                dense[layer, head] = stored[..., : self.value_dim].mT @ stored[..., self.value_dim :]
+        totals = self.totals[layers][:, slots.long()].transpose(1, 2)  # [layers, heads, requests, period]
+        last = totals.amin(-1, keepdim=True).clamp_max(0)
+        for i, buffer_rows in enumerate(self.buffer_rows[layers]):
+            tokens = rows[self._rows(buffer_rows, self.period, slots)].float()
+            weights = (last[i] - totals[i]).exp()[..., None]
+            dense[i] *= last[i].exp()[..., None]
+            dense[i] += (tokens[..., : self.value_dim] * weights).mT @ tokens[..., self.value_dim :]
+        return dense.transpose(1, 2)
+
+    def compress(self, layers, slots, dense):
+        rows, dense = self.pool.view(-1, self.row), dense.transpose(1, 2)
+        for size, layer, head in self._members(layers):
+            states = dense[layer, head]
+            if size != uneven.DENSE:
+                left, right = adaptive.factor(states, size, orthonormal=gram_schmidt)
+                states = torch.cat([left, right], dim=-2).mT
+            stored = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)
+            index = self._rows(self.first_rows[layers][layer, head], size, slots)
+            rows[index] = stored.reshape(*index.shape, self.row)
+        self.totals[layers, slots.long()] = EMPTY
