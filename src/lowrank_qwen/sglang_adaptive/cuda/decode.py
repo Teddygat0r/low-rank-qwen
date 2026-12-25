@@ -10,7 +10,6 @@ from lowrank_qwen import uneven
 from lowrank_qwen.sglang_adaptive.cuda.launch import function, launch
 
 RANKS, PERIODS = (4, 8), (4, 8)
-EXTRA = ()  # more defines, for experiments
 WARPS = 4  # per group: a full-size state, or 4 low-rank ones
 
 
@@ -24,6 +23,7 @@ def _layer_type(heads: int):
         _fields_ = [
             *((name, ctypes.c_int64) for name in ("slot_rows", "buffer_row", "strongest_row")),
             *((name, ctypes.c_int32) for name in ("full", "low")),
+            *((name, ctypes.c_uint32) for name in ("full_inverse", "low_inverse")),
             ("members", _Member * heads),
         ]
 
@@ -40,7 +40,9 @@ def _plan(store):
         buffer_row = store.layer_buffers[layer]
         members = [_Member(first_rows[layer][head], head, columns[head]) for head in full + low]
         Layer = _layer_type(store.heads)
-        table = Layer(store.slot_rows, buffer_row, buffer_row - store.heads, len(full), len(low))
+        counts = len(full), len(low)
+        inverses = (2**31 // max(count, 1) + 1 for count in counts)
+        table = Layer(store.slot_rows, buffer_row, buffer_row - store.heads, *counts, *inverses)
         table.members[: len(members)] = members
         others = torch.tensor([size not in (*RANKS, uneven.DENSE) for size in columns])
         plan.append((table, [(False, *store._table(layer, others))] if others.any() else []))
@@ -64,17 +66,16 @@ def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
     assert A_log.dtype == dt_bias.dtype == torch.float32 and slots.dtype == torch.int32
     # Threads load 8 bytes at once, and the copy engine 16.
     assert mixed.data_ptr() % 8 == 0 and out.data_ptr() % 8 == 0 and store.pool.data_ptr() % 16 == 0
-    defines = (f"INT8={int(store.int8)}", f"PERIOD={store.period}", f"HEADS={heads}", f"KEY_HEADS={store.key_heads}", *EXTRA)
+    defines = (f"INT8={int(store.int8)}", f"PERIOD={store.period}", f"HEADS={heads}", f"KEY_HEADS={store.key_heads}")
     if table.full + table.low:
-        states = requests * max(table.full, table.low)
-        assert states * requests < 2**31  # for the kernel's way to divide by `requests`
+        assert requests * heads**2 < 2**31  # for the kernel's way to divide
         groups = requests * table.full + -(-requests * table.low // WARPS)
         launch(
             function("decode.cu", "decode", defines),
             (groups, 1, 1),
             (32 * WARPS, 1, 1),
             *(mixed, a, b, A_log, dt_bias, out, store.pool, store.totals[layer], slots, store.position),
-            *(store.key_dim**-0.5, requests, ctypes.c_uint32(2**31 // requests + 1), table),
+            *(store.key_dim**-0.5, requests, table),
         )
     if others:
         store.append(layer, others, *inputs)

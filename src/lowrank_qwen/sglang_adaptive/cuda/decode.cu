@@ -15,11 +15,6 @@
 #include <cstdint>
 
 namespace ptx = cuda::ptx;
-#ifdef X_NOFETCH
-#define WAIT_ 0
-#else
-#define WAIT_ 1
-#endif
 
 constexpr int DIM = 128;                     // of keys and values
 constexpr int WARPS = 4;                     // per group
@@ -38,7 +33,9 @@ struct Member {
 
 struct Layer {
     int64_t slot_rows, buffer_row, strongest_row;  // rows per slot; where the buffers and strongest directions begin
-    int full, low;                                 // how many heads have full-size and low-rank states, in this order in:
+    int full, low;                                 // how many heads have full-size and low-rank states, in this order in
+                                                   // `members`
+    uint32_t full_inverse, low_inverse;            // 2^31 / full and 2^31 / low, rounded up
     Member members[HEADS];
 };
 
@@ -123,15 +120,12 @@ template <int TO = 5> __device__ __forceinline__ float largest(float x) {
 }
 
 __device__ __forceinline__ void fetch(uint64_t* arrived, void* to, const void* from, uint32_t bytes) {
-#ifdef X_EVICT
+    // The state is not read again before the next token, so the cache may drop it first.
     uint64_t policy;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
                  :: "r"(uint32_t(__cvta_generic_to_shared(to))), "l"(from), "r"(bytes),
                  "r"(uint32_t(__cvta_generic_to_shared(arrived))), "l"(policy) : "memory");
-#else
-    ptx::cp_async_bulk(ptx::space_cluster, ptx::space_global, to, from, bytes, arrived);
-#endif
 }
 
 // The rows of a state: `stored_bytes` at `state`, and its tokens.
@@ -295,7 +289,6 @@ struct Inputs {
     const float *__restrict__ A_log, *__restrict__ dt_bias;
     const int *__restrict__ slots, *__restrict__ position;
     int requests;
-    uint32_t requests_inverse;  // 2^31 / requests, rounded up
     float query_scale;
 };
 
@@ -367,18 +360,12 @@ struct Place {
     char* tokens;  // the buffer in the pool
     float* totals;
 
-    // State number `job` of a batch, counted by request and then by the members of the layer from `first` on.
+    // State number `job` of a batch, counted by the `count` members of the layer from `first` on and then by request:
+    // the states of a request share its query, key and slot, which are then in the cache. `inverse`: see `Layer`.
     __device__ __forceinline__ Place(const Inputs& in, const Pool& pool, const Layer& layer, uint16_t* out, int first,
-                                     uint32_t job) {
-#ifdef X_BY_REQUEST
-        const int count = blockIdx.x < in.requests * layer.full ? layer.full : layer.low;
-        const int index = job % count;
-        request = job / count;
-#else
-        const int index = (uint64_t(job) * in.requests_inverse) >> 31;  // job / requests
-        request = job - index * in.requests;
-#endif
-        const Member member = layer.members[first + index];
+                                     int count, uint32_t inverse, uint32_t job) {
+        request = (uint64_t(job) * inverse) >> 31;  // job / count
+        const Member member = layer.members[first + job - request * count];
         head = member.head, rank = member.rank;
         slot = in.slots[request], filled = *in.position;
         row = in.mixed + int64_t(request) * (2 * KEY_HEADS + HEADS) * DIM;
@@ -394,7 +381,7 @@ struct Place {
 __device__ __forceinline__ void low_rank(Low& shared, const Place& at, const Inputs& in, bool idle) {
     const int lane = threadIdx.x & 31, quad = lane >> 2;
     const bool absent = idle || at.slot < 0;
-    if (WAIT_ && lane == 0 && !absent)
+    if (lane == 0 && !absent)
         fetch_rows(&shared.arrived, shared.stored, at.state, at.rank * ROW, shared.buffer, at.tokens, at.filled);
     // Before the first return, or the compiler makes sure at every shuffle that the threads are still together.
     const Key probe = load_key(at.row, at.head, lane, in.query_scale);
@@ -418,10 +405,7 @@ __device__ __forceinline__ void low_rank(Low& shared, const Place& at, const Inp
     store_half(new_row, 1, lane, probe.key);
     if (lane == 0) at.totals[at.filled] = before + fmaxf(gate.logarithm, -69.0775528f);  // the decay is at least 1e-30
 
-    if (WAIT_) wait(&shared.arrived);
-#ifdef X_NOCOMPUTE
-    return;
-#endif
+    wait(&shared.arrived);
     const float unit = lane & 1 ? 1.f : in.query_scale;
     const float2 found = row_products(parts, lane, shared.stored, shared.buffer);
     if (!(lane & 2)) {
@@ -490,7 +474,7 @@ __device__ __forceinline__ void full_size(Full& shared, const Place& at, const I
     const uint32_t raw_value = at.row[(2 * KEY_HEADS + at.head) * DIM + line];
     char* new_row = at.tokens + at.filled * ROW;
     if (warp == 0) {
-        if (WAIT_ && lane == 0)
+        if (lane == 0)
             fetch_rows(&shared.arrived, shared.stored, at.state, FULL_BYTES, shared.buffer, at.tokens, at.filled);
         const Key probe = load_key(at.row, at.head, lane, in.query_scale);
         cut(shared.probe, 0, lane, probe.query, probe.per_unit);
@@ -511,10 +495,7 @@ __device__ __forceinline__ void full_size(Full& shared, const Place& at, const I
     __syncthreads();
     const Parts parts(shared.probe, lane);
     const Gates gates = shared.gates;
-    if (WAIT_) wait(&shared.arrived);
-#ifdef X_NOCOMPUTE
-    return;
-#endif
+    wait(&shared.arrived);
 
     const float unit = slot & 1 ? gates.unit : in.query_scale * gates.unit;
     if (warp == 3 && at.filled) {
@@ -572,19 +553,20 @@ extern "C" __global__ void decode(const uint16_t* __restrict__ mixed, const uint
                                   const float* __restrict__ dt_bias, uint16_t* __restrict__ out, char* __restrict__ pool,
                                   float* __restrict__ totals, const int* __restrict__ slots,
                                   const int* __restrict__ position, float query_scale, int requests,
-                                  uint32_t requests_inverse, const Layer layer) {
+                                  const Layer layer) {
     __shared__ union {
         Low low[WARPS];
         Full full;
     } shared;
-    const Inputs in = {mixed, a, b, A_log, dt_bias, slots, position, requests, requests_inverse, query_scale};
+    const Inputs in = {mixed, a, b, A_log, dt_bias, slots, position, requests, query_scale};
     // Full-size states first: they take the longest.
     const int full_groups = requests * layer.full;
     if (blockIdx.x < full_groups) {
-        full_size(shared.full, Place(in, {pool, totals}, layer, out, 0, blockIdx.x), in);
+        full_size(shared.full, Place(in, {pool, totals}, layer, out, 0, layer.full, layer.full_inverse, blockIdx.x), in);
     } else {
         const int warp = threadIdx.x >> 5, job = (blockIdx.x - full_groups) * WARPS + warp;
         const bool idle = job >= requests * layer.low;  // some warps of the last group
-        low_rank(shared.low[warp], Place(in, {pool, totals}, layer, out, layer.full, idle ? 0 : job), in, idle);
+        const Place at(in, {pool, totals}, layer, out, layer.full, layer.low, layer.low_inverse, idle ? 0 : job);
+        low_rank(shared.low[warp], at, in, idle);
     }
 }
