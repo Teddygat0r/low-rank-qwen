@@ -21,9 +21,29 @@ def size_of(states):
     return states.double().flatten(-2).norm(dim=-1)
 
 
+def stored_bases(store, columns, slots):
+    """`left` of the stored rows of every size, `[states, requests, rank, value_dim]`."""
+    rows = store.pool.view(-1, store.row)
+    chosen = {
+        size: (columns == size).to(store.pool.device) for size in columns.unique().tolist() if size != uneven.DENSE
+    }
+    return {n: rows[store._rows(store.first_rows[where], n, slots)][..., :DIM].double() for n, where in chosen.items()}
+
+
+def fastrebase(M, W, loading=1e-4):
+    """FastRebase's Algorithm 1 on whole states `M` and the rows `W` of their bases, in float64."""
+    M_par = W @ M
+    energy, eye = M_par @ M_par.mT, torch.eye(W.shape[-2], dtype=W.dtype, device=W.device)
+    trace = energy.diagonal(dim1=-2, dim2=-1).sum(-1)[..., None, None]
+    loading = loading * (trace / W.shape[-2]).clamp_min(1) * eye
+    turned = torch.linalg.qr(torch.linalg.solve(energy + loading, M_par @ M.mT + loading @ W).mT)[0]
+    return turned @ (turned.mT @ M)
+
+
 @pytest.mark.parametrize("period", [4, 8, 16])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_delayed_states_against_exact_arithmetic(period, dtype):
+@pytest.mark.parametrize("rule", ["rebasis", "fastrebase"])
+def test_delayed_states_against_exact_arithmetic(rule, period, dtype):
     """Tokens from a small vocabulary, in heads that forget and write from almost nothing to almost everything.
 
     Many directions are then weak or empty and new keys nearly lie in the stored ones, as in real states.
@@ -40,7 +60,7 @@ def test_delayed_states_against_exact_arithmetic(period, dtype):
     columns = torch.stack([sizes, sizes.flip(0)])
     pool = random(LAYERS, SLOTS, HEADS, 2 * DIM, 16 + period).to(dtype)
     untouched = pool.clone()
-    store = DelayedStore(pool, KEY_HEADS, DIM, DIM, columns, period)
+    store = DelayedStore(pool, KEY_HEADS, DIM, DIM, columns, period, rule)
     slots = torch.randperm(SLOTS, generator=torch.Generator().manual_seed(0))[: SLOTS - 4].to("cuda", torch.int32)
     batch = torch.cat([slots, slots.new_tensor([-1])])  # SGLang pads its batches with slot -1
     everything = slice(0, LAYERS)
@@ -82,6 +102,7 @@ def test_delayed_states_against_exact_arithmetic(period, dtype):
             store.after_decode(slots)
             continue
         exact = store.expand(everything, slots).double()
+        bases = stored_bases(store, columns, slots) if rule == "fastrebase" else None
         store.after_decode(slots)
         cut = store.expand(everything, slots)
         assert (store.totals == float("inf")).all()
@@ -92,6 +113,14 @@ def test_delayed_states_against_exact_arithmetic(period, dtype):
             lost = size_of(cut.double() - exact).transpose(1, 2)[chosen] / scale
             best = energy.transpose(1, 2)[chosen][..., size if size != uneven.DENSE else DIM :].sum(-1).sqrt() / scale
             extra = lost - best
+            if rule == "fastrebase" and size != uneven.DENSE:
+                expected = fastrebase(exact.transpose(1, 2)[chosen], bases[size])
+                off = size_of(cut.double().transpose(1, 2)[chosen] - expected) / scale
+                print(
+                    f"token {t} size {size}: best {best.mean():.4f}, extra {extra.mean():.5f}, off {off.mean():.5f}, at most {off.max():.4f}"
+                )
+                assert off.mean() < 0.005 and off.max() < 0.05
+                continue
             print(f"token {t} size {size}: best {best.mean():.4f}, extra {extra.mean():.5f}, at most {extra.max():.4f}")
             assert extra.mean() < 0.002 and extra.max() < 0.05  # of the state; false for NaN too
         largest = size_of(cut)

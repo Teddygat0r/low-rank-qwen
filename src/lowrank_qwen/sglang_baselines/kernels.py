@@ -15,6 +15,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lowrank_qwen.sglang_adaptive.kernels import _round_randomly
+
 
 @triton.jit
 def _matmul(x, y):
@@ -75,8 +77,10 @@ def _append_step_kernel(
         p_core = core + state * V * K
         for start in range(0, rows, CHUNK):
             index = (start + o_c)[:, None]
-            right = tl.load(p_core + index * stride + skip + o_k[None, :], mask=index < rows, other=0.0)
-            left = tl.load(p_core + index * stride + o_v[None, :], mask=(index < rows) & ~is_dense, other=0.0)
+            right = tl.load(p_core + index * stride + skip + o_k[None, :], mask=index < rows, other=0.0).to(tl.float32)
+            left = tl.load(p_core + index * stride + o_v[None, :], mask=(index < rows) & ~is_dense, other=0.0).to(
+                tl.float32
+            )
             left = tl.where(is_dense, (index == o_v[None, :]).to(tl.float32), left)
             along_query, along_key = tl.sum(right * query[None, :], axis=1), tl.sum(right * key[None, :], axis=1)
             at_query += tl.sum(left * along_query[:, None], axis=0)
@@ -93,8 +97,8 @@ def _append_step_kernel(
             used = index < filled
             p_rows = p_buffer + index[:, None] * (V + K)
             weight = tl.load(p_weights + index, mask=used, other=0.0)
-            left = tl.load(p_rows + o_v[None, :], mask=used[:, None], other=0.0)
-            right = tl.load(p_rows + V + o_k[None, :], mask=used[:, None], other=0.0)
+            left = tl.load(p_rows + o_v[None, :], mask=used[:, None], other=0.0).to(tl.float32)
+            right = tl.load(p_rows + V + o_k[None, :], mask=used[:, None], other=0.0).to(tl.float32)
             along_query, along_key = tl.sum(right * query[None, :], axis=1), tl.sum(right * key[None, :], axis=1)
             at_query += tl.sum(left * (weight * along_query)[:, None], axis=0)
             at_key += tl.sum(left * (weight * along_key)[:, None], axis=0)
@@ -172,6 +176,7 @@ def _fold_dense_kernel(
     V: tl.constexpr,
     BUFFER: tl.constexpr,
     B: tl.constexpr,
+    BF16: tl.constexpr,
 ):
     state = _state(pairs, slots, n_slots, SLOTS, HEADS)
     if tl.load(ranks + state) < 0:
@@ -179,12 +184,17 @@ def _fold_dense_kernel(
         used = o_b < BUFFER
         p_rows = buffer + state * BUFFER * (V + K) + o_b[:, None] * (V + K)
         weight = tl.load(weights + state * BUFFER + o_b, mask=used, other=0.0)
-        right = tl.load(p_rows + V + o_k[None, :], mask=used[:, None], other=0.0) * weight[:, None]
+        right = tl.load(p_rows + V + o_k[None, :], mask=used[:, None], other=0.0).to(tl.float32) * weight[:, None]
         decay = tl.load(core_decay + state)
+        seed = (tl.sum(weight, axis=0) + decay).to(tl.int32, bitcast=True)
         for start in range(0, V, 16):
-            left = tl.load(p_rows + start + o_v[None, :], mask=used[:, None], other=0.0)
+            left = tl.load(p_rows + start + o_v[None, :], mask=used[:, None], other=0.0).to(tl.float32)
             p_core = core + state * V * K + (start + o_v)[:, None] * K + o_k[None, :]
-            tl.store(p_core, tl.load(p_core) * decay + _matmul(tl.trans(left), right))
+            folded = tl.load(p_core).to(tl.float32) * decay + _matmul(tl.trans(left), right)
+            if BF16:
+                tl.store(p_core, _round_randomly(folded, seed))
+            else:
+                tl.store(p_core, folded)
         tl.store(weights + state * BUFFER + o_b, tl.zeros([B], dtype=tl.float32), mask=used)
         tl.store(core_decay + state, 1.0)
 
@@ -570,6 +580,136 @@ def _local_svd_kernel(
         tl.store(weights + state * BUFFER + o_m - ACTIVE, tl.zeros([M], dtype=tl.float32), mask=o_m >= ACTIVE)
 
 
+@triton.jit
+def _small_svd_kernel(
+    core,
+    buffer,
+    weights,
+    core_decay,
+    ranks,
+    pairs,
+    slots,
+    n_slots,
+    sigmas,
+    epsilon,
+    scratch,
+    SLOTS: tl.constexpr,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    ACTIVE: tl.constexpr,
+    BUFFER: tl.constexpr,
+    M: tl.constexpr,
+    F: tl.constexpr,
+    MAX_RANK: tl.constexpr,
+    SWEEPS: tl.constexpr,
+    CHUNK: tl.constexpr,
+    STRIP: tl.constexpr,
+    OUT: tl.constexpr,
+    BF16: tl.constexpr,
+):
+    """SinkState's compaction: an SVD of the strongest rows and the buffer, merged with the untouched rest.
+
+    Like our own fold (`sglang_adaptive.delayed`), it works on the overlaps of the rows and reads and writes the
+    rows themselves in strips. The new rows wait in `scratch` until the others have moved.
+    """
+    state = _state(pairs, slots, n_slots, SLOTS, HEADS)
+    rank = tl.load(ranks + state)
+    if rank >= 0:
+        o_k, o_v, o_m, o_f = tl.arange(0, K), tl.arange(0, V), tl.arange(0, M), tl.arange(0, F)
+        decay = tl.load(core_decay + state)
+        p_core = core + state * V * K
+        p_buffer = buffer + state * BUFFER * (V + K)
+        # Rows 0 .. ACTIVE-1 are the strongest core rows, the rest is the buffer. With `left` = L_left Q_left and
+        # `right` = L_right Q_right, left^T right = Q_left^T C Q_right with a small core C, whose SVD gives that of
+        # the product. The ridge blurs directions below 0.1% of the strongest, a tenth of the threshold.
+        is_active, is_buffered = (o_m < ACTIVE) & (o_m < rank), o_m >= ACTIVE
+        weight = tl.load(weights + state * BUFFER + o_m - ACTIVE, mask=is_buffered, other=0.0)
+        weight = tl.where(is_active, decay, weight)
+        p_active, p_recent = p_core + o_m[:, None] * (V + K), p_buffer + (o_m - ACTIVE)[:, None] * (V + K)
+        is_active, is_buffered, o_s = is_active[:, None], is_buffered[:, None], tl.arange(0, STRIP)[None, :]
+        left_gram, right_gram = tl.zeros([M, M], dtype=tl.float32), tl.zeros([M, M], dtype=tl.float32)
+        for start in range(0, V, STRIP):
+            strip = tl.load(p_active + start + o_s, mask=is_active, other=0.0).to(tl.float32)
+            strip += tl.load(p_recent + start + o_s, mask=is_buffered, other=0.0).to(tl.float32)
+            left_gram += _matmul(strip, tl.trans(strip))
+        for start in range(V, V + K, STRIP):
+            strip = tl.load(p_active + start + o_s, mask=is_active, other=0.0).to(tl.float32)
+            strip += tl.load(p_recent + start + o_s, mask=is_buffered, other=0.0).to(tl.float32)
+            right_gram += _matmul(strip, tl.trans(strip))
+        left_gram *= weight[:, None] * weight[None, :]
+        diagonal = o_m[:, None] == o_m[None, :]
+        left_size = tl.sum(tl.sum(tl.where(diagonal, left_gram, 0.0), axis=0), axis=0)
+        right_size = tl.sum(tl.sum(tl.where(diagonal, right_gram, 0.0), axis=0), axis=0)
+        L_left, to_left = _inverse_cholesky(left_gram + tl.where(diagonal, 1e-6 * left_size + 1e-30, 0.0), M)
+        L_right, to_right = _inverse_cholesky(right_gram + tl.where(diagonal, 1e-6 * right_size + 1e-30, 0.0), M)
+        C = _matmul(tl.trans(L_left), L_right)
+        U_sigma, rotation = _jacobi(tl.trans(C), tl.where(diagonal, 1.0, 0.0), SWEEPS, M, M, M)
+        to_left, to_right = _matmul(U_sigma, to_left) * weight[None, :], _matmul(rotation, to_right)
+        p_scratch = scratch + tl.program_id(0).to(tl.int64) * M * (V + K) + o_m[:, None] * (V + K)
+        o_out = tl.arange(0, OUT)[None, :]
+        for start in range(0, V, OUT):
+            strip = tl.load(p_active + start + o_out, mask=is_active, other=0.0).to(tl.float32)
+            strip += tl.load(p_recent + start + o_out, mask=is_buffered, other=0.0).to(tl.float32)
+            tl.store(p_scratch + start + o_out, _matmul(to_left, strip))
+        for start in range(V, V + K, OUT):
+            strip = tl.load(p_active + start + o_out, mask=is_active, other=0.0).to(tl.float32)
+            strip += tl.load(p_recent + start + o_out, mask=is_buffered, other=0.0).to(tl.float32)
+            tl.store(p_scratch + start + o_out, _matmul(to_right, strip))
+        seed = (left_size + decay).to(tl.int32, bitcast=True)
+        new_sigma = tl.sqrt(tl.sum(U_sigma * U_sigma, axis=1))
+
+        # Merge with the frozen rows in descending order and drop what falls below epsilon times
+        # the largest. Both lists are sorted, except that the new rows come in any order.
+        n_frozen = tl.maximum(rank - ACTIVE, 0)
+        p_sigmas = sigmas + state * MAX_RANK
+        frozen = o_f < n_frozen
+        old_sigma = tl.load(p_sigmas + ACTIVE + o_f, mask=frozen, other=0.0) * decay
+        threshold = epsilon * tl.maximum(tl.max(new_sigma, axis=0), tl.max(old_sigma, axis=0))
+        keep_new, keep_old = (new_sigma >= threshold) & (new_sigma > 0), (old_sigma >= threshold) & frozen
+        new_before_new = (new_sigma[None, :] > new_sigma[:, None]) | (
+            (new_sigma[None, :] == new_sigma[:, None]) & (o_m[None, :] < o_m[:, None])
+        )
+        new_place = tl.sum((new_before_new & keep_new[None, :]).to(tl.int32), axis=1)
+        new_place += tl.sum(((old_sigma[None, :] > new_sigma[:, None]) & keep_old[None, :]).to(tl.int32), axis=1)
+        n_kept = tl.sum(keep_old.to(tl.int32), axis=0)  # the first ones, as they are sorted
+
+        # Every frozen row moves by the number of new rows in front of it minus the ACTIVE ones that
+        # were: first rows move up, later ones down. Moving up from the first row on and down
+        # from the last row on never overwrites a row that is still to be moved; the barrier
+        # makes sure of the same within a chunk.
+        o_c = tl.arange(0, CHUNK)
+        n_chunks = (n_kept + CHUNK - 1) // CHUNK
+        for step in range(0, 2 * n_chunks):
+            down = (step >= n_chunks).to(tl.int32)
+            index = (down * (2 * n_chunks - 1 - step) + (1 - down) * step) * CHUNK + o_c
+            sigma = tl.load(p_sigmas + ACTIVE + index, mask=index < n_kept, other=0.0) * decay
+            place = index + tl.sum(((new_sigma[None, :] >= sigma[:, None]) & keep_new[None, :]).to(tl.int32), axis=1)
+            moves = (index < n_kept) & (place < MAX_RANK) & ((place > ACTIVE + index).to(tl.int32) == down)
+            p_from, p_to = p_core + (ACTIVE + index)[:, None] * (V + K), p_core + place[:, None] * (V + K)
+            row_left = tl.load(p_from + o_v[None, :], mask=moves[:, None], other=0.0).to(tl.float32) * decay
+            row_right = tl.load(p_from + V + o_k[None, :], mask=moves[:, None], other=0.0)
+            tl.debug_barrier()
+            if BF16:  # to the nearest number, a decay close to 1 would never change anything
+                tl.store(p_to + o_v[None, :], _round_randomly(row_left, seed), mask=moves[:, None])
+            else:
+                tl.store(p_to + o_v[None, :], row_left, mask=moves[:, None])
+            tl.store(p_to + V + o_k[None, :], row_right, mask=moves[:, None])
+            tl.debug_barrier()
+
+        keep_new &= new_place < MAX_RANK
+        p_new, o_row = p_core + new_place[:, None] * (V + K), tl.arange(0, 32)[None, :]
+        for start in range(0, V + K, 32):
+            tl.store(p_new + start + o_row, tl.load(p_scratch + start + o_row), mask=keep_new[:, None])
+        old_place = o_f + tl.sum(((new_sigma[None, :] >= old_sigma[:, None]) & keep_new[None, :]).to(tl.int32), axis=1)
+        tl.store(p_sigmas + old_place, old_sigma, mask=keep_old & (old_place < MAX_RANK))
+        tl.store(p_sigmas + new_place, new_sigma, mask=keep_new)
+        new_rank = tl.minimum(n_kept + tl.sum(keep_new.to(tl.int32), axis=0), MAX_RANK)
+        tl.store(ranks + state, new_rank)
+        tl.store(core_decay + state, 1.0)
+        tl.store(weights + state * BUFFER + o_m - ACTIVE, tl.zeros([M], dtype=tl.float32), mask=o_m >= ACTIVE)
+
+
 NEGLIGIBLE = (10 * torch.finfo(torch.float32).eps) ** 0.5  # rounding of a Gram matrix, as a length
 
 
@@ -604,7 +744,9 @@ def fold_dense(states, pairs, slots) -> None:
     """
     # Triton multiplies matrices only along 16 or more elements.
     rows = max(16, triton.next_power_of_2(states[1].shape[-2]))
-    _launch(_fold_dense_kernel, states, pairs, slots, B=rows, num_warps=FOLD_WARPS)
+    _launch(
+        _fold_dense_kernel, states, pairs, slots, B=rows, BF16=states[0].dtype == torch.bfloat16, num_warps=FOLD_WARPS
+    )
 
 
 PROJECT_WARPS, SOLVE_WARPS, UPDATE_WARPS = 1, 1, 2
@@ -626,6 +768,7 @@ def rebase(states, pairs, slots, loading: float = 1e-4) -> None:
 
 
 SVD_WARPS = 1
+SMALL_SVD = True  # False: the first version, which holds whole rows in registers
 
 
 def local_svd(states, sigmas, pairs, slots, epsilon: float, active: int = 8, sweeps: int = 4) -> None:
@@ -636,6 +779,14 @@ def local_svd(states, sigmas, pairs, slots, epsilon: float, active: int = 8, swe
     """
     max_rank = states[0].shape[-1] // 2
     assert sigmas.shape[-1] == max_rank
+    if SMALL_SVD:
+        core, buffer, *_ = states
+        rows = buffer.shape[-2] + active
+        scratch = sigmas.new_empty(len(pairs) * len(slots), rows, buffer.shape[-1])
+        sizes = dict(ACTIVE=active, M=rows, F=max_rank, MAX_RANK=max_rank, SWEEPS=sweeps, CHUNK=8, STRIP=8)
+        sizes |= dict(OUT=32 if rows <= 16 else 16, BF16=core.dtype == torch.bfloat16, num_warps=SVD_WARPS)
+        _launch(_small_svd_kernel, states, pairs, slots, sigmas, epsilon, scratch, **sizes)
+        return
     _launch(
         _local_svd_kernel,
         states,

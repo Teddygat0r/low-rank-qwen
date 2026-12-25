@@ -53,8 +53,8 @@ class BufferedStore(StateStore):
         self.value_dim, self.row, self.max_rank = value_dim, value_dim + key_dim, key_dim // 2
         states, rows = (layers, slots, heads), self.period + self.carried
         self.buffer = pool.new_zeros(*states, rows, self.row)
-        self.weights = pool.new_zeros(*states, rows)
-        self.core_decay = pool.new_ones(states)
+        self.weights = pool.new_zeros(*states, rows, dtype=torch.float32)
+        self.core_decay = pool.new_ones(states, dtype=torch.float32)
         self.ranks = torch.zeros(states, dtype=torch.int32, device=pool.device)
         self.steps = 0
         # The buffer row each layer writes at each step of the period.
@@ -103,6 +103,7 @@ class BufferedStore(StateStore):
 
     def expand(self, layers, slots):
         core, buffer, weights, decay, ranks = (tensor[layers, slots] for tensor in self.states)
+        core, buffer = core.float(), buffer.float()
         rows = core.reshape(*core.shape[:-2], self.max_rank, self.row)
         used = torch.arange(self.max_rank, device=core.device) < ranks[..., None]
         low_rank = (rows[..., : self.value_dim] * used[..., None]).mT @ rows[..., self.value_dim :]
@@ -122,7 +123,7 @@ class BufferedStore(StateStore):
         ranks = self.choose_ranks(layers, sigma)
         rows = self.to_core(rows, sigma)
         keep_dense = (ranks == DENSE)[..., None, None]
-        self.pool[layers, slots] = torch.where(keep_dense, dense, rows.reshape(dense.shape))
+        self.pool[layers, slots] = torch.where(keep_dense, dense, rows.reshape(dense.shape)).to(self.pool.dtype)
         self.ranks[layers, slots] = ranks
         self.weights[layers, slots] = 0
         self.core_decay[layers, slots] = 1
@@ -143,10 +144,11 @@ class SinkStateStore(BufferedStore):
     period = 8
     LOG_EVERY = 256  # decode steps
 
-    def __init__(self, pool, key_heads, epsilon: float = 1e-2):
+    def __init__(self, pool, key_heads, epsilon: float = 1e-2, period: int = 8):
         self.epsilon = epsilon  # the paper's threshold for Qwen models
+        self.period = period  # 8 in the paper
         super().__init__(pool, key_heads)
-        self.sigmas = pool.new_zeros(*pool.shape[:3], self.max_rank)  # of the core rows
+        self.sigmas = pool.new_zeros(*pool.shape[:3], self.max_rank, dtype=torch.float32)  # of the core rows
 
     def phase(self, step, layer):
         return (step + layer) % self.period
@@ -156,7 +158,8 @@ class SinkStateStore(BufferedStore):
 
     def clean_up(self, layers, slots):
         pairs = self.pairs(layers)
-        kernels.local_svd(self.states, self.sigmas, pairs, slots, self.epsilon)
+        # As many of the strongest directions as buffered tokens, like the paper: the SVD needs a power of two.
+        kernels.local_svd(self.states, self.sigmas, pairs, slots, self.epsilon, active=self.period)
         kernels.fold_dense(self.states, pairs, slots)
         if self.steps % self.LOG_EVERY == 0:
             ranks = self.ranks[:, slots].float()
