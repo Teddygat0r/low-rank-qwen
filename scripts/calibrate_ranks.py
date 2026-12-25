@@ -5,7 +5,8 @@
     done
     python scripts/calibrate_ranks.py --merge  # when all have ended; needs no GPU
 
-Writes `artifacts/ranks/<model>.pt` like that module, plus `per_text`. The shipped ranks were measured with it.
+Writes `artifacts/ranks/<model>.pt` like that module, plus `per_text`. The shipped ranks were measured with an earlier
+version, which took the ordinary mean over the texts for `output`.
 """
 
 import argparse

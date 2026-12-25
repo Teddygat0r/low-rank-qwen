@@ -773,6 +773,23 @@ The texts matter. Estimated error on one kind of text, relative to rank 16 every
 | 9B, error on chats | 0.07 | 0.06 | 0.12 |
 | 9B, error on math | 0.09 | 0.14 | 0.07 |
 
+**Repeating a calibration.** The cost of an error is a second-order estimate from random next tokens, and at single
+positions it can be absurd. In a second calibration of the 4B one position of one text made 99% of the total, and the ranks
+chosen by the mean over the texts were *worse* than rank 16 everywhere on math. More draws per position did not repair this.
+Since then `lowrank_qwen.calibrate` takes the geometric mean over the texts. KL divergence from dense at average 16, float32,
+8 texts of 2,048 tokens per cell, none of them used for calibration ("math" is GSM8K, then HMMT answers):
+
+| ranks | 4B, chats | 4B, math | 9B, chats | 9B, math |
+|---|---:|---:|---:|---:|
+| rank 16 everywhere | 0.034, 0.049 | 0.0068, 0.0089 | 0.024, 0.050 | 0.0053, 0.0085 |
+| shipped (mean, first calibration) | 0.011, 0.020 | 0.0042, 0.0048 | 0.012, 0.020 | 0.0032, 0.0044 |
+| second calibration, mean | 0.026, 0.039 | 0.0114, 0.0124 | 0.014, 0.019 | 0.0040, 0.0052 |
+| **second calibration, geometric mean** | 0.012, 0.021 | **0.0032, 0.0036** | 0.013, 0.018 | **0.0027, 0.0034** |
+
+- The geometric mean is level with the shipped ranks on chats and 16 to 25% closer to dense on math. Two halves of the draws
+  give the same rank to 94% (4B) and 96% (9B) of the states, against 56% and 87% with the mean.
+- **The shipped ranks are still the first ones**, because all HMMT and LiveCodeBench scores were measured with them.
+
 | drift from dense (KL), float32 | 4B, chats | 4B, HMMT answers | 9B, chats | 9B, HMMT answers |
 |---|---:|---:|---:|---:|
 | rank 16 everywhere | 0.056 | 0.0101 | 0.062 | 0.0093 |

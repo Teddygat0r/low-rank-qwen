@@ -8,7 +8,8 @@ Needs one GPU that holds the model, and a few minutes. From Python: `calibrate(m
 
 The file holds the cost of every state at every rank, not the ranks themselves: `uneven.allocate` picks
 those when the server starts. So one calibration serves every average rank and every write-back period.
-It has three costs `[states, 129]`, by state and rank, averaged over positions of the texts:
+It has three costs `[states, 129]`, by state and rank, averaged over positions of the texts
+(`output`: the geometric mean over the texts, see `average`):
 
 * `output`: the change of the model's next-token distribution (KL divergence, in nats per token of
   text) that this error causes, to second order. The ranks are chosen by it. For a small error `d` of
@@ -174,12 +175,17 @@ def costs_of(model, tokens: torch.Tensor, every: int, draws: int = 1) -> dict[st
 
 
 def average(results: list[dict]) -> dict[str, torch.Tensor]:
-    """The three costs `[states, 129]` over all texts, from what `costs_of` returned for each."""
+    """The three costs `[states, 129]` over all texts, from what `costs_of` returned for each.
+
+    `output` is the geometric mean over the texts. It is a second-order estimate, which can be absurdly large at
+    single positions (31,000 nats once on the 4B, 99% of the sum over 24 texts), and an ordinary mean would then
+    choose the ranks for that position alone: on held-out text the 4B drifted 2 to 3 times as far from dense.
+    """
     total = {k: torch.stack([torch.as_tensor(r[k]) for r in results]).sum(0) for k in results[0]}
     costs = {
         "energy": total["energy"] / total["count"],
         "readout": total["readout"] / total["size"].clamp_min(1e-30)[..., None],
-        "output": total["output"] / total["count"],
+        "output": torch.stack([r["output"] / r["count"] + 1e-12 for r in results]).log().mean(0).exp(),
     }
     return {k: v.reshape(-1, v.shape[-1]) for k, v in costs.items()}
 
@@ -192,7 +198,7 @@ def calibrate(
     count: int = 24,
     length: int = 4096,
     every: int = 64,
-    draws: int = 8,
+    draws: int = 4,
     seed: int = 0,
 ) -> Path:
     """Measure the costs of the model at `model_path` (a folder or a Hugging Face name) and return the file they are in.
@@ -225,7 +231,9 @@ def calibrate(
 def summary(path: str | Path) -> str:
     """What the costs in `path` lead to: the estimated change of the output, and how many states get which rank."""
     cost = torch.load(path, weights_only=True)["costs"]["output"].double()
-    lines = [f"estimated change of the output, in nats per token: {cost[:, 16].sum():.4f} with rank 16 everywhere"]
+    lines = [
+        f"estimated change of the output on a typical text, in nats per token: {cost[:, 16].sum():.4f} with rank 16 everywhere"
+    ]
     for columns in (16, 12):
         chosen = uneven.allocate(cost, columns)
         low = chosen != uneven.DENSE
