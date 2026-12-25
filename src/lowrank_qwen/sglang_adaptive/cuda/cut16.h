@@ -23,7 +23,7 @@ struct alignas(16) Cut16Space {
         struct { float U[4][24][4], L[4][24][4]; };  // [step / 4][row][step % 4]
         struct { float M[4][16][4], C[4][16][4]; };
     };
-    float mix[16], first[16], least[16];
+    float mix[16], first[16];
     int row_at[24];  // the pivots, then the other rows
 };
 
@@ -195,11 +195,6 @@ FN void cut16(Cut16Space& sm, int t) {
             put(24 + c0, z[h].x, z[h].y);
             UNROLL for (int n = 0; n < 2; n++)
                 *(Pair*)&sm.M[2 * n + (l >> 1)][row][c0 & 3] = {m[n][2 * h], m[n][2 * h + 1]};
-            // A row may be a mix of others, or empty. What rounding leaves of it is relative to its coefficients.
-            float square = z[h].x * z[h].x + z[h].y * z[h].y;
-            square += __shfl_sync(ALL, square, t ^ 1);
-            square += __shfl_sync(ALL, square, t ^ 2);
-            if (l == 0) sm.least[row] = 4 * NEGLIGIBLE * (1 + square) + 1e-30f;
         }
         __syncwarp();
     }
@@ -212,15 +207,15 @@ FN void cut16(Cut16Space& sm, int t) {
         m[k] = x.x, m[k + 1] = x.y, m[k + 2] = x.z, m[k + 3] = x.w;
         v[k] = y.x, v[k + 1] = y.y, v[k + 2] = y.z, v[k + 3] = y.w;
     }
-    float least = sm.least[column];
+    float mixed = 1;  // how large the coefficients of the first row are
     if (STRONGEST_FIRST) {
         // The first row of X becomes the row of K at the first pivot, or close to it: a step of the power iteration.
-        float mixed_m = 0, mixed_v = 0, strength = 0;
+        float mixed_m = 0, mixed_v = 0;
         UNROLL for (int k = 0; k < 16; k += 4) {
             const float4 by = *(const float4*)&sm.mix[k];
             mixed_m += dot(by, m + k), mixed_v += dot(by, v + k);
-            strength += by.x * by.x + by.y * by.y + by.z * by.z + by.w * by.w;
         }
+        mixed = real(__reduce_max_sync(ALL, bits(fabsf(sm.mix[column]))));  // at least 1, that of the first pivot
         m[0] = mixed_m, v[0] = mixed_v;
         if (t < 16) sm.first[t] = mixed_m;
         __syncwarp();
@@ -232,7 +227,6 @@ FN void cut16(Cut16Space& sm, int t) {
                 corner += dot(by, m + k);
             }
             m[0] = corner;
-            least *= strength;
         }
     }
     float own_root = 0;
@@ -245,7 +239,12 @@ FN void cut16(Cut16Space& sm, int t) {
             const float c = __shfl_sync(ALL, m[s], k);
             m[k] -= c * m[s], v[k] -= c * v[s];
         }
-        const float root = __shfl_sync(ALL, reciprocal_root(fmaxf(m[k], least)), k);
+        // What is left of a row may be nothing but rounding errors, for example where keys repeat. They grow with the
+        // square of its coefficients, which are here before the scaling: those of the rows of X, and those in Z.
+        const float coefficient = t >= 24 ? v[k] : t < 16 && column < k ? (column ? m[k] : m[k] * mixed) : k ? 1 : mixed;
+        const float most = real(__reduce_max_sync(ALL, bits(fabsf(coefficient))));
+        const float left = fmaxf(m[k], 4 * NEGLIGIBLE * most * most + 1e-30f);
+        const float root = __shfl_sync(ALL, reciprocal_root(left), k);
         m[k] *= root, v[k] *= root;
         if (column == k) own_root = root, m[k] += root;  // from here on the column of the inverse
         if (k % 4 == 3 && k < 15) {
