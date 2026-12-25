@@ -10,6 +10,21 @@ pytest.importorskip("lowrank_qwen.sglang_states")
 
 KEY_HEADS, HEADS, DIM, LAYERS, SLOTS, TOKENS, PERIOD = 16, 32, 128, 2, 40, 4, 8
 ALL_LAYERS = slice(0, LAYERS)
+CUDA = {"bf16 cuda", "bf16 cuda 27B", "int8 cuda", "int8 cuda 27B"}
+
+
+@pytest.fixture(params=["fp32", "bf16", *sorted(CUDA)])
+def kind(request, monkeypatch):
+    """Number format, kernels and number of heads. The CUDA kernels take 16-bit inputs, as the server has them."""
+    use(request.param, monkeypatch)
+    return request.param
+
+
+def use(kind, monkeypatch):
+    from lowrank_qwen.sglang_adaptive import cuda
+
+    monkeypatch.setattr(cuda, "ENABLED", frozenset(["decode", "fold"] if kind in CUDA else []))
+    monkeypatch.setitem(globals(), "HEADS", 48 if "27B" in kind else 32)
 
 
 def normalised(x):  # to one per value head, as the model does it
@@ -28,7 +43,8 @@ def random(*shape):
 class Text:
     """What the layers get for random tokens. The keys of a head have `directions` directions, or any if it is None."""
 
-    def __init__(self, directions):
+    def __init__(self, directions, dtype=torch.float32):
+        self.dtype = dtype
         self.basis = None if directions is None else random(LAYERS, KEY_HEADS, directions, DIM)
         # Heads that forget almost nothing, and heads that forget almost everything at every token.
         self.A_log, self.dt_bias = torch.linspace(-8, 3, HEADS, device="cuda"), torch.zeros(HEADS, device="cuda")
@@ -46,9 +62,21 @@ class Text:
         return torch.einsum("lrthv,lrthk->lrhvk", random(LAYERS, requests, 6, HEADS, DIM), keys)
 
     def tokens(self, layer, count):
-        """Queries, keys, values, `a` and `b` of `count` tokens."""
+        """Queries, keys, values, `a` and `b` of `count` tokens. The first three are views of one tensor."""
         vectors = random(count, KEY_HEADS, DIM), self.right(layer, count), random(count, HEADS, DIM)
-        return *vectors, 2 * random(count, HEADS), 2 * random(count, HEADS)
+        mixed = torch.cat([x.flatten(1) for x in vectors], dim=1).to(self.dtype)
+        vectors = mixed.view(count, -1, DIM).split([KEY_HEADS, KEY_HEADS, HEADS], dim=1)
+        return *vectors, *(2 * random(2, count, HEADS)).to(self.dtype)
+
+    def check(self, store, layer, inputs, slots):
+        """`store.check` as the server calls it: the outputs `[requests, TOKENS, HEADS, DIM]`."""
+        from lowrank_qwen.sglang_states import side_by_side
+
+        mixed = side_by_side(*inputs[:3])
+        assert mixed.data_ptr() == inputs[0].data_ptr()  # not a copy
+        out = torch.full((len(mixed), HEADS, DIM), float("nan"), device="cuda", dtype=self.dtype)
+        store.check(layer, mixed, *inputs[3:], self.A_log, self.dt_bias, slots, out)
+        return out.view(len(slots), TOKENS, HEADS, DIM)
 
     def exact(self, state, q, k, v, a, b):
         """One token in float64 on `state` `[requests, HEADS, DIM, DIM]`: the output and the new state."""
@@ -59,32 +87,34 @@ class Text:
         return output, state
 
 
-def make_stores(dtype=torch.float32):
-    from lowrank_qwen.sglang_adaptive.delayed import DelayedStore
+def make_stores(kind="fp32"):
+    from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
     from lowrank_qwen.sglang_adaptive.guessing import GuessingStore
 
-    # All sizes, also rank 16, which no configuration with a buffer of 8 rows uses yet.
     sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
     columns = torch.stack([sizes, sizes.flip(0)])
-    table = (KEY_HEADS, DIM, DIM, columns, PERIOD)
-    pools = [torch.zeros(LAYERS, SLOTS, HEADS, 2 * DIM, 16 + PERIOD, dtype=dtype, device="cuda") for _ in range(4)]
-    return GuessingStore(pools[0], *table, tokens=TOKENS), *(DelayedStore(pool, *table) for pool in pools[1:])
+    int8, dtype = "int8" in kind, torch.float32 if kind == "fp32" else torch.bfloat16
+    table = (KEY_HEADS, DIM, DIM, columns, PERIOD, "rebasis", int8)
+    shape = (INT8_ROW, 16 + PERIOD + 1) if int8 else (2 * DIM, 16 + PERIOD)
+    pools = [torch.zeros(LAYERS, SLOTS, HEADS, *shape, dtype=dtype, device="cuda") for _ in range(4)]
+    guessing = GuessingStore(pools[0], *table, tokens=TOKENS)
+    assert (guessing.cuda is not None) == (kind in CUDA)
+    return guessing, *(DelayedStore(pool, *table) for pool in pools[1:])
 
 
 @pytest.mark.parametrize("directions", [3, None])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_guessing_is_one_token_at_a_time(dtype, directions):
+def test_guessing_is_one_token_at_a_time(kind, directions):
     """A server with requests that come, end, sit out steps, and start again from their prompt.
 
     With keys from 3 directions no cut loses anything, and the float64 recurrence is the truth. With random keys the
     cuts lose a lot, but the same as when only the accepted tokens are taken, one by one. What a cut drops then also
     depends on where in the buffer the tokens are, and on the last bit of the numbers. Two controls show how much. Both
     take the tokens one by one too: `nudged` changes the last bit of the inputs, `gaps` leaves the rows of wrong guesses
-    empty.
+    empty. (16-bit inputs do not change. There the write-backs of `nudged` round with other random numbers.)
     """
     torch.manual_seed(0)
-    text = Text(directions)
-    guessing, single, nudged, gaps = stores = make_stores(dtype)
+    text = Text(directions, torch.bfloat16 if kind in CUDA else torch.float32)
+    guessing, single, nudged, gaps = stores = make_stores(kind)
     exact = torch.zeros(LAYERS, SLOTS, HEADS, DIM, DIM, dtype=torch.float64, device="cuda")
     slot_of, waiting = {}, [f"request {i}" for i in range(200)]
     generator = torch.Generator().manual_seed(0)
@@ -148,9 +178,7 @@ def test_guessing_is_one_token_at_a_time(dtype, directions):
         padded = torch.cat([slots, slots.new_tensor([-1, -1])])
         for layer in range(LAYERS):
             inputs = text.tokens(layer, len(padded) * TOKENS)
-            out = torch.full((len(padded) * TOKENS, HEADS, DIM), float("nan"), device="cuda")
-            guessing.check(layer, *inputs, text.A_log, text.dt_bias, padded, out)
-            out = out.view(len(padded), TOKENS, HEADS, DIM)
+            out = text.check(guessing, layer, inputs, padded)
             assert (out[-2:] == 0).all()
             state = exact[layer, slots.long()]
             for t in range(TOKENS):
@@ -159,7 +187,7 @@ def test_guessing_is_one_token_at_a_time(dtype, directions):
                 for store in single, nudged, gaps:
                     q, k, v, a, b = (x * (1 + 1e-7 * torch.randn_like(x)) if store is nudged else x for x in token)
                     mixed = torch.cat([x.flatten(1) for x in (q, k, v)], dim=1)
-                    outputs[store] = torch.zeros(len(padded), HEADS, DIM, device="cuda")
+                    outputs[store] = torch.zeros(len(padded), HEADS, DIM, device="cuda", dtype=text.dtype)
                     for begin in first[store].unique().tolist():
                         # A wrong guess, and a request at another place, is one that is missing here.
                         here, part = padded.clone(), torch.empty_like(outputs[store])
@@ -174,45 +202,48 @@ def test_guessing_is_one_token_at_a_time(dtype, directions):
                     early = {store: x[: len(batch)][kept & uncut] for store, x in outputs.items()}
                     compare("output before the first cut", early, truth[kept & uncut])
             exact[layer, slots.long()] = state
-        guessing.accept(slots, accepted)
+        guessing.accept(slots, accepted - 1)
 
         everybody = torch.tensor(list(slot_of.values()), device="cuda")
         assert (guessing.filled <= PERIOD).all() and guessing.overflows.item() == 0
         states = {store: store.expand(ALL_LAYERS, everybody) for store in stores}
         compare("states", states, exact[:, everybody])
-    print(f"\n{dtype}, keys from {directions or 'any'} directions, {events}. Largest differences:")
+    print(f"\n{kind}, keys from {directions or 'any'} directions, {events}. Largest differences:")
     print("\n".join(f"  {what}: {value:.2g}" for what, value in worst.items()))
     assert min(events.values()) > 5, events
-    to_one_by_one = max(worst["output, guessing to one by one"], worst["states, guessing to one by one"])
     to_truth = max(worst["output, guessing to float64"], worst["states, guessing to float64"])
-    if dtype == torch.float32:
+    if kind == "fp32":
         assert worst["output before the first cut, guessing to one by one"] < 1e-5, worst
         # With random keys a cut makes a change of the last bit grow: `nudged` is 5e-4 off, and before the first cut
         # guessing is 3e-7 off.
+        to_one_by_one = max(worst["output, guessing to one by one"], worst["states, guessing to one by one"])
         assert to_one_by_one < (1e-3 if directions is None else 1e-5), worst
         assert directions is None or to_truth < 1e-5, worst
     else:
-        control = max(worst["output, nudged to one by one"], worst["states, nudged to one by one"])
-        assert to_one_by_one < 2 * control, worst
-        assert directions is None or to_truth < 0.02, worst
+        # Guessing may differ from one by one as much as that does from itself. Measured: at most 1.1 times as much.
+        for what in "output", "states", "output before the first cut":
+            controls = (worst[f"{what}, {name} to one by one"] for name in ("nudged", "gaps"))
+            assert worst[f"{what}, guessing to one by one"] < 1.25 * max(controls), worst
+        # Rounding every write-back to 16 or 8 bits is 0.011 or 0.033 off here with one token at a time.
+        assert directions is None or to_truth < (0.04 if "int8" in kind else 0.02), worst
+        assert to_truth < 1.1 * max(worst["output, one by one to float64"], worst["states, one by one to float64"]), worst
 
 
-def test_a_full_buffer_is_left_alone():
+def test_a_full_buffer_is_left_alone(kind):
     """Without `before_check` the third check has no room: nothing is written, and a later write-back raises."""
     torch.manual_seed(0)
-    text, (store, *_) = Text(None), make_stores()
+    text, (store, *_) = Text(None, torch.bfloat16 if kind in CUDA else torch.float32), make_stores(kind)
     store.pool.normal_()
     slots = torch.tensor([3, 5], dtype=torch.int32, device="cuda")
     store.compress(ALL_LAYERS, slots, text.prompt(2))
-    out = torch.empty(2 * TOKENS, HEADS, DIM, device="cuda")
-    for accepted in ([4, 4], [1, 4]):
-        store.check(0, *text.tokens(0, 2 * TOKENS), text.A_log, text.dt_bias, slots, out)
-        store.accept(slots, torch.tensor(accepted, device="cuda"))
+    for last in ([3, 3], [0, 3]):
+        text.check(store, 0, text.tokens(0, 2 * TOKENS), slots)
+        store.accept(slots, torch.tensor(last, device="cuda"))
     assert store.filled[slots.long()].tolist() == [5, 8] and store.overflows.item() == 0
     pool, totals = store.pool.clone(), store.totals.clone()
-    store.check(0, *text.tokens(0, 2 * TOKENS), text.A_log, text.dt_bias, slots, out)
+    out = text.check(store, 0, text.tokens(0, 2 * TOKENS), slots)
     assert store.overflows.item() > 0 and (out == 0).all()
-    assert torch.equal(store.pool, pool) and torch.equal(store.totals, totals)
+    assert torch.equal(store.pool.view(torch.uint8), pool.view(torch.uint8)) and torch.equal(store.totals, totals)
     store.fold(slots)
     torch.cuda.synchronize()
     with pytest.raises(RuntimeError, match="no room"):
@@ -229,7 +260,7 @@ def test_an_unknown_request_may_have_a_full_buffer():
 
     def step(requests, slots):
         store.before_check(requests, slots)
-        store.accept(slots, torch.ones_like(slots))
+        store.accept(slots, torch.zeros_like(slots))
 
     store.after_prompt(["a"])
     step(["a", "b"], slots)
