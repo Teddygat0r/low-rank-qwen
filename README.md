@@ -125,8 +125,11 @@ speed of Qwen3.5-4B on one H200, tokens per second, one run each:
 | dense, bf16, buffered | 24 MiB + buffer | 7209 | 19241 | 25319 | |
 | uneven, average 16, `rebasis`, bf16 | 6 MiB | 7100 | 20516 | 28116 | 92.8% |
 | uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 7253 | 21142 | 29087 | 92.5% |
-| the same, cut back every 8 tokens (`-w8`) | 7.5 MiB | **8539** | **23587** | **30993** | 92.1% |
+| the same, cut back every 8 tokens (`-w8`) | 7.5 MiB | 8539 | 23587 | 30993 | 92.1% |
 | the same, cut back every 16 tokens (`-w16`) | 10.5 MiB | 8341 | 22445 | 28823 | 92.5% |
+| the same with FastRebase's update (`adaptive-u12-fastrebase-bf16-w8`) | 7.5 MiB | **8603** | **23817** | 31404 | 92.1% |
+| the same with FastRebase's update, every 16 tokens | 10.5 MiB | 8546 | 23898 | **31531** | 91.8% |
+| LeapQuant | 20 MiB used, 54 reserved | 8149 | 21998 | 28737 | 92.2% |
 | SinkState (our rebuild) | | 7460 | 18107 | 22857 | 92.1% |
 | FastRebase (our rebuild) | | 7358 | 17892 | 22444 | 92.9% |
 
@@ -134,7 +137,6 @@ speed of Qwen3.5-4B on one H200, tokens per second, one run each:
   best dense setup. At batch 32 plain dense bf16 is faster than both; only `-w8` and `-w16` beat it.
 - 16 tokens is the best buffer length for SGLang's own method. At batch 256 in bf16 it reaches 25157 with 8
   tokens, 23839 with 32 and 20395 with 64.
-- LeapQuant's environment (`scripts/setup_leapquant.sh`) still belongs to SGLang 0.5.10 and was not ported.
 
 ### Cutting back every few tokens
 
@@ -158,6 +160,68 @@ average 12, bf16 (`scripts/delay_speed.py`):
 - Greedy decoding on the server picks the same token as the PyTorch reference 99.2% of the time.
 - A dense state is updated by 8 GPU programs per token. They may only read tokens of earlier steps: the first of them
   may have stored this one already. The test caught this as rare errors of up to 5 times the state.
+
+### The other methods with a better kernel
+
+The clean-ups of SinkState and FastRebase can use the same trick, small Gram matrices instead of whole rows, and
+bf16. Milliseconds per token for the 24 layers of the 4B at batch 256 (`scripts/buffer_speed.py`), with the share
+that is not writing back in brackets:
+
+| | every 4 | every 8 | every 16 |
+|---|---:|---:|---:|
+| ours (`rebasis`), average 12, bf16 | 1.66 (0.67) | 1.51 (0.76) | 2.14 (0.87) |
+| **FastRebase's update at our ranks, bf16** | 1.59 | 1.38 | **1.34** (ranks 4, 8) or 1.38 (4, 8, 16) |
+| FastRebase at its own ranks, float32 | 5.52 (1.75) | 3.92 (1.88) | 3.59 (2.16) |
+| FastRebase at its own ranks, bf16 | 4.57 (1.13) | 3.16 (1.25) | 2.49 (1.44) |
+| SinkState, float32 | 3.27 (1.58) | 3.52 (1.48) | 6.44 (1.67) |
+| SinkState, bf16 | 2.46 (1.14) | 2.92 (1.05) | 5.24 (1.15) |
+| LeapQuant | 3.20 | 2.38 | 2.09 |
+
+(Our first rebuilds took 4.84 ms for FastRebase every 16 and 3.98 ms for SinkState every 8. SinkState chooses its
+ranks as it runs; the random states here need more than real text.)
+
+- **FastRebase's update is about 10% faster than ours**: it turns the stored directions once, where ours removes the
+  weakest one per token. The ranks matter more: at its own ranks it takes twice as long.
+- **It cuts less precisely.** What a fold loses on top of the best possible cut, random states, bf16, every 16 tokens:
+  1.51% at rank 4, 0.44% at rank 8, 0.21% at rank 16; ours 0.06%, 0.08% and 0.11%. bf16 adds less than 0.1 points.
+- Two steps of its update instead of one lose 0.39% / 0.16% / 0.14% but take 1.50 ms every 8 tokens, the same as ours.
+  Starting from a mix of old and new directions changes little. Neither was kept.
+- GSM8K: 92.1% (every 8) and 91.8% (every 16) in bf16, 91.0% in float32 every 16: bf16 costs nothing there.
+
+### What limits the kernels
+
+Milliseconds per decode step in the server, 4B, 256 chats, recorded over 32 steps (`slurm/server_profile.sbatch`):
+
+| | state, every token | state, writing back | attention | rest of the model | step |
+|---|---:|---:|---:|---:|---:|
+| dense | 6.82 | | 1.21 | 4.93 | 13.04 |
+| dense, bf16 | 3.81 | | 1.36 | 4.98 | 10.21 |
+| dense, bf16, buffered | 2.98 | | 1.34 | 4.91 | 10.82 (GPU idle for 1.57) |
+| LeapQuant | 1.66 | 0.60 | 1.37 | 4.97 | 8.64 |
+| ours, `-w8` | 0.83 | 0.79 | 1.38 | 4.91 | 7.99 |
+| FastRebase's update, `-w8` | 0.84 | 0.65 | 1.39 | 4.92 | 7.87 |
+
+States that cost nothing would make a step take 6.4 ms, 25% more tokens per second than `-w8`.
+
+Hardware counters of single kernels at batch 256 (`slurm/ncu.sbatch`, `scripts/ncu_report.py`), as shares of what the
+GPU can sustain:
+
+| kernel | flop/byte | main memory | on-chip scratch memory | arithmetic | threads wait for |
+|---|---:|---:|---:|---:|---|
+| dense | 1.2 | 77% | 33% | 7% | main memory |
+| dense, bf16 | 2.1 | 69% | 31% | 12% | main memory |
+| LeapQuant, step | 1.1 | 76% | 62% | 7% | main memory |
+| LeapQuant, flush | 4.7 | 25% | 64% | 9% | mixed |
+| ours, every token (`rebasis` step) | 16.7 | 11% | 35% | 14% | scratch and main memory |
+| `-w8`, read and append | 3.3 | 50% | 39% | 13% | main memory |
+| `-w8`, fold of low-rank states | 40 | 5% | **79%** | 17% | scratch memory |
+| `-w8`, fold of dense states | 4.1 | 69% | 46% | 22% | main memory |
+| FastRebase's update, fold | 64 | 6% | **82%** | 32% | scratch memory |
+| SinkState, clean-up | 10 | 15% | 72% | 12% | scratch memory |
+
+- **Nothing is limited by arithmetic.** Reading states waits for main memory, so smaller numbers can still help there.
+- **Folding low-rank states is limited by scratch memory**, where the matrix products exchange rows between threads.
+  Smaller stored numbers would not speed it up; fewer or smaller products would.
 
 ## How to run
 
@@ -963,7 +1027,7 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |
 | `src/lowrank_qwen/spectra.py`, `formats.py` | recorded singular values, the ranks that follow; size and memory traffic of every format |
 | `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |
-| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
+| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `buffer_speed`, `kernel_profile` and `ncu_report` (Nsight Compute), `server_profile`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
 | `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
 
 `artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.
