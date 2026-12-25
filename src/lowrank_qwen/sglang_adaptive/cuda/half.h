@@ -111,6 +111,12 @@ FN u32 round_f16(u32 x, u32 factor, u32 a, u32 b) {  // the integers are in byte
 FN u32 step(u32& state, u32 factor) { return state = state * factor + 0x9e3779b9; }
 constexpr u32 FACTOR_A = 0xd1b54a35, FACTOR_B = 0x2c1b3c6d;
 
+// Two floats in f16, each rounded up or down at random but right on average. For factors of many numbers: with the
+// nearest, the errors of 1 / scale do not cancel over the 128 scales of bfloat16, and a decay very close to 1 is lost.
+FN u32 round_factors(float low, float high, u32 random) {
+    return to_f16(real((bits(low) + (random & 0x1fff)) & 0xffffe000), real((bits(high) + (random >> 19)) & 0xffffe000));
+}
+
 // 2^n with n rounded down, or its inverse.
 FN float power_below(float x) { return real(bits(x) & 0x7f800000); }
 FN float inverse_power_above(float x) { return real(0x7e800000 - (bits(x) & 0x7f800000)); }  // 1 / (2 power_below(x))
