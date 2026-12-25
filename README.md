@@ -59,7 +59,7 @@ Per-request state (our follow-up):
 - **Uneven ranks give the best result we have: 1.6 ± 3.1 points above dense on HMMT in the same 6 MiB**, 4.0 ±
   3.1 above rank 16 everywhere. Each state gets a rank by how much its error changes the model's output,
   and the most demanding ones stay dense. An average of 12 (4.5 MiB) is level with dense as well (+0.1 ± 4.3); at
-  3 MiB uneven ranks do not help: [details](#uneven-ranks).
+  3 MiB uneven ranks do not help: [details](#uneven-ranks). Both also hold up on code (LiveCodeBench, 9B).
 - **No SVD per token.** An exact SVD after every token works (92.5%) but costs about 19 times
   the dense state update. Two cheap rules replace it: overwrite the weakest stored direction
   (`greedy`), optionally after one round of pairwise rotations (`rotate`). Both run as one
@@ -106,8 +106,10 @@ uv sync                 # Python 3.12, SGLang 0.5.10.post1, torch 2.9.1 (CUDA 12
 uv run pytest           # on a GPU this also checks the SGLang kernels against the reference
 ```
 
-The versions are pinned to what the node's NVIDIA driver (570.x, CUDA 12.8) can run; newer
-SGLang releases need CUDA 13. The batch scripts in `slurm/` assume our cluster
+The versions were chosen for the node's old NVIDIA driver (570.x, CUDA 12.8). Since 24 December 2026 it
+has driver 620.70 (CUDA 13.5), which runs them unchanged. We stay on them so that all numbers remain
+comparable; newer SGLang releases bring other kernels. The speeds below are from the old driver: on the new one
+dense and uneven ranks are both 2 to 7% faster, and their ratios move by 0.03x at most. The batch scripts in `slurm/` assume our cluster
 (log directory, shared Hugging Face cache) and source `slurm/env.sh`.
 
 ## How to run
@@ -662,7 +664,27 @@ the same on chats with the slower reference.)
   in 32 threads, and addresses that come from a table, which hide from the compiler that they are aligned
   (rank 16 took 3.9 ms instead of 1.7 ms).
 - **The parts are not new.** FastRebase and SinkState also give states different ranks and keep some dense, by the
-  size of the state's singular values. We have not searched for others who choose ranks by the effect on the output.
+  size of the state's singular values. Lee and Lee ([arXiv 2612.12939](https://arxiv.org/abs/2612.12939)) share a memory
+  budget between heads by the effect on the model's loss (Fisher information), but remove channels for good. We found
+  nobody who chooses the ranks of states that are updated at every token this way.
+
+### Code: LiveCodeBench
+
+HMMT is math, and so is half of the text the ranks were chosen on. So we also ran the 131 LiveCodeBench problems of
+the ReBasis paper (contests of February to April 2025) on Qwen3.5-9B, one answer of up to 81,920 tokens each:
+
+| | per request | solved | against dense | easy (31) | medium (39) | hard (61) | cut off |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| dense | 48 MiB | 64.1% | | 31 | 29 | 24 | 19 |
+| uneven, average 16, `rebasis`, bf16 | 6 MiB | 65.6% | +1.5 ± 5.7 | 31 | 31 | 24 | 14 |
+| uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 65.6% | +1.5 ± 7.1 | 31 | 31 | 24 | 14 |
+
+- **No sign of a loss on code**, although no code was put into the calibration text on purpose. One run each can only
+  rule out a loss of more than about 4 (average 16) to 6 points (average 12).
+- Our dense score agrees with the 65.1% of the paper. Its own format, rank 15 in float32, loses 4.4 points there
+  with four answers per problem. We have not run rank 15 or rank 16 everywhere on this benchmark.
+- The answers are graded by the official runner inside a sandbox (`src/lowrank_qwen/livecodebench.py`, which also says how
+  to fetch the files). Grading all 346 programs a second time gave the same verdicts.
 
 ### Limits
 
@@ -683,7 +705,7 @@ the same on chats with the slower reference.)
   `--disable-radix-cache`) and speculative decoding. The fused kernels need a power-of-two
   rank. The `svd` rule cannot be recorded into a CUDA graph.
 - Tested on math problems and code lookups: up to 14,000 tokens of context, and up to 81,920 on HMMT.
-  Long documents, programming and other languages are untested.
+  Programming was tested on the 9B only. Long documents and other languages are untested.
 - The compressed model is close to dense but not the same: see the KL divergence above, and
   the unexplained gain in reasoning mode.
 - Keeping the state between turns needs care in SGLang 0.5.10: by our reading of its
@@ -826,7 +848,7 @@ Things that differ from the paper and may explain part of the gap:
 
 ## How it is checked
 
-- `tests/` (136 CPU tests, 53 GPU tests; the LeapQuant one needs `.venv-leapquant`).
+- `tests/` (152 CPU tests, 53 GPU tests; the LeapQuant one needs `.venv-leapquant`).
   - Fixed basis: the compact recurrence equals the dense recurrence fed with projected keys;
     chunked and token-by-token kernels agree; a full-rank basis reproduces the dense model;
     SGLang's kernels on compact states match the PyTorch reference for batched prefill and

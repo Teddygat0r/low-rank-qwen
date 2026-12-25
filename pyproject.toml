@@ -6,10 +6,11 @@ readme = "README.md"
 authors = [{ name = "Joshua Zhang" }]
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    # SGLang serves the benchmarks. This release is the newest line that still
-    # runs on the node's NVIDIA driver (570.x = CUDA 12.8): it pins
+    # SGLang serves the benchmarks. This release was the newest line that ran
+    # on the node's NVIDIA driver until December 2026 (570.x = CUDA 12.8). The
+    # new driver runs it too, and all our numbers were measured with it. It pins
     # torch==2.9.1 (cu128 wheel) and transformers==5.3.0, which this project
-    # also uses for calibration. Newer SGLang releases need CUDA 13.
+    # also uses for calibration.
     "sglang==0.5.10.post1",
     "datasets>=3.0",
     "safetensors>=0.5",

@@ -13,6 +13,7 @@
 #                                      # scripts/setup_leapquant.sh
 #   scripts/experiments.sh hmmt        # answers of up to 81,920 tokens, 40 to 60 minutes per job; needs the
 #                                      # file named in `_hmmt` (src/lowrank_qwen/data.py)
+#   scripts/experiments.sh code        # LiveCodeBench on the 9B; src/lowrank_qwen/livecodebench.py says how to fetch it
 #   scripts/experiments.sh uneven      # calibrate uneven ranks; `uneven run` afterwards for speed and HMMT
 #
 # Every other job is a few minutes on one GPU; the time limits are kept short so that the jobs fit
@@ -192,8 +193,14 @@ uneven)
         done
     done
     ;;
+code)
+    for config in dense adaptive-u{16,12}-rebasis-bf16; do
+        MODEL=Qwen/Qwen3.5-9B MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
+            bench 00:50:00 "$config" livecodebench:131 --out-dir results/compare/Qwen3.5-9B
+    done
+    ;;
 *)
-    echo "usage: $0 quick|variants|long|throughput|adaptive|chat|spectra|compare|hmmt|uneven" >&2
+    echo "usage: $0 quick|variants|long|throughput|adaptive|chat|spectra|compare|hmmt|code|uneven" >&2
     exit 1
     ;;
 esac
