@@ -36,9 +36,9 @@ def group(name: str) -> str:
     return next((label for label, pattern in GROUPS if re.search(pattern, name, re.IGNORECASE)), "other")
 
 
-async def record(url: str, batch: list[list[int]], folder: str, steps: int) -> None:
+async def record(url: str, batch: list[list[int]], folder: str, steps: int, wait: float) -> None:
     decoding = asyncio.create_task(decode(url, SGLang, batch, 800))
-    await asyncio.sleep(2.5)  # all prompts are done by then
+    await asyncio.sleep(wait)
     body = json.dumps({"output_dir": folder, "num_steps": steps, "activities": ["GPU"]}).encode()
     request = urllib.request.Request(
         f"{url}/start_profile",
@@ -55,19 +55,20 @@ def main() -> None:
     parser.add_argument("--label", required=True)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--steps", type=int, default=32, help="a multiple of every write-back period")
+    parser.add_argument("--wait", type=float, default=2.5, help="seconds until all prompts are done; the 27B needs 3.1")
     parser.add_argument("--out-dir", default="results")
     args = parser.parse_args()
 
     url, batch = f"http://127.0.0.1:{args.port}", prompts(args.batch_size)
     asyncio.run(decode(url, SGLang, batch, 64))  # warm-up
     with tempfile.TemporaryDirectory() as folder:
-        asyncio.run(record(url, batch, folder, args.steps))
+        asyncio.run(record(url, batch, folder, args.steps, args.wait))
         for _ in range(60):  # the trace is written in the background
             traces = list(Path(folder).rglob("*.json.gz"))
             if traces:
                 break
             time.sleep(1)
-        time.sleep(3)
+        time.sleep(10)  # until it is complete
         events = json.loads(gzip.decompress(traces[0].read_bytes()))["traceEvents"]
     events = [e for e in events if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset") and "dur" in e]
     kernels = collections.defaultdict(lambda: [0.0, 0])

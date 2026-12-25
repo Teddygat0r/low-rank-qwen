@@ -1,6 +1,6 @@
 """Measure how much each recurrent state loses at every rank, to give states uneven ranks. (needs one GPU)
 
-    for part in 0 1 2 3; do  # side by side, a few minutes each
+    for part in 0 1 2 3; do  # side by side, a few minutes each; the 27B takes 12 seconds per text
         sbatch -p background --time=00:12:00 slurm/python.sbatch scripts/calibrate_ranks.py --part $part/4
     done
     python scripts/calibrate_ranks.py --merge  # when all have ended; needs no GPU
@@ -19,11 +19,13 @@ A state is cut after token t and read by token t + 1, so that is how the errors 
 """
 
 import argparse
+import functools
 import json
 import random
 from pathlib import Path
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from lowrank_qwen.data import text_sequences
 from lowrank_qwen.hf_reference import l2norm, linear_attention_layers, load_model
@@ -54,6 +56,12 @@ def suffix_sums(x: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.pad(x.flip(-1).cumsum(-1).flip(-1), (0, 1))
 
 
+def save_memory(model) -> None:
+    """Have the backward pass compute every layer again: keeping all numbers would take 146 GB for a text on the 27B."""
+    for layer in model.model.layers:
+        layer.forward = functools.partial(checkpoint, layer.forward, use_reentrant=False)
+
+
 def costs_of(model, tokens: torch.Tensor, every: int) -> dict[str, torch.Tensor]:
     """The three costs `[layers, heads, 129]` on one text, summed over the measured positions, and their number."""
     layers = linear_attention_layers(model)
@@ -62,6 +70,8 @@ def costs_of(model, tokens: torch.Tensor, every: int) -> dict[str, torch.Tensor]
     def recording(i):
         def rule(query, key, value, *, g, beta, **kwargs):
             output, state = originals[i](query, key, value, g=g, beta=beta, **kwargs)
+            if i in seen:  # run again by the backward pass (`save_memory`); only the first output gets a gradient
+                return output, state
             output.retain_grad()
             seen[i] = [x[0].detach() for x in (query, key, value, g, beta)] + [output]
             return output, state
@@ -127,6 +137,7 @@ def main() -> None:
     torch.manual_seed(0)
     model, tokenizer = load_model(args.model)
     model.requires_grad_(False)
+    save_memory(model)
     texts = list(text_sequences(tokenizer, "longchat", args.texts, args.length, seed=0, split="train"))
     texts += reasoning_texts(tokenizer, args.texts, args.length)
     part, parts = map(int, args.part.split("/"))

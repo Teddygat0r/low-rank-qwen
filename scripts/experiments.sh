@@ -17,6 +17,7 @@
 #                                      # file named in `_hmmt` (src/lowrank_qwen/data.py)
 #   scripts/experiments.sh code        # LiveCodeBench on the 9B; src/lowrank_qwen/livecodebench.py says how to fetch it
 #   scripts/experiments.sh uneven      # calibrate uneven ranks; `uneven run` afterwards for speed and HMMT
+#   scripts/experiments.sh 27b ranks|speed|profile|code|hmmt  # the same on Qwen3.5-27B, with the kernels in CUDA
 #
 # Every other job is a few minutes on one GPU; the time limits are kept short so that the jobs fit
 # into gaps of a busy queue.
@@ -217,8 +218,77 @@ code)
         LABEL=$config-run2 bench 00:50:00 "$config" livecodebench:131 --out-dir results/compare/Qwen3.5-9B
     done
     ;;
+27b)
+    # The weights take 51 GB. Read them once before (`cat .../*.safetensors >/dev/null`), or every job waits for the disk.
+    export MODEL=Qwen/Qwen3.5-27B MEM_FRACTION=0.84 LOWRANK_QWEN_CUDA=decode,fold
+    export SGLANG_ARGS="--weight-loader-prefetch-checkpoints"
+    ours=adaptive-u16-rebasis-int8-w8
+    grid() { # grid CONFIG MAX_BATCH CACHE_TOKENS GSM8K-problems throughput.py-arguments...
+        LABEL="$1${ATTENTION:++attention-$ATTENTION}" MAX_BATCH=$2 GSM8K=$4 GRID=1 GRID_FOLDER=speed-27B \
+            SGLANG_ARGS="$SGLANG_ARGS${ATTENTION:+ --decode-attention-backend $ATTENTION}" \
+            sbatch --parsable -p background --time=00:20:00 slurm/throughput.sbatch "$1" --repeats 2 --cache-tokens "$3" "${@:5}"
+    }
+    case "${2:-}" in
+    ranks)
+        gpu 00:08:00 scripts/calibrate_ranks.py --model "$MODEL" --part 0/1  # all 24 texts, 12 seconds each
+        echo "then: python scripts/calibrate_ranks.py --model $MODEL --merge" >&2
+        ;;
+    speed)
+        # What all formats have room for: 256 requests, or 570,000 tokens. States in fp32 and LeapQuant's, which reserves
+        # as much, need two servers for that, one for many requests and one for long prompts.
+        for config in $ours ${ours/int8/bf16} dense-bf16 dense-flashinfer-bf16; do
+            problems=200; [ $config != $ours ] || problems=1000
+            grid $config 256 570000 $problems --batch-sizes 1 8 32 128 256 --contexts 128 4096 16384
+        done
+        for config in dense leapquant; do
+            grid $config 256 200000 1000 --batch-sizes 1 8 32 128 256 --contexts 128 4096 16384
+            grid $config 128 570000 "" --batch-sizes 32 128 --contexts 4096 16384
+        done
+        export ATTENTION=flashinfer
+        for config in $ours dense-flashinfer-bf16; do
+            grid $config 256 570000 200 --batch-sizes 1 8 32 128 256 --contexts 128 4096 16384
+        done
+        grid leapquant 256 200000 200 --batch-sizes 1 8 32 128 256 --contexts 128 4096 16384
+        grid leapquant 128 570000 "" --batch-sizes 32 128 --contexts 4096 16384
+        echo "afterwards: python scripts/speed_table.py results/speed-27B" >&2
+        ;;
+    profile)
+        for config in $ours dense-bf16; do
+            sbatch --parsable -p background --time=00:06:00 slurm/server_profile.sbatch $config --wait 6 --out-dir results/27B
+        done
+        ;;
+    code)
+        : "${3:?which configurations? For example: dense}"
+        # A third takes 24 minutes. With the benchmark's own limit of 81,920 tokens it would take about 35.
+        for config in "${@:3}"; do
+            for part in 1 2 3; do
+                LABEL=$config-49k MAX_BATCH=44 bench 00:28:00 $config livecodebench:131 --part $part/3 --max-tokens 49152 \
+                    --out-dir results/compare/Qwen3.5-27B
+            done
+            echo "then: python scripts/bench.py --merge --label $config-49k --max-tokens 49152 --out-dir results/compare/Qwen3.5-27B livecodebench:131" >&2
+        done
+        ;;
+    hmmt)
+        : "${3:?which configurations? For example: dense adaptive-u16-rebasis-int8-w8-r16}"
+        # An answer of 45,000 tokens takes 2.7 GiB of cache, so only a third of the 132 fits at once: 44 hold up to about
+        # 1.1 million tokens together. SGLang would drop what does not fit and read it again later, which also makes our
+        # states anew. A third takes about 45 minutes. $RUN, for example `-run2`, names a repetition.
+        for config in "${@:3}"; do
+            for part in 1 2 3; do
+                LABEL=$config${RUN:-} MAX_BATCH=44 MEM_FRACTION=0.90 bench 00:58:00 $config hmmt:33 --part $part/3 \
+                    --out-dir results/compare/Qwen3.5-27B
+            done
+            echo "then: python scripts/bench.py --merge --label $config${RUN:-} --out-dir results/compare/Qwen3.5-27B hmmt:33" >&2
+        done
+        ;;
+    *)
+        echo "usage: $0 27b ranks|speed|profile|code CONFIG...|hmmt CONFIG..." >&2
+        exit 1
+        ;;
+    esac
+    ;;
 *)
-    echo "usage: $0 quick|variants|long|throughput|speed|adaptive|chat|spectra|compare|hmmt|code|uneven" >&2
+    echo "usage: $0 quick|variants|long|throughput|speed|adaptive|chat|spectra|compare|hmmt|code|uneven|27b" >&2
     exit 1
     ;;
 esac

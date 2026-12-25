@@ -1,3 +1,4 @@
+import copy
 import dataclasses
 
 import pytest
@@ -73,6 +74,25 @@ def test_costs_of_another_model_are_refused(tmp_path):
     assert uneven.load_columns(tmp_path / "costs.pt", 8, layers=3, heads=4).shape == (3, 4)
     with pytest.raises(ValueError, match="holds 12 states"):
         uneven.load_columns(tmp_path / "costs.pt", 8, layers=3, heads=8)
+
+
+def test_costs_of_a_text(tiny_model, monkeypatch):
+    """They are 0 at full rank, fall with the rank, and stay the same if layers are computed twice to save memory."""
+    monkeypatch.syspath_prepend("scripts")
+    from calibrate_ranks import costs_of, save_memory
+
+    model, tokens = copy.deepcopy(tiny_model).requires_grad_(False), torch.randint(0, 200, (48,))
+    results = []
+    for prepare in (lambda model: None, save_memory):
+        prepare(model)
+        torch.manual_seed(0)  # the tokens drawn from the model
+        results.append(costs_of(model, tokens, every=8))
+    assert results[0]["count"] == 5  # after token 48 nothing is read
+    for name in ("energy", "readout", "output"):
+        assert results[0][name].shape == (3, 4, 17) and (results[0][name][..., 0] > 0).all()
+        assert (results[0][name][..., -1] == 0).all()
+        assert torch.allclose(results[1][name], results[0][name], rtol=1e-4)
+    assert (results[0]["energy"].diff(dim=-1) <= 1e-12).all()
 
 
 def test_configuration_names():
