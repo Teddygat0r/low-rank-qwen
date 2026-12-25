@@ -58,7 +58,7 @@ FN void fold_low_rank(const Pool& pool) {
     const int64_t base = (int64_t)slot * pool.slot_rows;
     const int64_t first_row = pool.first_rows[member];
     char* first = pool.rows + (first_row + base) * ROW;
-    const int to_buffer = (int)(pool.buffer_rows[member] - first_row) - R;  // rows of a slot are close to each other
+    const int64_t to_buffer = pool.buffer_rows[member] - first_row - R;  // may be layers away, so gigabytes
     auto row = [&](int n) { return first + (n < R ? n : n < R + P ? n + to_buffer : 0) * ROW; };
 
     // All reads first, so that they wait for memory together. For the overlaps, a thread has 8 columns of every 32.
@@ -221,8 +221,8 @@ FN void fold_low_rank_int8(const Pool& pool) {
     const int64_t base = (int64_t)slot * pool.slot_rows;
     const int64_t first_row = pool.first_rows[member];
     char* first = pool.rows + (first_row + base) * INT8_ROW;
-    const int to_buffer = (int)(pool.buffer_rows[member] - first_row) - R;  // rows of a slot are close to each other
-    char* strongest = first + (int)(pool.strongest_rows[member] - first_row) * INT8_ROW;
+    const int64_t to_buffer = pool.buffer_rows[member] - first_row - R;  // may be layers away, so gigabytes
+    char* strongest = first + (pool.strongest_rows[member] - first_row) * INT8_ROW;
     auto row = [&](int n) { return first + (n < R ? n : n < R + P ? n + to_buffer : 0) * INT8_ROW; };
 
     // All reads first, so that they wait for memory together. For the overlaps, a thread has 16 columns of every 64.

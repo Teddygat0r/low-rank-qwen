@@ -19,7 +19,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from throughput import prompts, seconds_to_decode
+from throughput import SGLang, decode, prompts
 
 GROUPS = [  # the first match counts
     (
@@ -37,7 +37,7 @@ def group(name: str) -> str:
 
 
 async def record(url: str, batch: list[list[int]], folder: str, steps: int) -> None:
-    decoding = asyncio.create_task(seconds_to_decode(f"{url}/generate", batch, 800))
+    decoding = asyncio.create_task(decode(url, SGLang, batch, 800))
     await asyncio.sleep(2.5)  # all prompts are done by then
     body = json.dumps({"output_dir": folder, "num_steps": steps, "activities": ["GPU"]}).encode()
     request = urllib.request.Request(
@@ -59,7 +59,7 @@ def main() -> None:
     args = parser.parse_args()
 
     url, batch = f"http://127.0.0.1:{args.port}", prompts(args.batch_size)
-    asyncio.run(seconds_to_decode(f"{url}/generate", batch, 64))  # warm-up
+    asyncio.run(decode(url, SGLang, batch, 64))  # warm-up
     with tempfile.TemporaryDirectory() as folder:
         asyncio.run(record(url, batch, folder, args.steps))
         for _ in range(60):  # the trace is written in the background
