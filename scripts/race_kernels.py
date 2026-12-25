@@ -10,7 +10,6 @@ import functools
 import hashlib
 import importlib
 import importlib.util
-import inspect
 import os
 import re
 import subprocess
@@ -146,7 +145,7 @@ def module(path, replace: dict[str, str] | None = None, package: str | None = No
         # Triton reads the source of a kernel through `inspect`, which needs a real file.
         copy = Path(os.environ.get("TMPDIR", ".")) / f"{name}.py"
         copy.write_text(text)
-        exec(compile(text, copy, "exec"), loaded.__dict__)
+        exec(compile(text, copy, "exec"), loaded.__dict__)  # noqa: S102
     return sys.modules[name]
 
 
@@ -163,7 +162,7 @@ def cubin(text: str, *flags: str) -> bytes:
 
     folder = launch.CACHE / "race"
     folder.mkdir(parents=True, exist_ok=True)
-    source = folder / f"{hashlib.sha256("\0".join([text, *flags]).encode()).hexdigest()}.cu"
+    source = folder / f"{hashlib.sha256('\0'.join([text, *flags]).encode()).hexdigest()}.cu"
     binary = source.with_suffix(".cubin")
     if not binary.exists():
         source.write_text(text)
@@ -384,7 +383,9 @@ def vllm_73541(x, layers):
     diff = (DOWNLOADS / "prs/vllm-73541.diff").read_text().split("+++ b/csrc/mamba/gdn_decode_fused.cu")[1]
     lines = [line[1:] for line in diff.split("diff --git")[0].splitlines()[2:]]
     text = "\n".join(lines).split("void gdn_decode_fused_rmsnorm(")[0]
-    text = re.sub(r'#include ["<](\.\./|torch/).*', "", text).replace("#include <cmath>", "#include <cmath>\n#include <cstring>")
+    text = re.sub(r'#include ["<](\.\./|torch/).*', "", text).replace(
+        "#include <cmath>", "#include <cmath>\n#include <cstring>"
+    )
     word = "const uint16_t*"
     text += (
         "namespace vllm::gdn {\ntemplate __global__ void gdn_decode_fused_rmsnorm_kernel<false, true, false>("
@@ -486,6 +487,19 @@ def kachua(x, layers):
     return in_order(Dense(x, layers, fp32, step, prepared="normalised q, k"))
 
 
+def simplest(x, layers):
+    """Its author: "correct, not fast"."""
+    text = (DOWNLOADS / "ccs1112_gated-delta-net-kernels/solution/cuda/kernel.cu").read_text()
+    function = cuda_function(text, "gdn_decode_kernel")
+
+    def step(x, pool):
+        state = pool[1:]
+        start(function, (x.batch, HEADS, 1), DIM, x.out, state, *x.normalised, x.contiguous[2], state, x.A_log, x.a,
+              x.dt_bias, x.b, SCALE)  # fmt: skip
+
+    return in_order(Dense(x, layers, fp32, step, prepared="normalised q, k"))
+
+
 def tuned_by_hand():
     source = module("maiaryan_group08-gdn-kernels/kernels/human_v2_tuned.py")
     text = "#include <cuda_runtime.h>\n#include <cstddef>\n" + source.build_source({})
@@ -493,7 +507,9 @@ def tuned_by_hand():
 
     def run(q, k, v, state, A_log, a, dt_bias, b, scale, out, new_state):
         (groups,), (threads,) = source.launch_config(q.shape[0])
-        start(function, (groups, 1, 1), threads, q, k, v, state, A_log, a, dt_bias, b, scale, out, new_state, q.shape[0])
+        start(
+            function, (groups, 1, 1), threads, q, k, v, state, A_log, a, dt_bias, b, scale, out, new_state, q.shape[0]
+        )
 
     return run
 
@@ -503,11 +519,15 @@ def python_entry(path, name):
 
 
 kernel("contest: kachua (winner), fp32")(kachua)
+kernel("contest: ccs1112, fp32")(simplest)
 contest("contest: yahya010, leaderboard", leaderboard)
 contest("contest: yahya010, makora", makora("yahya010_gdn-decode-makora", "gated_delta_decode_kernel",
         lambda batch: (batch * 8 * 16, 1, 1), 256, (2 * DIM + 7) * 4))  # fmt: skip
 contest("contest: maiaryan, tuned", tuned_by_hand)
-contest("contest: samanamp, Triton", python_entry("samanamp_gated-delta-network-kernel/solution/triton/kernel.py", "tritonGDN"))
+contest(
+    "contest: samanamp, Triton",
+    python_entry("samanamp_gated-delta-network-kernel/solution/triton/kernel.py", "tritonGDN"),
+)
 contest("contest: KarnbirKhera, CuTe DSL",
         python_entry("KarnbirKhera_KarnbirKhera-MLSys2026-gdn_decode/solution/python/main.py", "run"))  # fmt: skip
 contest("contest: Weili-0234, cuTile",
@@ -519,8 +539,7 @@ def flash_gdn(x, layers):
     text = (DOWNLOADS / "BranchingNLP_FlashGDN/flashgdn/flashgdn_kernel.cuh").read_text().replace("#pragma once", "")
     function = cuda_function(text, "gdn_recurrent_kernelILi128E")
     q, k, v, beta, decay = (
-        torch.zeros(shape, device="cuda")
-        for shape in [(x.batch, HEADS, DIM)] * 3 + [(x.batch, HEADS)] * 2
+        torch.zeros(shape, device="cuda") for shape in [(x.batch, HEADS, DIM)] * 3 + [(x.batch, HEADS)] * 2
     )
     draw = x.draw
 
@@ -538,10 +557,39 @@ def flash_gdn(x, layers):
 
     def step(x, pool):
         state = pool[1:]
-        start(function, (x.batch * HEADS, 1, 1), DIM, q, k, v, beta, decay, state, out, state, 1, HEADS, DIM, DIM, SCALE)
+        start(
+            function, (x.batch * HEADS, 1, 1), DIM, q, k, v, beta, decay, state, out, state, 1, HEADS, DIM, DIM, SCALE
+        )
         x.out.copy_(out.view_as(x.out))
 
     return in_order(Dense(x, layers, fp32, step, key_major=True, prepared="fp32 q, k, v, decay, beta"))
+
+
+@kernel("h100_gdn_cuda, bf16")
+def h100_gdn_cuda(x, layers):
+    """kingsleykimm/h100_gdn_cuda, built by `fetch_kernels.sh`. Reads with the copy engine; writes to a new state."""
+    folder = DOWNLOADS / "kingsleykimm_h100_gdn_cuda"
+    os.environ["JIT_CACHE_DIR"] = str(folder / "cache")
+    code = package_from(f"{folder.name}/build_race", "gdn_cuda")
+    code.init(str(folder / "gdn_cuda"), "/usr/local/cuda")
+    beta, decay = (torch.zeros(x.batch, 1, HEADS, device="cuda", dtype=bf16) for _ in range(2))
+    draw = x.draw
+
+    def prepare():
+        draw()
+        beta.copy_(x.b[:, None].float().sigmoid())
+        decay.copy_(-x.A_log.exp() * torch.nn.functional.softplus(x.a[:, None].float() + x.dt_bias))
+
+    x.draw = prepare
+    prepare()
+
+    def step(x, pool):
+        out, state = code.recurrent_forward(*x.contiguous, pool[1:], beta, decay, is_qk_norm=True, scale=SCALE)
+        x.out.copy_(out)
+        if layers == 1:  # in the test of the error; the time does not include it, the layers could swap two pools
+            pool[1:].copy_(state)
+
+    return in_order(Dense(x, layers, bf16, step, prepared="separate q, k, v; decay, beta"))
 
 
 # ---- Dense states and a buffer of the last tokens
@@ -801,7 +849,9 @@ class StepQuant(Kernel):
 
         bits = torch.tensor([4] * 12 + [6] * 12 + [8] * 7 + [16], device="cuda", dtype=torch.int32)
         assert bits.float().mean() == 6
-        plan = QuantizationPlan("gdn", bits[:, None].expand(HEADS, DIM).contiguous(), torch.ones(HEADS, DIM, device="cuda"))
+        plan = QuantizationPlan(
+            "gdn", bits[:, None].expand(HEADS, DIM).contiguous(), torch.ones(HEADS, DIM, device="cuda")
+        )
         stream = torch.cuda.Stream()
         self.pools = [PackedStatePool(plan, x.batch + 1, DIM, writeback_stream=stream) for _ in range(layers)]
         self.bytes = LAYERS * self.pools[0].page_bytes

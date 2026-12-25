@@ -19,10 +19,10 @@ import os
 import time
 from pathlib import Path
 
-import lowrank_qwen
 import torch
 from race_kernels import DIM, HEADS, LAYERS, REGISTRY, Inputs, Reference
 
+import lowrank_qwen
 from lowrank_qwen.sglang_adaptive import cuda
 
 TOKENS = 96
