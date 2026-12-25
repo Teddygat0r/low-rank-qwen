@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from lowrank_qwen import calibrate, uneven
-from lowrank_qwen.calibrate import check_model, own_texts, summary
+from lowrank_qwen.calibrate import average, check_model, own_texts, summary
 
 
 class Letters:
@@ -61,3 +61,16 @@ def test_summary(tmp_path):
     torch.save({"costs": {"output": cost}}, tmp_path / "costs.pt")
     text = summary(tmp_path / "costs.pt")
     assert "rank 16 everywhere" in text and "at average 12" in text
+
+
+def test_one_absurd_text_does_not_choose_the_ranks():
+    torch.manual_seed(0)
+    results = []
+    for _ in range(12):
+        output = torch.rand(2, 32, 129, dtype=torch.double).sort(dim=-1, descending=True).values
+        output[0] *= 100  # the states of the first layer matter most
+        results.append({"energy": output, "readout": output, "size": output[..., 0], "output": output, "count": 1})
+    results[3]["output"] = results[3]["output"].clone()
+    results[3]["output"][1] *= 1e6
+    columns = uneven.allocate(average(results)["output"], 16).view(2, 32)
+    assert columns[0].sum() > columns[1].sum()
