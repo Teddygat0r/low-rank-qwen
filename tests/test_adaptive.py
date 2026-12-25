@@ -1,6 +1,6 @@
 import pytest
 import torch
-from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm, torch_recurrent_gated_delta_rule
+from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
 
 from lowrank_qwen import adaptive, uneven
 from lowrank_qwen.adaptive import AdaptiveState
@@ -10,6 +10,7 @@ from lowrank_qwen.hf_reference import (
     set_adaptive_state,
     set_periodic_truncation,
     set_state_basis,
+    torch_recurrent_gated_delta_rule,
 )
 
 HEADS, KEY_DIM, VALUE_DIM = 3, 16, 12
@@ -412,7 +413,7 @@ def test_decoding_from_a_compressed_cache(tiny_model, tokens, dense_logits, rest
             step = tiny_model(tokens[:, position : position + 1], past_key_values=cache, use_cache=True)
             cache = step.past_key_values
             steps.append(step.logits)
-    [(left, right)] = cache.recurrent_states[0]
+    [(left, right)] = cache.layers[0].recurrent_states[0]
     assert left.shape == (3, 4, 24, 16) and right.shape == (3, 4, 16, 16)
     assert torch.allclose(torch.cat(steps, dim=1), dense_logits, atol=5e-4)
 
@@ -438,7 +439,7 @@ def test_uneven_ranks(tiny_model, tokens, dense_logits, restore_dense, tmp_path,
             cache = step.past_key_values
             steps.append(step.logits)
         assert torch.allclose(torch.cat(steps, dim=1), dense_logits, atol=5e-4)
-        (left, right), (dense,) = cache.recurrent_states[0]
+        (left, right), (dense,) = cache.layers[0].recurrent_states[0]
         assert left.shape[1] == dense.shape[1] == heads // 2 and right.shape[-1] == 16
         assert dense.shape[-2:] == (left.shape[-2], right.shape[-2])
 

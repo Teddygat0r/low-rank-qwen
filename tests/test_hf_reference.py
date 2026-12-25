@@ -1,12 +1,15 @@
 import pytest
 import torch
-from transformers.models.qwen3_5.modeling_qwen3_5 import (
-    l2norm,
+from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
+
+from lowrank_qwen.hf_reference import (
+    StatsRecorder,
+    linear_attention_layers,
+    set_state_basis,
+    to_state_space,
     torch_chunk_gated_delta_rule,
     torch_recurrent_gated_delta_rule,
 )
-
-from lowrank_qwen.hf_reference import StatsRecorder, linear_attention_layers, set_state_basis, to_state_space
 from lowrank_qwen.subspace import allocate_ranks, build_basis
 
 
@@ -104,7 +107,7 @@ def test_cached_decoding_matches_a_full_forward_pass_under_a_basis(tiny_model, t
                 step = tiny_model(tokens[:, position : position + 1], past_key_values=cache, use_cache=True)
                 cache = step.past_key_values
                 steps.append(step.logits)
-        assert cache.recurrent_states[0].shape == (3, 4, 4, 24)
+        assert cache.layers[0].recurrent_states[0].shape == (3, 4, 4, 24)
         assert torch.allclose(torch.cat(steps, dim=1), expected, atol=1e-4)
     finally:
         set_state_basis(tiny_model, None)
@@ -137,7 +140,8 @@ def test_recorded_state_moment_matches_the_states_the_model_caches(tiny_model):
     with StatsRecorder(tiny_model, stride=64) as recorder, torch.no_grad():
         tiny_model(tokens)
     with torch.no_grad():
-        states = tiny_model(tokens, use_cache=True).past_key_values.recurrent_states
+        layers = tiny_model(tokens, use_cache=True).past_key_values.layers
     for position, layer_id in enumerate(recorder.stats().layer_ids):
-        expected = (states[layer_id] @ states[layer_id].transpose(-1, -2)).mean(0)
+        state = layers[layer_id].recurrent_states[0]
+        expected = (state @ state.transpose(-1, -2)).mean(0)
         assert torch.allclose(recorder.stats().state_moment[position].float(), expected, rtol=1e-3, atol=1e-6)

@@ -9,7 +9,8 @@ export PATH="$PWD/${VENV:-.venv}/bin:$PATH"  # SGLang compiles a few kernels at 
 
 # start_server CONFIG: serve $MODEL (default Qwen3.5-4B) with SGLang on this job's GPU and wait
 # until it answers. CONFIG is `dense` (stock SGLang; `dense-bf16` with states
-# in bfloat16 instead of float32), `adaptive-r<rank>-<rule>[-bf16]` (per-request
+# in bfloat16 instead of float32; `dense-replay[-bf16]` with SGLang's ReplaySSM, which writes the
+# states back only every few tokens), `adaptive-r<rank>-<rule>[-bf16]` (per-request
 # low-rank factors; `adaptive-u16-rebasis[-bf16]` with uneven ranks that average 16), a published method (`record-spectra` only records dense states; see
 # sglang_baselines/plugin.py), or the name of a basis in artifacts/bases/ (one fixed basis).
 # Extra server flags go in $SGLANG_ARGS. Sets $PORT and stops the server when the job script exits. Fails if a
@@ -19,13 +20,17 @@ start_server() {
     case "$config" in
     dense) ;;
     dense-bf16) SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16" ;;
+    dense-replay) SGLANG_ARGS="${SGLANG_ARGS:-} --enable-linear-replayssm" ;;
+    dense-replay-bf16) SGLANG_ARGS="${SGLANG_ARGS:-} --enable-linear-replayssm --mamba-ssm-dtype bfloat16" ;;
     adaptive-*)
         export SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_adaptive
         export LOWRANK_QWEN_ADAPTIVE="$config"
         # Read for uneven ranks (adaptive-u...); written by scripts/calibrate_ranks.py.
         export LOWRANK_QWEN_RANKS="$PWD/artifacts/ranks/$(basename "${MODEL:-Qwen3.5-4B}").pt"
+        # SGLang picks its kernels by the number format of the states and checks that it is the one in use.
+        if [[ "$config" == *-bf16 ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16"; fi
         # The svd rule calls a solver, which cannot be recorded into a CUDA graph.
-        if [[ "$config" == *-svd ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --disable-cuda-graph"; fi
+        if [[ "$config" == *-svd ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --disable-decode-cuda-graph --disable-prefill-cuda-graph"; fi
         ;;
     record-spectra | sinkstate | fastrebase | leapquant)
         export SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_baselines
@@ -44,7 +49,7 @@ start_server() {
     PORT=$((20000 + SLURM_JOB_ID % 10000))
     local log="$TMPDIR/sglang-$SLURM_JOB_ID.log"
     python -m sglang.launch_server --model-path "${MODEL:=Qwen/Qwen3.5-4B}" --host 127.0.0.1 --port "$PORT" \
-        --disable-radix-cache --max-running-requests 256 --cuda-graph-max-bs 256 --mem-fraction-static "${MEM_FRACTION:-0.5}" \
+        --disable-radix-cache --max-running-requests 256 --cuda-graph-max-bs-decode 256 --mem-fraction-static "${MEM_FRACTION:-0.5}" \
         ${SGLANG_ARGS:-} \
         > >(tee "$log") 2>&1 &
     local server=$!

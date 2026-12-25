@@ -26,12 +26,12 @@ import logging
 import os
 
 import torch
-from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
-from sglang.srt.layers.attention.fla.chunk import chunk_gated_delta_rule
-from sglang.srt.layers.attention.fla.fused_sigmoid_gating_recurrent import (
+from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
     fused_sigmoid_gating_delta_rule_update,
 )
-from sglang.srt.layers.attention.linear import gdn_backend
+from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
+from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 
 from lowrank_qwen.subspace import Basis
@@ -132,13 +132,15 @@ class SubspaceGDNKernel(TritonGDNKernel):
         raise NotImplementedError("speculative decoding is not supported with a state basis")
 
 
-class SubspaceGDNKernelDispatcher(gdn_backend.GDNKernelDispatcher):
-    """Routes prefill and decode through `SubspaceGDNKernel`."""
+def _with_subspace_kernel(init):
+    """Route prompts and decoding through `SubspaceGDNKernel`."""
 
-    def __init__(self, decode_backend, prefill_backend):
-        super().__init__(decode_backend, prefill_backend)
-        self.decode_kernel = self.extend_kernel = self.verify_kernel = SubspaceGDNKernel()
-        self.supports_packed_decode = False
+    @functools.wraps(init)
+    def wrapped(self, model_runner):
+        init(self, model_runner)
+        kernels, kernel = self.kernel_dispatcher, SubspaceGDNKernel()
+        kernels.decode_kernel = kernels.extend_kernel = kernels.verify_kernel = kernels.tree_verify_kernel = kernel
+        kernels.supports_packed_decode = False
         # SGLang only warns when an external model package fails to import and then serves
         # the stock model, so the launch script looks for this line before benchmarking.
         logger.info(
@@ -149,6 +151,8 @@ class SubspaceGDNKernelDispatcher(gdn_backend.GDNKernelDispatcher):
             BASIS.width,
             BASIS.renormalize,
         )
+
+    return wrapped
 
 
 def _with_layer_basis(forward):
@@ -178,7 +182,9 @@ def _compact_cache_params(config: Qwen3_5TextConfig):
     return dataclasses.replace(params, shape=compact)
 
 
-gdn_backend.GDNKernelDispatcher = SubspaceGDNKernelDispatcher
-gdn_backend.GDNAttnBackend.forward_decode = _with_layer_basis(gdn_backend.GDNAttnBackend.forward_decode)
-gdn_backend.GDNAttnBackend.forward_extend = _with_layer_basis(gdn_backend.GDNAttnBackend.forward_extend)
+GDNAttnBackend.__init__ = _with_subspace_kernel(GDNAttnBackend.__init__)
+GDNAttnBackend.forward_decode = _with_layer_basis(GDNAttnBackend.forward_decode)
+GDNAttnBackend.forward_extend = _with_layer_basis(GDNAttnBackend.forward_extend)
+# `forward_extend` sets the basis for every layer, which SGLang's CUDA graphs for prompts would skip.
+GDNAttnBackend._prefill_graph_extend_supported = lambda self: False
 Qwen3_5TextConfig.mamba2_cache_params = property(_compact_cache_params)

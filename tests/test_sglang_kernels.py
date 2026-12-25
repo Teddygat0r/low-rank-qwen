@@ -42,13 +42,13 @@ def test_prefill_and_decode_match_the_reference_on_compact_states(kernel, renorm
     from lowrank_qwen.sglang_ext import gdn_subspace
 
     monkeypatch.setattr(gdn_subspace.BASIS, "renormalize", renormalize)
-    from sglang.srt.layers.attention.fla.fused_gdn_gating import fused_gdn_gating
-    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
+
+    from lowrank_qwen.hf_reference import (
+        to_state_space,
         torch_chunk_gated_delta_rule,
         torch_recurrent_gated_delta_rule,
     )
-
-    from lowrank_qwen.hf_reference import to_state_space
 
     generator = torch.Generator().manual_seed(1)
     tokens = sum(LENGTHS) + len(LENGTHS)  # prefill tokens plus one decoded token per request

@@ -102,15 +102,33 @@ Fixed basis (the SPARE reproduction):
 ## Setup
 
 ```bash
-uv sync                 # Python 3.12, SGLang 0.5.10.post1, torch 2.9.1 (CUDA 12.8), transformers 5.3.0
+uv sync                 # Python 3.12, SGLang 1.0.1, torch 2.15.0 (CUDA 13.4), transformers 5.19.0
 uv run pytest           # on a GPU this also checks the SGLang kernels against the reference
 ```
 
-The versions were chosen for the node's old NVIDIA driver (570.x, CUDA 12.8). Since 24 December 2026 it
-has driver 620.70 (CUDA 13.5), which runs them unchanged. We stay on them so that all numbers remain
-comparable; newer SGLang releases bring other kernels. The speeds below are from the old driver: on the new one
-dense and uneven ranks are both 2 to 7% faster, and their ratios move by 0.03x at most. The batch scripts in `slurm/` assume the coriander cluster
-(log directory, shared Hugging Face cache) and source `slurm/env.sh`.
+This needs an NVIDIA driver for CUDA 13; the node has 620.70 since 24 December 2026. **All results below, except
+those in "SGLang 1.0", were measured with the versions before that** (SGLang 0.5.10.post1, torch 2.9.1 for CUDA 12.8,
+transformers 5.3.0, driver 570.x), which are pinned up to commit `1613891`. The batch scripts in `slurm/` assume the
+coriander cluster (log directory, shared Hugging Face cache) and source `slurm/env.sh`.
+
+### SGLang 1.0
+
+SGLang 1.0 can buffer the state updates and write the dense states only every few tokens
+(`--enable-linear-replayssm`, 16 tokens unless set). That loses nothing and makes it the baseline to beat. Decode
+speed of Qwen3.5-4B on one H200, tokens per second, one run each:
+
+| | state per request | batch 32 | batch 128 | batch 256 | GSM8K |
+|---|---:|---:|---:|---:|---:|
+| dense | 48 MiB | 7173 | 15749 | 18997 | |
+| dense, bf16 | 24 MiB | 7913 | 19400 | 24297 | |
+| dense, buffered | 48 MiB + buffer | 6818 | 17307 | 21769 | |
+| dense, bf16, buffered | 24 MiB + buffer | 7209 | 19241 | 25319 | |
+| uneven, average 16, `rebasis`, bf16 | 6 MiB | 7100 | 20516 | 28116 | 92.8% |
+| uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 7253 | 21142 | 29087 | 92.5% |
+
+- At batch 256 uneven ranks are 1.48x and 1.53x as fast as dense, as before, and 1.11x and 1.15x as fast as the
+  best dense setup. **At batch 32 plain dense bf16 is the fastest.**
+- LeapQuant's environment (`scripts/setup_leapquant.sh`) still belongs to SGLang 0.5.10 and was not ported.
 
 ## How to run
 
