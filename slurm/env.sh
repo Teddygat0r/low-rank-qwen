@@ -27,6 +27,8 @@ start_server() {
         export LOWRANK_QWEN_ADAPTIVE="$config"
         # Read for uneven ranks (adaptive-u...); written by scripts/calibrate_ranks.py.
         export LOWRANK_QWEN_RANKS="$PWD/artifacts/ranks/$(basename "${MODEL:-Qwen3.5-4B}").pt"
+        # The package ships them for the 4B and the 9B.
+        if [ ! -f "$LOWRANK_QWEN_RANKS" ]; then LOWRANK_QWEN_RANKS="$PWD/src/lowrank_qwen/ranks/${LOWRANK_QWEN_RANKS##*/}"; fi
         # SGLang picks its kernels by the number format of the states and checks that it is the one in use.
         if [[ "$config" == *-bf16* ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16"; fi
         # The svd rule calls a solver, which cannot be recorded into a CUDA graph.
