@@ -246,10 +246,7 @@ The first six rows decode one token per step.
   no state format changes that. Over dense bf16 at 128 requests: 1.20x, 1.11x and 1.03x with 128, 4k and 16k prompt tokens;
   at 32 requests 1.07x, 1.06x, 1.04x and, with 64k, 1.00x.
 - **With 1 or 8 requests ours is 2 to 6% slower** than dense bf16 with SGLang's FlashInfer kernel (level at 8 x 64k).
-- **Guessing ahead is far better up to 32 requests** and still 5% ahead of ours at 128. The model has a small extra head that
-  guesses the next tokens, and the server then checks several at once ("speculative decoding"). These answers are easy
-  to guess (3.2 to 3.7 new tokens per check, of 4 possible); other text probably gains less. Our plug-in does not
-  support it. Not measured with long prompts.
+- **Guessing ahead beats every row, ours too, except with 256 or more requests and short prompts**; see below.
 - **With 16k tokens or more, change the attention kernel** (`--decode-attention-backend flashinfer`): 1.13x to 1.15x
   for dense and ours at 128 x 16k and 32 x 64k. Dense with FlashInfer's state kernel against ours: 4125 and 4240 (32 x
   16k), 5973 and 6225 (128 x 16k), 1108 and 1102 (8 x 64k), 1653 and 1668 (32 x 64k). With one request it is 1 to 2%
@@ -261,16 +258,48 @@ The first six rows decode one token per step.
 
 **What to compare with from now on:** `dense-flashinfer-bf16` everywhere (the other exact setups are at most 4%
 faster anywhere), with the FlashInfer attention kernel on both sides from 16k prompt tokens on; LeapQuant from 128
-requests on; and guessing ahead for claims about 128 requests or fewer.
+requests on; and guessing ahead for every claim except 256 or more requests with short prompts.
 
 ```bash
 scripts/setup_engines.sh                                             # once, for the vLLM rows
 scripts/experiments.sh speed                                         # the table, about 10 minutes per row
 scripts/experiments.sh speed adaptive-u16-rebasis-bf16-w8            # one row
 ATTENTION=flashinfer scripts/experiments.sh speed dense-flashinfer-bf16 adaptive-u16-rebasis-bf16-w8
-GRID=1 MAX_BATCH=256 MEM_FRACTION=0.6 GSM8K=200 LABEL=dense-bf16+mtp SGLANG_ARGS="--speculative-algorithm NEXTN \
-    --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4" sbatch -p background \
-    --time=00:08:00 slurm/throughput.sbatch dense-bf16 --repeats 2 --batch-sizes 1 8 32 128 256 --contexts 128
+```
+
+#### Guessing ahead
+
+The model has a small extra head that guesses the next tokens; the server then checks several at once ("speculative
+decoding", `dense-mtp3-bf16` for 3 guesses). How often the guesses are right depends on the text, so this table times
+1024 tokens of reasoning about AIME problems, which no answer finishes earlier. Tokens per second; values in brackets
+are from the table above (256 tokens timed, which favours them by up to 5% at 4k, 2% at 16k and 1% at 64k):
+
+| prompt tokens | 128 | 128 | 128 | 128 | 128 | 4k | 4k | 4k | 4k | 4k | 16k | 16k | 16k | 16k | 64k | 64k | 64k |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **requests at once** | **1** | **8** | **32** | **128** | **256** | **1** | **8** | **32** | **128** | **256** | **1** | **8** | **32** | **128** | **1** | **8** | **32** |
+| SGLang, bf16 | 325 | 2404 | 7870 | 18598 | 23102 | (316) | (2216) | 6370 | 11501 | (13428) | (306) | (1834) | (3889) | (5245) | (273) | (1053) | (1459) |
+| ours, average 16, bf16, `-w8` | 310 | 2341 | 8319 | 21921 | **28143** | (307) | (2190) | 6657 | 12596 | (14924) | (296) | (1818) | (4043) | (5413) | (265) | (1060) | (1464) |
+| SGLang, bf16, 3 guesses | **750** | **5069** | **13777** | **23450** | 24784 | **750** | **4672** | **11584** | **17694** | **18470** | **726** | **3998** | **7883** | **10169** | **662** | **2436** | **3420** |
+
+- **Ours only wins with 256 requests and short prompts** (1.14x; 512 not run). Guessing ahead is 1.07x as fast as ours at 128 x
+  128, 1.24x at 256 x 4k, and 1.9x to 2.5x with 16k and 64k prompt tokens, because one pass over the prompt serves
+  several tokens.
+- The attention kernel narrows this a little: against ours with FlashInfer attention it is 1.63x at 128 x 16k and
+  2.05x at 32 x 64k. Guessing ahead was only run with the default attention kernel.
+- **The gain is not an effect of answers that go on after their end.** A check yields 3.5 tokens of at most 4 on these
+  texts and 3.6 on the GSM8K text of the table above, where 0.6% of the tokens or fewer came after the end. On
+  programming problems (LiveCodeBench, 128 x 4k) it yields 3.2, and 16615 instead of 17694 tokens per second.
+- 1 or 2 guesses are slower than 3 with many requests too: 20457, 22675 and 23450 at 128, 22205, 24551 and 24784 at
+  256. More than 3 was not tried.
+- Ours and dense are 1 to 10% slower here than above from 32 requests on, both by about the same time per step. That is the
+  attention over the longer answers.
+- Our plug-in does not support guessing ahead.
+
+```bash
+export GRID=1 MAX_BATCH=256 MEM_FRACTION=0.65 GSM8K=200
+sbatch -p background --time=00:15:00 slurm/throughput.sbatch dense-mtp3-bf16 --text aime --window 1024 --repeats 1 \
+    --batch-sizes 1 8 32 128 256 --contexts 128 4096 16384 65536 --cache-tokens 2300000
+python scripts/speed_table.py results/speed --text aime --window 1024
 ```
 
 ## How to run
