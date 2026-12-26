@@ -172,6 +172,9 @@ def report(args) -> None:
             cells = []
             for low, high in [*zip(EDGES, EDGES[1:]), (0, EDGES[-1])]:
                 parts = [value(a)[low:high] for a in answers if len(a["log"]) > low]
+                if not parts:
+                    cells.append(" " * 16)
+                    continue
                 sums, sizes = np.array([p.sum() for p in parts]), np.array([*map(len, parts)])
                 total = sizes.sum()
                 mean = sums.sum() / total
