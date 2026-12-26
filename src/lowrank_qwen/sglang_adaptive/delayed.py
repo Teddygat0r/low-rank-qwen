@@ -155,7 +155,7 @@ def _append_kernel(
         p_totals = totals + (slot * HEADS + i_head) * PERIOD
         # Only rows of earlier tokens may be read, by a mask: another program of the same state may have
         # stored this token already.
-        filled, o_t = tl.load(position), tl.arange(0, PERIOD)
+        filled, o_t = tl.load(position), tl.arange(0, 16 if PERIOD == 12 else PERIOD)
         total = tl.load(p_totals + o_t, mask=o_t < filled, other=0.0)
         before = tl.minimum(tl.min(total, axis=0), 0.0)  # totals only fall
 
@@ -560,9 +560,9 @@ class DelayedStore(StateStore):
         super().__init__(pool, key_heads)
         assert rule in ("rebasis", "fastrebase"), rule
         self.rule, self.int8 = rule, int8
-        assert not int8 or (pool.dtype == torch.bfloat16 and rule == "rebasis" and period <= 8)
+        assert not int8 or (pool.dtype == torch.bfloat16 and rule == "rebasis" and period <= 12)
         assert value_dim * key_dim == uneven.DENSE * (value_dim + key_dim) and value_dim == key_dim
-        assert period in (4, 8, 16), period
+        assert period in (4, 8, 12, 16), period
         self.value_dim, self.key_dim, self.columns, self.period = value_dim, key_dim, columns.cpu(), period
         (layers, slots), heads, device = pool.shape[:2], columns.shape[1], pool.device
         self.heads, self.row = heads, INT8_ROW if int8 else value_dim + key_dim
@@ -669,7 +669,7 @@ class DelayedStore(StateStore):
         programs = len(table[0]) * len(slots)
         if size == uneven.DENSE:
             programs *= self.value_dim // DENSE_ROWS
-            rows = max(self.period, 8)  # the least that Triton multiplies
+            rows = 1 << (max(self.period, 8) - 1).bit_length()  # 8 is the least that Triton multiplies
             _fold_dense_kernel[(programs,)](*inputs, **sizes, N=rows, ROWS=DENSE_ROWS, num_warps=1)
         else:
             rebase = self.rule == "fastrebase"

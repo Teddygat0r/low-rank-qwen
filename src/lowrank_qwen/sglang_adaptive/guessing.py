@@ -7,7 +7,8 @@ agrees with. So a check has to give the output of `tokens` tokens per request, a
 * Every slot has its own fill level `filled`. Only the rows below it count. `accept` moves it on by the accepted tokens;
   the rows of wrong guesses stay above it, are never read, and the next check overwrites them.
 * `before_check` writes all buffers of the batch back when one of them might not have room for another check. With
-  4 tokens per check and 8 rows that is every second check.
+  4 tokens per check and 8 rows that is every second check, after about 6 accepted tokens. Every write-back costs
+  accuracy, so this is worse than 8 tokens without guessing. 12 rows (`-w12`) give every third check, about 9 tokens.
 
 How many tokens were accepted is only known on the GPU, and waiting for it would cost time. So `before_check` counts on
 the CPU the most rows that each request can have, and a request it does not know may have a full buffer. If a buffer had
@@ -110,7 +111,7 @@ def _check_kernel(
 
         # Rows from `filled` on are no tokens yet, whatever they hold: wrong guesses, or what another program of this
         # state has just stored.
-        p_totals, o_n = totals + (slot * HEADS + i_head) * PERIOD, tl.arange(0, PERIOD)
+        p_totals, o_n = totals + (slot * HEADS + i_head) * PERIOD, tl.arange(0, 16 if PERIOD == 12 else PERIOD)
         total = tl.load(p_totals + o_n, mask=o_n < filled, other=0.0)
         before = tl.minimum(tl.min(total, axis=0), 0.0)  # totals only fall
 

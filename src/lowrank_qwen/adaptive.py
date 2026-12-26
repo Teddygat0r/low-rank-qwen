@@ -60,6 +60,7 @@ class AdaptiveState:
     `adaptive-u16-rebasis-int8-w8` keeps states and buffer in int8, with a scale per 32 numbers, except for
     the strongest direction of each state (`sglang_adaptive/delayed.py`).
     `adaptive-u12-rebasis-int8-w8-r16` may also give a state rank 16, which without `-r16` only other periods do.
+    `-w12` is meant for guessing (`sglang_adaptive/guessing.py`): three checks of 4 tokens, about 9 of them right.
     """
 
     rank: int
@@ -78,12 +79,12 @@ class AdaptiveState:
             raise ValueError("nothing repairs the basis of the svd rule, which bfloat16 rounding would wear out")
         if self.uneven and self.rule not in ("rebasis", "fastrebase"):
             raise ValueError("uneven ranks are only built for the rebasis and fastrebase rules")
-        if self.period not in (1, 4, 8, 16) or (self.period > 1 and self.rule not in ("rebasis", "fastrebase")):
-            raise ValueError("states can be cut back every 4, 8 or 16 tokens, by the rebasis or fastrebase rule")
-        if self.dtype == torch.int8 and not (self.uneven and self.rule == "rebasis" and self.period in (4, 8)):
-            raise ValueError("int8 is only built for uneven ranks and the rebasis rule, cut back every 4 or 8 tokens")
-        if self.rank_16 and not (self.uneven and self.period in (4, 8)):
-            raise ValueError("-r16 is for uneven ranks cut back every 4 or 8 tokens; the others have rank 16 anyway")
+        if self.period not in (1, 4, 8, 12, 16) or (self.period > 1 and self.rule not in ("rebasis", "fastrebase")):
+            raise ValueError("states can be cut back every 4, 8, 12 or 16 tokens, by the rebasis or fastrebase rule")
+        if self.dtype == torch.int8 and not (self.uneven and self.rule == "rebasis" and self.period in (4, 8, 12)):
+            raise ValueError("int8 is only built for uneven ranks and the rebasis rule, cut back every 4 to 12 tokens")
+        if self.rank_16 and not (self.uneven and self.period in (4, 8, 12)):
+            raise ValueError("-r16 is for uneven ranks cut back every 4 to 12 tokens; the others have rank 16 anyway")
 
     @classmethod
     def parse(cls, name: str) -> AdaptiveState | None:
