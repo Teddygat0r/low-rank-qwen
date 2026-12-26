@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build .venv-vllm and .venv-trtllm, the other engines that slurm/env.sh can serve (configurations vllm* and trtllm*).
 # Each gets an environment of its own: they pin different versions of torch, transformers and FlashInfer than SGLang.
-# scripts/engines/ lists every package of the environments the README's numbers come from.
+# scripts/engines/ lists every package of the environments the numbers in docs/results.md come from.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 uv venv --python 3.12 .venv-vllm

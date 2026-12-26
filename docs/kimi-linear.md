@@ -52,7 +52,7 @@ Dense server, SGLang 1.0.1 (jobs 25604 and 25662). By default states are in floa
 
 Two thirds of a step is the mixture of experts (20.5 ms at 256 requests). **So even free states would make the server only 1.26x
 faster than the default at 256 requests, and 1.14x faster than bf16.** In Qwen3.5-4B the states are about half of a step at 256
-requests (6.9 ms of an estimated 13.4 ms in float32, from the tables in the README). SGLang also warns that it has no tuned settings
+requests (6.9 ms of an estimated 13.4 ms in float32, from the tables in [results.md](results.md)). SGLang also warns that it has no tuned settings
 for this model's experts; faster experts would raise the share of the states.
 
 The estimate for our format before it was built, average rank 16 in bf16, written back every 8 tokens:

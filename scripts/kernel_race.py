@@ -1,6 +1,5 @@
 """Time published decode kernels of Gated DeltaNet and ours in isolation, and measure their error. (needs one GPU)
 
-    source slurm/local.sh
     LOWRANK_QWEN_CUDA=decode,fold sbatch -p background --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --only "ours, average 16"
     KERNELS=... VENV=.venv-vllm sbatch -p background --time=00:05:00 slurm/python.sbatch scripts/kernel_race.py --environment vllm
     python scripts/kernel_race.py --table results/kernels/*.jsonl

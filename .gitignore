@@ -2,6 +2,6 @@
 __pycache__/
 *.egg-info/
 .pytest_cache/
-# Calibration statistics, basis files and raw benchmark outputs are large; the README has the tables.
+# Calibration statistics, basis files and raw benchmark outputs are large; docs/results.md has the tables.
 artifacts/
 results/

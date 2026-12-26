@@ -1,7 +1,7 @@
 # Published kernels for Gated DeltaNet states
 
 Kernels for one decode step of a Gated DeltaNet layer (or a close relative) that were public on 2026-12-25, with links.
-The comparison itself is in the [README](../README.md#the-published-kernels-one-by-one). Kernels that make several tokens
+The comparison itself is in [results.md](results.md#the-published-kernels-one-by-one). Kernels that make several tokens
 per step (speculative decoding) are out of scope; the last section only names them.
 
 - **Format**: how a state is stored, and MiB per request for the 24 layers of Qwen3.5-4B.
@@ -153,7 +153,7 @@ directions per head (only rounding is left) and for fully random ones (which no 
 | **DeltaLog**, [arXiv 2608.15533](https://arxiv.org/abs/2608.15533), the closest to our design among the exact ones | fp32 states, bf16 keys and fp32 updates in a buffer | every 8 (KDA: 4) | **H200: 1.34x to 1.60x over FLA** and 1.26x to 1.42x over vLLM's dense kernel at batch 64 to 512; server 1.08x to 1.20x |
 | DAMP, [arXiv 2608.27513](https://arxiv.org/abs/2608.27513) | 9.9 bits on average | – | up to 2.59x for the kernel |
 | Shared value basis, [arXiv 2612.02307](https://arxiv.org/abs/2612.02307) | 9.5x smaller | – | – |
-| ReBasis, SinkState, FastRebase | low rank | – | see [the README](../README.md#compared-with-sinkstate-fastrebase-and-leapquant), with our rebuilds |
+| ReBasis, SinkState, FastRebase | low rank | – | see [results.md](results.md#compared-with-sinkstate-fastrebase-and-leapquant), with our rebuilds |
 
 DeltaLog gains less over FLA than SGLang's and vLLM's buffered fp32 kernels do here at 256 requests (1.75x and 1.76x), and
 those work the same way. Ours gains 8.9x, but is not exact.
@@ -163,7 +163,7 @@ those work the same way. Ours gains 8.9x, but is not exact.
 - Inside engines, without a kernel to call alone: [llama.cpp](https://github.com/ggml-org/llama.cpp) (pull requests
   [#34787](https://github.com/ggml-org/llama.cpp/pull/34787), [#35124](https://github.com/ggml-org/llama.cpp/pull/35124),
   [#22587](https://github.com/ggml-org/llama.cpp/pull/22587)),
-  [Modular MAX](https://github.com/modular/modular/tree/main/max/kernels/src/state_space) (whole server measured in the README),
+  [Modular MAX](https://github.com/modular/modular/tree/main/max/kernels/src/state_space) (whole server measured in [results.md](results.md#other-engines-small-batches-and-long-prompts)),
   [tuan3w/qwen-warp](https://github.com/tuan3w/qwen-warp), [NInfer-X](https://github.com/markvizfofo/NInfer-X),
   [antelope](https://github.com/HaberstrohSystems/antelope), [flashinfer-gdn-rs](https://github.com/mixlayer/flashinfer-gdn-rs).
 - The same kernel as a row above: TensorRT-LLM 1.3.0 and LMDeploy
