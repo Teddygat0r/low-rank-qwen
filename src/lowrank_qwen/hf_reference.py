@@ -96,12 +96,21 @@ def _use_own_rules() -> None:
 _use_own_rules()
 
 
+def _settings(name: str) -> dict:
+    return PreTrainedConfig.get_config_dict(name)[0]
+
+
+def load_tokenizer(name: str = MODEL_NAME):
+    if _settings(name)["model_type"] == "qwen4_moe":
+        # Its own tokenizer is code in the model's folder; this one gives the same tokens for ordinary text.
+        name += "/tokenizer-compat"
+    return AutoTokenizer.from_pretrained(name)
+
+
 def load_model(name: str = MODEL_NAME, device: str = "cuda"):
     """Load the text-only model (the checkpoint's vision tower is not needed) and its tokenizer."""
-    settings = PreTrainedConfig.get_config_dict(name)[0]
+    settings = _settings(name)
     if settings["model_type"] == "qwen4_moe":
-        # Its own tokenizer is code in the model's folder; this one gives the same tokens for ordinary text.
-        tokenizer = AutoTokenizer.from_pretrained(f"{name}/tokenizer-compat")
         Qwen4ExpTextQSAIndexer.forward = choose_tokens
         config = qwen4_config(settings["text_config"])
         # 111 GB without the vision tower and the head that guesses ahead: one H200, but not next to a server.
@@ -109,13 +118,12 @@ def load_model(name: str = MODEL_NAME, device: str = "cuda"):
             name, config=config, dtype=torch.bfloat16, output_loading_info=True
         )
     else:
-        tokenizer = AutoTokenizer.from_pretrained(name)
         model, info = Qwen3_5ForCausalLM.from_pretrained(name, dtype=torch.bfloat16, output_loading_info=True)
     if info["missing_keys"]:
         raise RuntimeError(f"checkpoint is missing weights: {sorted(info['missing_keys'])[:5]}")
     model = model.to(device).eval()
     set_state_basis(model, None)
-    return model, tokenizer
+    return model, load_tokenizer(name)
 
 
 def qwen4_config(text_config: dict) -> Qwen4ExpTextConfig:
