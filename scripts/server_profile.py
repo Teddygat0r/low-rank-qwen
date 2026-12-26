@@ -2,6 +2,7 @@
 
     python scripts/server_profile.py --port 30000 --label dense-bf16
     python scripts/server_profile.py --port 30000 --label dense-mtp3-bf16 --text aime --points 32x128 128x128 32x16384
+    python scripts/server_profile.py --port 30000 --label dense-bf16 --prompts --points 256x128 32x4096
 
 For each point `REQUESTSxPROMPT` decodes that many requests at once and has the server record `--steps` steps in the
 middle (every kernel, also those inside CUDA graphs). Prints milliseconds per step by group and the longest kernels, and
@@ -9,6 +10,9 @@ saves both to `<out-dir>/server-profile/<label>[-<point>].json`. Recording slows
 half with few requests: compare kernels, not the time in which nothing runs. With speculative decoding a step is one
 check of the guesses: guessing, the target model's pass over all of them, and undoing the wrong ones. It is then also
 split into the target's pass and the rest.
+
+With `--prompts` it records how the server reads the prompts instead, all of them and nothing else (each request asks for
+one token). The numbers are then milliseconds for all prompts together.
 """
 
 import argparse
@@ -33,6 +37,8 @@ GROUPS = [  # the first match counts
     ),
     ("state: undo wrong guesses", r"^accept$|_recon_kernel|_fused_mamba_state_scatter|_fused_conv_window_scatter|spec_fold|compact_commit|exact_fold"),
     ("state: check guesses", r"fused_sigmoid_gating|^check$|spec_circular|_check_kernel"),
+    ("state: cut after a prompt", r"^first_cut$"),
+    ("state: read prompts", r"^chunk_|^recompute_w_u|delta_rule_dsl"),
     ("state: read and append", r"^decode$|_append|gated_delta|gdn|kda|step_kernel|rebasis|kstep|replayssm|uneven|_low_rank"),
     # In Qwen4's sparse attention (QSA) an indexer first scores all earlier tokens (`mqa`) and picks some (top-k). The
     # experts and the choice of guesses have top-k kernels of their own.
@@ -46,21 +52,29 @@ def group(name: str) -> str:
     return next((label for label, pattern in GROUPS if re.search(pattern, name, re.IGNORECASE)), "other")
 
 
+def ask(url: str, command: str, body: dict) -> None:
+    """Sends one of the commands that only an admin may send."""
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ['SGLANG_ADMIN_API_KEY']}"}
+    urllib.request.urlopen(urllib.request.Request(f"{url}/{command}", json.dumps(body).encode(), headers)).read()
+
+
 async def record(
     url: str, batch: list[list[int]], folder: str, steps: int, wait: float, new_tokens: int, cpu: bool
 ) -> list:
     """Records `steps` steps, `wait` seconds after sending the prompts. Returns the answers."""
     decoding = asyncio.create_task(decode(url, SGLang, batch, new_tokens))
     await asyncio.sleep(wait)
-    body = json.dumps({"output_dir": folder, "num_steps": steps, "activities": ["GPU", "CPU"][: 1 + cpu]}).encode()
-    request = urllib.request.Request(
-        f"{url}/start_profile",
-        body,
-        {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ['SGLANG_ADMIN_API_KEY']}"},
-    )
-    await asyncio.to_thread(lambda: urllib.request.urlopen(request).read())
+    what = {"output_dir": folder, "num_steps": steps, "activities": ["GPU", "CPU"][: 1 + cpu]}
+    await asyncio.to_thread(ask, url, "start_profile", what)
     assert not decoding.done(), "all requests were done before the recording was: raise --new-tokens"
     return (await decoding)[1]
+
+
+async def record_prompts(url: str, batch: list[list[int]], folder: str, cpu: bool) -> None:
+    """Records everything from sending the prompts to the last one's first token."""
+    await asyncio.to_thread(ask, url, "start_profile", {"output_dir": folder, "activities": ["GPU", "CPU"][: 1 + cpu]})
+    await decode(url, SGLang, batch, 1)
+    await asyncio.to_thread(ask, url, "stop_profile", {})
 
 
 def recorded_kernels(folder: str, keep: Path | None = None) -> list[dict]:
@@ -111,6 +125,7 @@ def main() -> None:
     parser.add_argument("--text", default="gsm8k", help="what the prompts are made of, see scripts/throughput.py")
     parser.add_argument("--steps", type=int, default=32, help="a multiple of every write-back period")
     parser.add_argument("--new-tokens", type=int, default=800)
+    parser.add_argument("--prompts", action="store_true", help="record reading the prompts, not generating")
     parser.add_argument("--cpu", action="store_true", help="record the CPU too and keep the trace; slower still")
     parser.add_argument("--out-dir", default="results")
     args = parser.parse_args()
@@ -123,15 +138,24 @@ def main() -> None:
         # All requests are decoding once the last one has its second group of tokens.
         wait = max(answer.events[1][0] for answer in answers) - started + 0.3
         with tempfile.TemporaryDirectory() as folder:
-            answers = asyncio.run(record(url, batch, folder, args.steps, wait, args.new_tokens, args.cpu))
+            if args.prompts:
+                asyncio.run(record_prompts(url, batch, folder, args.cpu))
+            else:
+                answers = asyncio.run(record(url, batch, folder, args.steps, wait, args.new_tokens, args.cpu))
             keep = Path(args.out_dir) / "server-profile" / f"{args.label}-{point}.trace.json.gz"
             events = recorded_kernels(folder, keep if args.cpu else None)
         name = args.label if len(args.points) == 1 else f"{args.label}-{point}"
-        tokens_per_check = text_statistics(answers, args.new_tokens)["tokens_per_check"]
-        report(name, events, args.steps, tokens_per_check, Path(args.out_dir) / "server-profile" / f"{name}.json")
+        path = Path(args.out_dir) / "server-profile" / f"{name}{'-prompts' if args.prompts else ''}.json"
+        if args.prompts:
+            report(name, events, 1, None, path, unit="for all prompts")
+        else:
+            tokens_per_check = text_statistics(answers, args.new_tokens)["tokens_per_check"]
+            report(name, events, args.steps, tokens_per_check, path)
 
 
-def report(label: str, events: list[dict], steps: int, tokens_per_check: float | None, path: Path) -> None:
+def report(
+    label: str, events: list[dict], steps: int, tokens_per_check: float | None, path: Path, unit: str = "per step"
+) -> None:
     kernels = collections.defaultdict(lambda: [0.0, 0])
     for e in events:
         kernels[e["name"]][0] += e["dur"] / 1e3 / steps
@@ -142,7 +166,7 @@ def report(label: str, events: list[dict], steps: int, tokens_per_check: float |
         groups[group(name)] += ms
     groups["GPU waits"] = span - sum(groups.values())
     target = target_pass(events) / steps
-    print(f"### {label}: {span:.2f} ms per step")
+    print(f"### {label}: {span:.2f} ms {unit}")
     if target:
         print(f"  target's pass {target:.2f} ms, guessing and the rest {span - target:.2f} ms")
         print(f"  {tokens_per_check:.2f} tokens per check")
@@ -152,7 +176,7 @@ def report(label: str, events: list[dict], steps: int, tokens_per_check: float |
     for name, (ms, count) in longest[:14]:
         print(f"    {ms:6.3f} ms {count:7.1f}x  [{group(name)}] {name[:110]}")
     idle = waits(events, steps)
-    print(f"  nothing runs for {sum(ms for ms, *_ in idle):.2f} ms per step, most of it between")
+    print(f"  nothing runs for {sum(ms for ms, *_ in idle):.2f} ms {unit}, most of it between")
     for ms, before, after in idle[:8]:
         print(f"    {ms:6.3f} ms  {before[:70]}  ->  {after[:70]}")
     path.parent.mkdir(parents=True, exist_ok=True)

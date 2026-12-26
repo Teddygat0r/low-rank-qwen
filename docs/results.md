@@ -468,7 +468,43 @@ The rows with `-r16` use our CUDA kernels, the row `-w8` still the Triton ones. 
   | 512 | 4B | 9046, 9038 | 36275, 36145 | **41257, 41040** | 80.2 s, 80.7 s | 1,900,584 / 8753 |
   | 256 | 9B | 6049 | 24517 | **10617** | 82.3 s | 1,697,409 / 7818 |
   | 512 | 9B | 6045 | 24807 | **28167** | 84.3 s | 1,690,811 / 7787 |
-- **Reading prompts is slower**: 31,400 prompt tokens per second at 256 x 128, 5% less than without rank 16.
+- **Reading prompts is as fast as in SGLang** since three changes in the plug-in. Seconds until all prompts are read, on the
+  4B, median of 3 to 5 runs, ours in int8 with `-w8-r16`, jobs 25955, 25960, 25964 and 25971:
+
+  | requests x prompt tokens | 1 x 128 | 32 x 128 | 256 x 128 | 512 x 128 | 32 x 4k | 32 x 16k |
+  |---|---:|---:|---:|---:|---:|---:|
+  | SGLang as shipped (float32) | 0.042 | 0.122 | 0.649 | | 1.80 | 7.83 |
+  | SGLang, bf16, FlashInfer kernel | 0.040 | 0.115 | 0.645 | | 1.91 | 8.38 |
+  | ours before | 0.062 | 0.176 | 0.926 | 1.79 | 2.19 | 9.33 |
+  | + states of new prompts are not read | 0.049 | 0.147 | 0.817 | | 2.03 | 8.81 |
+  | + compressing in one CUDA kernel | 0.044 | 0.123 | 0.668 | | 1.95 | 8.51 |
+  | **+ FlashInfer's kernel for prompts: ours now** | **0.037** | **0.109** | **0.605** | **1.12** | **1.81** | **7.84** |
+
+  - *Reading the stored states* before every step with prompts took 13 ms, nearly all on the CPU: a loop over the layers, and
+    small tables copied to the GPU, which waits until everything before is done. New prompts start from zero and need none of
+    it; for the others it takes 2 ms now.
+  - *Compressing* after every step took 6 ms for one prompt and 27 ms for 64, see
+    ["Compressing after a prompt"](#per-request-low-rank-state). These two were the whole distance to SGLang in bf16.
+  - *FlashInfer's kernel for prompts* is 6 to 7% faster than the Triton one with long prompts. SGLang chooses it by itself only
+    if the stored states are float32, so SGLang in bf16 does without it too. Ours are float32 while a prompt is read, so
+    `lowrank_qwen.serve` asks for it (`--linear-attn-prefill-backend`).
+  - SGLang's recorded graphs for prompts save about 30 ms with few short prompts. Ours always used them.
+  - Where the time goes, from recordings of all GPU programs (`scripts/server_profile.py --prompts`, job 25979; milliseconds
+    for all prompts together, 256 x 128 / 32 x 16k):
+
+    | | in all | nothing runs | kernel for prompts | compressing |
+    |---|---:|---:|---:|---:|
+    | SGLang as shipped (float32) | 592 / 7833 | 131 / 93 | 23 / 425 | |
+    | SGLang, bf16 | 583 / 8397 | 128 / 175 | 59 / 1017 | |
+    | ours before | 982 / 9879 | 351 / 1969 | 59 / 955 | many small ones |
+    | ours now | 548 / 7812 | 117 / 81 | 23 / 426 | 17 / 9 |
+
+    So with long prompts most of the loss was a GPU that waited for the CPU.
+  - *Split prompts* cost next to nothing now. SGLang reads at most 8,192 prompt tokens per step, so a prompt of 16k tokens is
+    compressed after its first half and read back for the second. Without that step (a test that gives wrong answers), 32 of
+    them take 7.89 instead of 7.90 s; in the old code 8.96 instead of 9.33 s (jobs 25971 and 25980). So we do not keep the
+    full state of an unfinished prompt, which would take 48 MiB on the 4B. Of the 4k prompts none is split: two fill a step.
+  - Decoding is as fast as before (within 1% at each of these six points, job 25971).
 - GSM8K, 200 problems: every row solves 182 to 190, which is within chance. LeapQuant's answers begin like the dense ones in
   89 to 100% of the cases from 32 requests on, ours in 67 to 81%.
 - Slower at every batch size tried: TensorRT-LLM 1.3.0 (22329 at 256 requests), LMDeploy 0.18.0 (6376 at 32), and
@@ -740,8 +776,9 @@ a fixed basis. So the basis is kept per request (`src/lowrank_qwen/adaptive.py`)
     of its own, which is dropped. Needs a small matrix inverse per head and token. The bfloat16
     version is ours: the paper keeps float32 factors ([details](#the-rebasis-rule-in-bfloat16)).
 - A prompt is processed by SGLang's stock kernel on a dense state that exists only during
-  that forward pass. The result is compressed once, by two rounds of subspace iteration with
-  Gram-Schmidt, for all layers together.
+  that forward pass. The result is compressed by two rounds of subspace iteration with
+  Gram-Schmidt, for all layers together. SGLang reads at most 8,192 prompt tokens per step, so longer
+  prompts, and those at the border of two steps, are compressed after each of their pieces.
 - In SGLang the token step (`greedy`, `rotate`, `rebasis`) and the Gram-Schmidt pass are single fused
   Triton kernels (`src/lowrank_qwen/sglang_adaptive/kernels.py`). Nothing is calibrated.
 
@@ -821,6 +858,13 @@ state's energy the result misses, 0.30% at best on a quarter of these states):
 Waiting to compress several chats together gains little on top: 0.24 ms per prompt instead of
 0.32 ms. In the server, the time to the first token of a short prompt went from 69 ms to 52 ms
 (dense: 51 ms). `scripts/step_speed.py` reproduces the first two rows on random states.
+
+These numbers are for one rank everywhere. Uneven ranks in int8 brought back many small operations: 6 ms for one prompt of
+the 4B and 27 ms for 64. On an H100 or H200 one kernel in plain CUDA now does it (`sglang_adaptive/cuda/first_cut.cu`), in
+0.3 and 3.4 ms. It takes the same steps as the PyTorch code, but keeps a state in the shared memory of one GPU core, so it
+reads the state from the slow main memory only once. The results are the same within rounding: at rank 16, after 4000 tokens
+of real text, both miss 9.24% of the state (the norm of the error over the norm of the state), and the two results are as far
+from each other (1.14%) as two runs of the PyTorch code with other random numbers (1.13%). Jobs 25962, 25965 and 25968.
 
 Decode throughput of the whole server (544 instead of 288 new tokens per request, which is less
 noisy than the fixed-basis table above; dense moves by less than 3% between the two):
@@ -1566,7 +1610,7 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/serve.py` | starts SGLang with per-request states |
 | `src/lowrank_qwen/calibrate.py`, `calibration/` | measures the costs that uneven ranks are chosen by, for any dense Qwen3.5-type model; its math texts |
 | `src/lowrank_qwen/uneven.py`, `ranks/` | uneven ranks: choosing them from the calibrated costs, and where each state goes in the pool; the costs of the 4B and the 9B |
-| `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode), `kernels.py` (fused Triton kernels), `delayed.py` (the same with a buffer), `guessing.py` (several tokens per step) and `cuda/` (the kernels of both in plain CUDA) |
+| `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode), `kernels.py` (fused Triton kernels), `delayed.py` (the same with a buffer), `guessing.py` (several tokens per step) and `cuda/` (the kernels of both, and the one that compresses after a prompt, in plain CUDA) |
 | `src/lowrank_qwen/sglang_states.py` | what all per-request plug-ins share: the hooks into SGLang and the `StateStore` interface of a state format |
 | `src/lowrank_qwen/kda.py`, `sglang_kda/` | per-request factors for the KDA states of Kimi Linear: reference in PyTorch, store, SGLang plug-in |
 | `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |
