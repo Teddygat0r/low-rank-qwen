@@ -504,7 +504,16 @@ The rows with `-r16` use our CUDA kernels, the row `-w8` still the Triton ones. 
     compressed after its first half and read back for the second. Without that step (a test that gives wrong answers), 32 of
     them take 7.89 instead of 7.90 s; in the old code 8.96 instead of 9.33 s (jobs 25971 and 25980). So we do not keep the
     full state of an unfinished prompt, which would take 48 MiB on the 4B. Of the 4k prompts none is split: two fill a step.
-  - Decoding is as fast as before (within 1% at each of these six points, job 25971).
+  - Decoding is as fast as before: within 1% at each of these six points (job 25971), and with MTP (`-w12`) 16,680 against
+    16,724 tokens per second at 32 x 128 and 31,655 against 31,596 at 256 x 128 (job 26104).
+  - The answers are as good as before: 921 of 1000 GSM8K problems against 928 and 922 in two runs of the old code, with MTP
+    923 against 920. New and old answers are as far apart as two runs of the old code (mean gap of the log-probabilities
+    0.0066 and 0.0062; after prompts of 16k tokens 0.0071 and 0.0083; job 25983). HMMT was not repeated.
+  - A chat's next turns also gain: 32 chats of 12 turns with the state carried take 27 to 29 s instead of 33 to 42 s, three runs
+    each (job 26105).
+  - Temporary memory on the 4B: 48 MiB per new prompt. Reading back the states of prompts that continue takes 112 MiB for
+    one (105 before) and 1392 MiB for 16 (1536 before), jobs 25997 and 26103.
+  - Without our CUDA kernels only the first change counts: `adaptive-u16-rebasis-bf16` reads 256 x 128 in 0.78 s (job 26107).
 - GSM8K, 200 problems: every row solves 182 to 190, which is within chance. LeapQuant's answers begin like the dense ones in
   89 to 100% of the cases from 32 requests on, ours in 67 to 81%.
 - Slower at every batch size tried: TensorRT-LLM 1.3.0 (22329 at 256 requests), LMDeploy 0.18.0 (6376 at 32), and
