@@ -41,6 +41,29 @@ def test_cuda_kernels_are_refused_where_they_cannot_run(monkeypatch):
         launch.check_machine()
 
 
+def test_decode_steps_are_recorded_for_512_chats_unless_the_user_chooses():
+    def recorded(*extra, state=DEFAULT_STATE):
+        command = server_command(state, "Qwen/Qwen3.5-4B", list(extra))[1]
+        assert command[len(command) - len(extra) :] == list(extra)
+        ours = command[: len(command) - len(extra)]
+        return ours[ours.index("--cuda-graph-max-bs-decode") + 1] if "--cuda-graph-max-bs-decode" in ours else None
+
+    assert recorded() == recorded("--port", "1", "--cuda-graph-max-bs-prefill", "4096") == "512"
+    assert recorded("--cuda-graph-backend-prefill=disabled", state=WITHOUT_CUDA) == "512"
+    for extra in (
+        ["--cuda-graph-max-bs-decode", "64"],
+        ["--cuda-graph-max-bs-decode=1024"],
+        ["--cuda-graph-bs-decode", "1", "2", "4"],
+        ["--cuda-graph-config", '{"decode": {"max_bs": 64}}'],
+        ["--max-running-requests", "1000"],
+        ["--max-running", "1000"],  # SGLang takes shortened names
+        ["--disable-decode-cuda-graph"],
+        ["--speculative-algorithm", "NEXTN"],
+        ["--config", "server.yaml"],
+    ):
+        assert recorded(*extra) is None, extra
+
+
 def test_equal_ranks_work_for_every_model():
     environment, command = server_command("adaptive-r16-svd", "Qwen/Qwen3.5-27B", [])
     assert "LOWRANK_QWEN_RANKS" not in environment and "--mamba-ssm-dtype" not in command

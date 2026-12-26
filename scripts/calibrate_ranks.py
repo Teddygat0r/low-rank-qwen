@@ -193,7 +193,7 @@ def merge(path: Path) -> None:
     torch.save({"costs": costs, "per_text": total}, path)
     print(f"wrote {path}: {len(texts)} texts, {count} positions")
     if (uneven.SHIPPED / path.name).is_file():
-        print("In this folder, lowrank_qwen.serve now takes it instead of the package's tested ranks. Delete it to go back.")
+        print("In this folder, lowrank_qwen.serve now takes it, not the package's tested ranks. Delete it to go back.")
 
 
 if __name__ == "__main__":

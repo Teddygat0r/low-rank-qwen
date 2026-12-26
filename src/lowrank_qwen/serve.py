@@ -28,11 +28,33 @@ WITHOUT_CUDA = "adaptive-u16-rebasis-bf16"
 
 PLUGIN = "lowrank_qwen.sglang_adaptive"
 
+RECORDED_CHATS = 512
+"""SGLang records its decode steps in advance (as CUDA graphs) for up to 256 chats at once, unless told otherwise. With
+more chats than recorded, ours falls to less than half of its speed."""
+
+SETS_RECORDED_CHATS = (
+    "--cuda-graph-max-bs-decode",
+    "--cuda-graph-bs-decode",
+    "--cuda-graph-config",
+    "--disable-cuda-graph",
+    "--disable-decode-cuda-graph",
+    "--max-running-requests",  # SGLang then records up to this many
+    "--speculative-algorithm",  # SGLang then runs at most 48 chats, unless --max-running-requests says otherwise
+    "--config",  # a file that may hold any of these; the command line would win over it
+)
+"""Options of SGLang with which the user, or SGLang itself, chooses how many chats to record for."""
+
 
 def cuda_kernels(config: AdaptiveState) -> str:
     """Which steps run on the kernels in `sglang_adaptive/cuda/`; the others, and all other formats, run on Triton's."""
     built = config.period in (4, 8) and config.rule == "rebasis" and config.dtype != torch.float32
     return "decode,fold" if built else ""
+
+
+def chooses_recorded_chats(extra: list[str]) -> bool:
+    """Whether the user's options hold one of `SETS_RECORDED_CHATS`, perhaps shortened, which SGLang allows."""
+    names = [word.split("=")[0] for word in extra if word.startswith("--") and word != "--"]
+    return any(option.startswith(name) for name in names for option in SETS_RECORDED_CHATS)
 
 
 def server_command(state: str, model: str, extra: list[str]) -> tuple[dict[str, str], list[str]]:
@@ -54,6 +76,8 @@ def server_command(state: str, model: str, extra: list[str]) -> tuple[dict[str, 
         flags += ["--mamba-ssm-dtype", "bfloat16"]
     if config.rule == "svd":  # its solver cannot be recorded into a CUDA graph
         flags += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
+    elif not chooses_recorded_chats(extra):
+        flags += ["--cuda-graph-max-bs-decode", str(RECORDED_CHATS)]
     return environment, [sys.executable, "-m", "sglang.launch_server", "--model-path", model, *flags, *extra]
 
 
