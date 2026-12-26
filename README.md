@@ -1098,7 +1098,7 @@ difference of their log-probabilities:
 | dense | | 97.9%, 0.031 |
 | every state stored dense (`adaptive-u64-rebasis-bf16-w8`) | 97.9%, 0.033 | 97.8%, 0.031 |
 | bf16, average 16 | 97.6%, 0.040 | 98.0%, 0.039 |
-| int8, average 16 (8 prompts, reference in bf16) | 97.5%, 0.041 | 97.8%, 0.038 |
+| int8, average 16 (reference in bf16) | 97.7%, 0.038 | 97.7%, 0.038 |
 | bf16, every state at rank 4 | **97.4%, 0.041** | 96.0%, 0.072 |
 
 At average 16 the compression changes less than the noise between server and reference, so only the last row shows that the
