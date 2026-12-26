@@ -21,6 +21,9 @@ FN void store_overlaps(float (&to)[24][26], const float (&c)[3][4], int g, int l
 struct Space {
     Cut16Space cut;
     float weight[24];
+#if KDA
+    float inverse[24];  // see `LowRankSpace` in `fold.cu`
+#endif
 };
 
 template <int P>
@@ -34,7 +37,11 @@ FN void fold(const Pool& pool) {
     const int64_t to_buffer = pool.buffer_rows[member] - first_row - R;  // may be layers away, so gigabytes
     auto row = [&](int n) { return first + (n < R ? n : n < R + P ? n + to_buffer : 0) * ROW; };
 
+#if KDA
+    const Channels channels(pool, member, slot);
+#else
     const float total = Weights<P>::read(pool.totals + (pool.states[member] + (int64_t)slot * pool.heads) * P, t - R);
+#endif
     u32 rows_here;  // a bit for each row that exists; buffers are hardly ever not full
     auto clear = [&](u32* numbers, int count, int n) {
         const u32 mask = rows_here >> n & 1 ? ~0u : 0u;
@@ -43,10 +50,17 @@ FN void fold(const Pool& pool) {
     bool all_here;
 
     // The overlaps of the rows. A thread has 8 columns of every 32.
-    UNROLL for (int side = 0; side < 2; side++) {
+    UNROLL for (int turn = 0; turn < 2; turn++) {
+        const int side = KDA ? 1 - turn : turn;  // in KDA the weights of `left` are the lengths of `right`
         u32 x[3][16];
         UNROLL for (int s = 0; s < 3; s++)
             UNROLL for (int k = 0; k < 16; k += 4) load(&x[s][k], row(g + 8 * s) + side * 2 * DIM + 16 * l + 16 * k);
+#if KDA
+        if (side == 1) {
+            rows_here = (1u << R) - 1 | (channels.tokens & (1u << P) - 1) << R;
+            all_here = rows_here == (u32)((1 << (R + P)) - 1);
+        }
+#else
         if (side == 0) {
             const Weights<P> weights(total);
             const float weight = t < R ? weights.stored : t < R + P ? weights.token : 0.f;
@@ -55,7 +69,16 @@ FN void fold(const Pool& pool) {
             all_here = rows_here == (u32)((1 << (R + P)) - 1);  // rows from there on are copies of row 0 without weight
             __syncwarp();
         }
+#endif
         if (!all_here) UNROLL for (int s = 0; s < 3; s++) clear(x[s], 16, g + 8 * s);
+#if KDA
+        if (side == 1) {
+            float decay[4][8];
+            UNROLL for (int k = 0; k < 4; k++) load_decay(decay[k], channels.decay, 8 * l + 32 * k);
+            UNROLL for (int s = 0; s < 3; s++)
+                UNROLL for (int k = 0; k < 16; k++) x[s][k] = decayed(x[s][k], &decay[k >> 2][2 * (k & 3)]);
+        }
+#endif
         float c[3][4] = {};
         UNROLL for (int pair = 0; pair < 3; pair++) {
             const u32 *a = x[pair], *b = x[(pair + 1) % 3];
@@ -66,6 +89,19 @@ FN void fold(const Pool& pool) {
                 c[pair][0] *= w0 * w.x, c[pair][1] *= w0 * w.y, c[pair][2] *= w1 * w.x, c[pair][3] *= w1 * w.y;
             }
         }
+#if KDA
+        if (side == 1) {
+            if (l == g >> 1)  // this thread has the diagonal
+                UNROLL for (int s = 0; s < 3; s++)
+                    unit_length(c[s][g & 1], 8 * s + g < R + P, sm.weight[8 * s + g], sm.inverse[8 * s + g]);
+            __syncwarp();
+            UNROLL for (int pair = 0; pair < 3; pair++) {
+                const float w0 = sm.inverse[8 * pair + g], w1 = sm.inverse[8 * ((pair + 1) % 3) + g];
+                const Pair w = *(const Pair*)&sm.inverse[8 * pair + 2 * l];
+                c[pair][0] *= w0 * w.x, c[pair][1] *= w0 * w.y, c[pair][2] *= w1 * w.x, c[pair][3] *= w1 * w.y;
+            }
+        }
+#endif
         store_overlaps(sm.cut.overlaps[side], c, g, l);
     }
     __syncwarp();
@@ -83,13 +119,23 @@ FN void fold(const Pool& pool) {
             }
         if (!all_here) UNROLL for (int s = 0; s < 3; s++)
             UNROLL for (int n = 0; n < 2; n++) clear(y[s][n], 8, 8 * s + 2 * l + n);
+#if KDA
+        if (side == 1) {
+            float decay[2][8];
+            UNROLL for (int k = 0; k < 2; k++) load_decay(decay[k], channels.decay, 8 * g + 64 * k);
+            UNROLL for (int s = 0; s < 3; s++)
+                UNROLL for (int n = 0; n < 2; n++)
+                    UNROLL for (int k = 0; k < 8; k++)
+                        y[s][n][k] = decayed(y[s][n][k], &decay[k >> 2][2 * (k & 3)]);
+        }
+#endif
         u32 upper[2][3], lower[2][3];  // the weights as sums of two bfloat16 numbers
         UNROLL for (int h = 0; h < 2; h++)
             UNROLL for (int s = 0; s < 3; s++) {
                 u32 high[2], low[2];
                 UNROLL for (int n = 0; n < 2; n++) {
                     const int old = 8 * s + 2 * l + n;
-                    const float to = sm.cut.to[side][2 * h + (g >> 2)][old][g & 3] * (side ? 1.f : sm.weight[old]);
+                    const float to = sm.cut.to[side][2 * h + (g >> 2)][old][g & 3] * (side ? RIGHT_WEIGHT(old) : sm.weight[old]);
                     high[n] = bits(to) & 0xffff0000, low[n] = bits(to - real(high[n])) + 0x8000;
                 }
                 upper[h][s] = bytes(high[0], high[1], 0x7632), lower[h][s] = bytes(low[0], low[1], 0x7632);
@@ -306,4 +352,6 @@ FN void fold_int8(const Pool& pool) {
 #define LIMIT 128
 #endif
 extern "C" __global__ __maxnreg__(LIMIT) void rank_16_bf16(ARGUMENTS) { fold<PERIOD>(POOL); }
+#if !KDA
 extern "C" __global__ __maxnreg__(LIMIT) void rank_16_int8(ARGUMENTS) { fold_int8<PERIOD>(POOL); }
+#endif
