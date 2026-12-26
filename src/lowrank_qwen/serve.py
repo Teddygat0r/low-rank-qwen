@@ -48,9 +48,16 @@ SETS_RECORDED_CHATS = (
 )
 """Options of SGLang with which the user, or SGLang itself, chooses how many chats to record for."""
 
-SETS_PROMPT_KERNEL = ("--linear-attn-prefill-backend", "--linear-attn-backend")
+SETS_PROMPT_KERNEL = (
+    "--linear-attn-prefill-backend",
+    "--linear-attn-backend",
+    "--enable-dynamic-chunking",
+    "--enable-deterministic-inference",
+)
+"""Options with which the user chooses the kernel for prompts, or for which SGLang does not trust FlashInfer's."""
 FLASHINFER_TOKENS = 32768
-"""SGLang trusts FlashInfer's kernel for prompts with at most this many tokens per step (`--chunked-prefill-size`)."""
+"""SGLang trusts it with at most this many prompt tokens per step (`--chunked-prefill-size`; on these GPUs 8192 if not
+given, and -1 for no limit)."""
 
 
 def cuda_kernels(config: AdaptiveState, guessing: bool) -> str:
@@ -120,9 +127,8 @@ def server_command(
         flags += ["--mamba-ssm-dtype", "bfloat16"]
     if config.rule == "svd":  # its solver cannot be recorded into a CUDA graph
         flags += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
-    chosen = any(options.get(option) is not None for option in SETS_PROMPT_KERNEL)
-    few_tokens = int(options.get("--chunked-prefill-size") or 0) <= FLASHINFER_TOKENS
-    if environment["LOWRANK_QWEN_CUDA"] and few_tokens and not chosen:
+    trusted = 1 <= int(options.get("--chunked-prefill-size") or 8192) <= FLASHINFER_TOKENS
+    if environment["LOWRANK_QWEN_CUDA"] and trusted and all(options.get(o) is None for o in SETS_PROMPT_KERNEL):
         # These need an H100 or H200 anyway. SGLang chooses this kernel there by itself, but only for float32 states. It
         # does not know that ours are float32 while a prompt is read.
         flags += ["--linear-attn-prefill-backend", "flashinfer"]
