@@ -95,6 +95,21 @@ def test_costs_of_a_text(tiny_model, monkeypatch):
     assert (results[0]["energy"].diff(dim=-1) <= 1e-12).all()
 
 
+@pytest.mark.parametrize("model", ["Qwen/Qwen3.5-4B", "/models/Qwen3.5-9B/"])
+@pytest.mark.parametrize("period", [1, 8])
+def test_shipped_costs(model, period, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # no calibration of our own here
+    columns = uneven.load_columns(uneven.cost_file(model), 16, layers=24, heads=32, period=period)
+    assert 0.99 * 16 * 24 * 32 < columns.sum() <= 16 * 24 * 32
+    own = tmp_path / "artifacts/ranks/Qwen3.5-4B.pt"
+    own.parent.mkdir(parents=True)
+    own.touch()
+    assert uneven.cost_file("Qwen/Qwen3.5-4B").resolve() == own
+    with pytest.raises(FileNotFoundError, match="calibrate_ranks"):
+        uneven.cost_file("Qwen/Qwen3.5-27B")
+    assert uneven.calibrated_file("Qwen/Qwen3.5-27B").resolve() == own.with_name("Qwen3.5-27B.pt")
+
+
 def test_configuration_names():
     config = AdaptiveState.parse("adaptive-u16-rebasis-bf16")
     assert config == AdaptiveState(16, "rebasis", torch.bfloat16, uneven=True)

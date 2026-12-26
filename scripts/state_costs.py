@@ -260,7 +260,8 @@ def save(model: str, measured: list[dict], kept: list[tuple], gates: list[dict])
     costs = {k: total[k].sum(0) / (size if k == "readout" else count) for k in ("energy", "readout", "output")}
     costs["weighted"] = lost.flatten(0, 1)
     assert all(x.isfinite().all() for x in costs.values())
-    path = uneven.cost_file(model)
+    path = uneven.calibrated_file(model)
+    path.parent.mkdir(parents=True, exist_ok=True)
     weights = {"values": values, "keys": keys}
     torch.save({"costs": costs, "weights": weights, "per_text": total, "gates": gates}, path)
     print(f"\nwrote {path}: {len(measured)} texts, {count} positions")
