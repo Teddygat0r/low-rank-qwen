@@ -1,9 +1,11 @@
 import pytest
 import torch
 from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
+from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAIndexer
 
 from lowrank_qwen.hf_reference import (
     StatsRecorder,
+    choose_tokens,
     linear_attention_layers,
     set_state_basis,
     to_state_space,
@@ -145,3 +147,41 @@ def test_recorded_state_moment_matches_the_states_the_model_caches(tiny_model):
         state = layers[layer_id].recurrent_states[0]
         expected = (state @ state.transpose(-1, -2)).mean(0)
         assert torch.allclose(recorder.stats().state_moment[position].float(), expected, rtol=1e-3, atol=1e-6)
+
+
+@pytest.mark.parametrize("tiny_model", ["qwen4"], indirect=True)
+@pytest.mark.parametrize("mask", ["sdpa", "eager"])
+def test_choosing_tokens_in_parallel_changes_nothing(tiny_model, tokens, monkeypatch, mask):
+    """At most 16 of the 80 tokens are attended to, first in a whole prompt and then token by token."""
+    monkeypatch.setattr(tiny_model.config, "_attn_implementation", mask)
+    stock, chosen = Qwen4ExpTextQSAIndexer.forward, []
+
+    def both(self, *args):
+        cache = args[3]
+        ours = choose_tokens(self, *args[:3], None if cache is None else Remember(cache, self.layer_idx))
+        theirs = stock(self, *args)
+        chosen.append((ours, theirs))
+        return theirs
+
+    monkeypatch.setattr(Qwen4ExpTextQSAIndexer, "forward", both)
+    with torch.no_grad():
+        cache = tiny_model(tokens[:, :70], use_cache=True).past_key_values
+        for t in range(70, 80):
+            tiny_model(tokens[:, t : t + 1], past_key_values=cache, use_cache=True)
+    assert len(chosen) == 11
+    for ours, theirs in chosen:
+        assert torch.equal(ours, theirs)
+    visible = chosen[0][1] if chosen[0][1].dtype == torch.bool else chosen[0][1] == 0
+    assert visible[0, 0].sum(-1).max() < 20  # the budget and an unfinished block, far from all 70
+
+
+class Remember:
+    """Shows `choose_tokens` the keys in a cache and one more token without writing to it."""
+
+    def __init__(self, cache, layer: int):
+        self.cache, self.layer = cache, layer
+
+    def update_indexer(self, keys, layer):
+        import copy
+
+        return copy.deepcopy(self.cache.layers[layer]).update_indexer(keys)
