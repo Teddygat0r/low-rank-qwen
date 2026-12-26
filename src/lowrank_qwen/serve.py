@@ -40,6 +40,8 @@ def server_command(state: str, model: str, extra: list[str]) -> tuple[dict[str, 
     config = AdaptiveState.parse(state)
     if config is None:
         raise ValueError(f"{state!r} is not a state format, expected a name like {DEFAULT_STATE}")
+    if "kimi" in model.lower():  # this plug-in would leave its states as they are and say nothing
+        raise ValueError("Kimi Linear needs another plug-in, see docs/kimi-linear.md")
     environment = {
         "SGLANG_EXTERNAL_MODEL_PACKAGE": PLUGIN,
         "LOWRANK_QWEN_ADAPTIVE": state,

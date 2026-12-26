@@ -53,3 +53,5 @@ def test_unknown_formats_and_uncalibrated_models_are_refused(tmp_path, monkeypat
         server_command("dense", "Qwen/Qwen3.5-4B", [])
     with pytest.raises(FileNotFoundError, match="calibrate_ranks"):
         server_command(DEFAULT_STATE, "Qwen/Qwen3.5-27B", [])
+    with pytest.raises(ValueError, match="another plug-in"):
+        server_command("adaptive-r16-rebasis-bf16", "moonshotai/Kimi-Linear-48B-A3B-Instruct", [])
