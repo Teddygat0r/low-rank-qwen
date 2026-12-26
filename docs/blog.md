@@ -153,6 +153,8 @@ On Qwen3.5-4B with one H200:
 | LeapQuant, 8-bit states | 20 MiB | 83 / 83 | 8,115 | 29,340 |
 | **ours** | **5.0 MiB** | 84 / 78 | **9,193** | **35,713** |
 
+The 9B has the same state size, and on it the original solves 93 / 91 of 132 and ours 94 / 92. With a single chat there is little to gain: 330 tokens per second against 320.
+
 Over all our HMMT runs of this design, the difference from the original is -1.2 ± 2.9 points on the 4B (including runs in 16 bits and with speculative decoding) and +0.6 ± 3.7 on the 9B. State work now takes about 0.6 ms of a 7 ms step, so most of what remains is the rest of the model.
 
 Be careful with the second row. Storing the *uncompressed* states in 16 bits takes one server flag, and on GSM8K it looks free: 92.0% against 92.2%. On HMMT it loses 14.9 ± 8.8 points across the 4B and 9B, with about three times as many unfinished answers. We suspect the repeated rounding of the whole state at every token, though we have not proved it. If you serve one of these models with 16-bit states, test it on long answers.
@@ -173,5 +175,6 @@ Be careful with the second row. Storing the *uncompressed* states in 16 bits tak
 - The speedup shrinks with long prompts, because the attention layers take over. With 16,000-token prompts we are 1.06 times as fast as SGLang with 16-bit states.
 - Larger models gain less, since the states are a smaller part of their work. We ran HMMT on the 27B once per setup: 109 correct of 132, against 112 for the original.
 - A model needs its own measured ranks. We ship them for the 4B and 9B, and measuring a new model takes minutes on one GPU.
+- The kernels are written for the H100 and H200. We have only tested them on an H200.
 
 The code is at [Teddygat0r/low-rank-qwen](https://github.com/Teddygat0r/low-rank-qwen). In it, `docs/results.md` has the full set of experiments, and `docs/hmmt-analysis.md` has the longer story of the points we lost and found.
