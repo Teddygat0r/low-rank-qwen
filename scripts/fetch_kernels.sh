@@ -1,6 +1,6 @@
 #!/bin/bash
 # Download the published kernels that scripts/race_kernels.py runs into the folder $1 (about 400 MB), at the versions
-# the README's numbers come from. Links and licences: docs/published_kernels.md. This is other people's code: read it first.
+# the numbers in docs/results.md come from. Links and licences: docs/published_kernels.md. This is other people's code: read it first.
 #   scripts/fetch_kernels.sh /path/to/kernels
 set -euo pipefail
 python=$(cd "$(dirname "$0")/.." && pwd)/.venv/bin/python

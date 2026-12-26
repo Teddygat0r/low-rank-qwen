@@ -5,8 +5,14 @@ agrees with. Qwen3.5 ships a small extra head for guessing (MTP). With 3 guesses
 keeps about 3.5 of them. This page says how our low-rank states work with it: first what runs in the server and how fast
 it is, then the design behind it.
 
-**Short answer.** It works, with int8 states, average rank 16 and kernels in plain CUDA:
-`LOWRANK_QWEN_CUDA=decode,fold` and `adaptive-u16-rebasis-int8-w8-r16-mtp3`. The head guesses as well as with dense
+**Off by default, and experimental.** On HMMT, where answers run to 81,920 tokens, more answers of the 4B stay unfinished with guessing,
+most of all those of the *dense* model ([numbers](#hmmt-and-livecodebench)). We are looking for the cause. To try it anyway:
+
+    uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000 --speculative-algorithm NEXTN \
+        --speculative-eagle-topk 1 --speculative-num-steps 3 --speculative-num-draft-tokens 4
+
+**Short answer.** It runs with int8 states, average rank 16 and kernels in plain CUDA, which our scripts call
+`adaptive-u16-rebasis-int8-w8-r16-mtp3` with `LOWRANK_QWEN_CUDA=decode,fold`. The head guesses as well as with dense
 states, and GSM8K shows no loss. Against dense bf16 with MTP in its fastest setting it is 1.10x as fast at 32 requests
 with short prompts, 1.20x to 1.23x from 128 on, 1.09x to 1.14x with 4k prompts and 1.04x with 16k prompts. At one
 request it is level and at 8 it is 1.03x, since the states are a small part of the work there. Against ours without
@@ -127,7 +133,26 @@ Milliseconds per check, 128-token prompts, recorded over 32 checks (ours: job 25
 Dense is from the first version's jobs (25340 to 25347).
 
 **GSM8K, 1000 problems, two runs each:** 924 and 929 solved with guessing, 926 and 924 without. Paired by problem,
-guessing changes the result by +0.2 ± 0.7 points. HMMT and LiveCodeBench have not been run with guessing.
+guessing changes the result by +0.2 ± 0.7 points.
+
+#### HMMT and LiveCodeBench
+
+HMMT 2026, 132 answers per run of up to 81,920 tokens. The commas separate runs:
+
+| | 4B: solved | unfinished | 9B: solved | unfinished |
+|---|---:|---:|---:|---:|
+| dense fp32, no guessing | 84, 84 | 18, 28 | 93, 91 | 20, 20 |
+| **dense bf16, guessing** | **75, 69** | **50, 50** | not run | |
+| ours, no guessing | 84, 78 | 27, 27 | 94, 92 | 17, 21 |
+| ours, guessing | 80, 83, 85, 74 | 29, 39, 30, 41 | 96, 93 | 18, 20 |
+
+- **On the 4B, answers stay unfinished more often with guessing**: +20.5 ± 8.1 points for dense and +8.9 ± 5.1 for ours, both against dense
+  without guessing. Dense also solves 9.1 ± 6.0 points less; for ours the difference is -2.7 ± 3.5.
+- **So our states are not the only cause.** Guessing itself should not change what the model answers. Why it does is under investigation. The
+  dense runs with guessing also have bf16 states instead of fp32, so they differ in two things.
+- The 9B with our states shows nothing of the kind.
+
+LiveCodeBench, 9B, ours: 86 and 81 of 131 with guessing, 88 and 83 without.
 
 **Guessing changes our answers no more than running the server a second time does.** Greedy answers go apart at some
 point, since the rounding draws other random numbers and one other token changes the rest:
@@ -201,7 +226,7 @@ write-backs stops the server with an error. No run hit it.
 
 ### What is missing
 
-- HMMT and LiveCodeBench with guessing.
+- The reason for the unfinished answers on HMMT, and dense runs with guessing on the 9B.
 - The 27B in the server. Its kernels are tested, with 48 heads.
 - bf16 with the CUDA kernels in the server. They are tested, and timed on their own.
 - Other numbers of guesses. The CUDA kernel can check 1 or 3.

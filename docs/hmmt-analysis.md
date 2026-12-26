@@ -4,6 +4,13 @@ HMMT is a set of 33 competition problems; each run answers every problem 4 times
 answer. "Dense" is the model with its full states. "Every 8" and "every token" say how often a state is cut back to its few
 columns. All states average 16 columns, unless it says otherwise.
 
+**Which dense runs.** "Dense" in this text is two runs per model with SGLang 0.5.10: 81 and 81 of 132 on the 4B, 95 and 97 on the 9B.
+The setups that cut every 8 tokens ran on SGLang 1.0.1, for which we got dense runs only later: 84 and 84, 93 and 91. Against those, the
+setups without size 16 lose 5.7 ± 3.3 points on the 4B and 2.5 ± 3.4 on the 9B, 4.1 on average; the ones with size 16 are at -1.9 ± 3.7 and
++1.1 ± 3.6, -0.4 on average. So the loss without size 16 stands, but on the 9B it is about half of what this text says. The gaps below still
+use the older runs. The drift does not depend on them. [results.md](results.md#the-default-setup-on-hmmt) has the new numbers, also for
+HMMT 2025, average 20 and the 27B.
+
 ## Short answer
 
 - **The low-rank cut is the cause.** With full-size states, the same kernels change almost nothing. Rounding to bf16 and
@@ -17,7 +24,8 @@ columns. All states average 16 columns, unless it says otherwise.
 - **What to change:** bring size 16 back. That halves the drift, and brought back 3.7 ± 2.0 points on HMMT.
 - **What could come next:** the cut keeps what is *large* in a state, not what is *read later*. A fixed weight per
   coordinate, used only to choose what to keep, removes 43% to 49% of the drift on both models at the same size. With it,
-  average 12 drifts less than average 16 does today. Simulated, not built.
+  average 12 drifts less than average 16 does today. Simulated here. Built since (not in this release), average 16 did not score higher
+  on HMMT: 82 and 77 of 132 on the 4B, 93 and 88 on the 9B.
 - **Chats behave differently:** there the drift is 3 to 6 times larger and does come in spikes, mostly where the text
   repeats itself word for word (section 2).
 
@@ -175,7 +183,7 @@ texts would be the better fix.
 
 ### What the weighted cut would cost
 
-On paper; no kernel was changed.
+An estimate on paper, from before it was built.
 
 - **Stored format: the same.** The rows that a cut keeps are sums of the old rows. So the weights are needed only to choose
   the sums, and never have to be applied to the rows in the pool or taken off again.

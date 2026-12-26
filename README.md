@@ -3,30 +3,31 @@
 Smaller recurrent states for **Qwen3.5**, served with [SGLang](https://github.com/sgl-project/sglang).
 
 Three quarters of Qwen3.5's layers are Gated DeltaNet layers, a kind of linear attention. They keep a fixed-size
-memory, the *recurrent state*, instead of a growing key-value cache: 48 MiB per request on Qwen3.5-4B, all of it read
-and written for every token. This repository stores each state as two thin matrices (a *low-rank* form) that follow the
-request as it is decoded. The states get 8 times smaller and decoding up to 1.5 times faster.
+memory, the *recurrent state*, instead of a growing key-value cache: 48 MiB per chat on Qwen3.5-4B and 9B, all of it
+read and written for every token. This repository stores each state as two thin matrices (a *low-rank* form) that follow
+the chat as it is decoded. The states get almost 10 times smaller. With 256 chats at once, decoding is 1.8 times as fast as
+in SGLang as shipped, and 1.4 times as fast as in SGLang with 16-bit states and its fastest kernel.
 
-| Qwen3.5-4B on one H200 | state per request | tokens/s, batch 32 | tokens/s, batch 256 | GSM8K |
+| Qwen3.5-4B on one H200 | state per chat | tokens/s, 1 chat | 32 chats | 256 chats |
 |---|---:|---:|---:|---:|
-| dense (SGLang's default) | 48 MiB | 7173 | 18997 | 91.9% |
-| dense, bf16 | 24 MiB | 7913 | 24297 | |
-| dense, bf16, SGLang's buffered updates | 24 MiB + buffer | 7209 | 25319 | |
-| LeapQuant (8-bit states) | 20 MiB | 8149 | 28737 | 92.2% |
-| **ours, `adaptive-u16-rebasis-bf16` (default)** | **6 MiB** | 7100 | 28116 | 92.8% |
-| ours, `adaptive-u16-rebasis-bf16-w8` (loses on very long answers) | 9 MiB | **8483** | **30612** | 91.0% |
+| SGLang as shipped (32-bit states) | 48 MiB | 320 | 7,204 | 19,373 |
+| SGLang, 16-bit states, FlashInfer kernel | 24 MiB | 328 | 8,115 | 25,803 |
+| LeapQuant (8-bit states) | 20 MiB | 302 | 8,115 | 29,340 |
+| **ours, the default** | **5.0 MiB** | **330** | **9,193** | **35,713** |
 
-One run each, SGLang 1.0.1; GSM8K has 1,000 problems, so differences below about 2 points are noise. bf16 is the 16-bit
-number format bfloat16.
+Tokens per second of all chats together, prompts of 128 tokens, SGLang 1.0.1, median of 2 to 4 runs. **The lead shrinks with
+long prompts**, because the attention layers then take most of the time: with 16,000 prompt tokens ours is 1.06 times as fast
+as the second row, at 32 and at 128 chats.
 
 ## Install
 
-You need Linux on x86-64, an NVIDIA GPU with a driver for CUDA 13, and [uv](https://docs.astral.sh/uv/).
+You need Linux on x86-64, an NVIDIA H100 or H200 with a driver for CUDA 13, `gcc`, and
+[uv](https://docs.astral.sh/uv/). Other GPUs need [another state format](#state-formats).
 
 ```bash
 git clone https://github.com/Teddygat0r/low-rank-qwen && cd low-rank-qwen
 uv sync            # Python 3.12, SGLang 1.0.1, torch 2.15.0 (CUDA 13.4), transformers 5.19.0
-uv run pytest      # with a GPU this also checks the kernels against a PyTorch reference
+uv run pytest      # optional: 1 minute, or 15 with a GPU, where it also checks the kernels
 ```
 
 ## Use
@@ -35,53 +36,94 @@ uv run pytest      # with a GPU this also checks the kernels against a PyTorch r
 uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
 ```
 
-This is a normal SGLang server. Options it does not know go to `sglang.launch_server`, and `--state` picks the format:
+This is a normal SGLang server, also for `Qwen/Qwen3.5-9B`. Options it does not know go to `sglang.launch_server`. It is ready
+after about 2 minutes; the first start also compiles our kernels, which takes a few seconds of that. The log then says `Kernels in plain CUDA: decode, fold` and
+`Gated DeltaNet state format active: adaptive-u16-rebasis-int8-w8-r16`.
 
-| `--state` | what it does | models |
-|---|---|---|
-| `adaptive-u16-rebasis-bf16` | default: uneven ranks, 16 on average | 4B, 9B |
-| `adaptive-u16-rebasis-bf16-w8` | the same, cut back every 8 tokens only: faster, but worse on very long answers | 4B, 9B |
-| `adaptive-r16-rebasis-bf16` | rank 16 for every state, needs no calibration | any Qwen3.5 with Gated DeltaNet layers |
+- **For more than 256 chats at once, add `--cuda-graph-max-bs-decode 512`** (or your number). SGLang records its decoding steps
+  in advance only up to 256 chats, and beyond that ours gets slow: at 512 chats, 10,716 tokens/s without this option and
+  41,257 with it (4B, one H200, 128-token prompts).
+- For 128 chats or more, or for long prompts, add `--decode-attention-backend flashinfer`. It made decoding up to 1.15x faster.
 
-*Uneven* means that every state gets the rank it needs, and the most demanding ones stay dense. The ranks for the 4B and
-the 9B come with the package. For another model, `scripts/calibrate_ranks.py` measures them.
+### State formats
+
+`--state` picks the format:
+
+| `--state` | what it does | state per chat (4B, 9B) | models | GPU |
+|---|---|---:|---|---|
+| `adaptive-u16-rebasis-int8-w8-r16` | **default**: rank 16 on average, 8-bit numbers, written back every 8 tokens | 5.0 MiB | 4B, 9B | H100, H200 |
+| `adaptive-u20-rebasis-int8-w8-r16` | the same with rank 20 on average: closer to the uncompressed model | 5.8 MiB | 4B, 9B | H100, H200 |
+| `adaptive-u16-rebasis-bf16` | rank 16 on average, 16-bit numbers, written back at every token: slower (28,116 tokens/s at 256 chats) | 6 MiB | 4B, 9B | any, tested on H200 |
+| `adaptive-r16-rebasis-bf16` | rank 16 for every state, needs no measured ranks; 2.4 ± 3.5 points below uncompressed on HMMT | 6 MiB | any Qwen3.5 with Gated DeltaNet layers | any, tested on H200 |
+
+*Rank 16 on average* means that every state gets the rank it needs: 4, 8 or 16, and the most demanding ones stay
+uncompressed. The ranks for the 4B and the 9B come with the package.
 
 ## How it works
 
-- A 128 x 128 state is kept as `L R^T`, with `L` and `R` 128 x `r` and the columns of `R` orthonormal.
-- Reading the state and adding a token are exact. Then the weakest direction is dropped, so that the rank stays `r`. The
-  rule for that is the one of ReBasis, rebuilt from the paper. In bf16 we also repair one column of `R` per token;
-  without that, some states end in NaN.
-- With `-w8`, tokens wait in a small buffer and are folded into the state 8 at a time.
-- A prompt runs on dense states, which are compressed once at its end.
+- A 128 x 128 state is kept as `L R^T`, with `L` and `R` 128 x `r` and the columns of `R` orthonormal (at right angles and of
+  length 1).
+- Reading the state is exact. New tokens wait in a small buffer. Every 8 tokens they are added to the state, and its
+  weakest directions are dropped until the rank is `r` again. The rule for that is the one of ReBasis, rebuilt from the paper.
+- A prompt runs on uncompressed states, which are compressed once at its end.
 
 ## What was tested
 
-- **Very long answers** (HMMT, up to 81,920 tokens, 4B and 9B): the default scores 1.6 ± 3.1 points above dense,
-  rank 16 everywhere 2.4 ± 3.5 below. **With `-w8` it loses 5.3 ± 3.3 points**: do not use that for long reasoning.
-- **Code** (LiveCodeBench, 131 problems, 9B): the default and dense each solve 170 of 262 in two runs.
-- **Smaller is worse from some point on**: an average rank of 8 loses 10 points on HMMT.
-- A **fixed basis** computed once, as in SPARE, does not work well on this model: 73.6% on GSM8K at rank 16.
+**HMMT**, competition problems with answers of up to 81,920 tokens. How many answers were right, and how many were
+unfinished at the limit. "/" separates two runs:
+
+| | answers | uncompressed | rank 16 on average (default) | rank 20 on average |
+|---|---:|---:|---:|---:|
+| 9B, HMMT 2026: right | 132 | 93 / 91 | 94 / 92 | 95 / 96 |
+| unfinished | | 20 / 20 | 17 / 21 | 21 / 21 |
+| 9B, HMMT 2025: right | 120 | 96 / 95 | 95 / 97 | 95 / 98 |
+| unfinished | | 11 / 15 | 16 / 18 | 17 / 16 |
+| 4B, HMMT 2026: right | 132 | 84 / 84 | 84 / 78 | not run |
+| unfinished | | 18 / 28 | 27 / 27 | |
+
+On the 9B, over both years, the default is 0.6 ± 3.7 points above uncompressed and rank 20 is 1.8 ± 3.1 above (95%
+intervals). On the 4B the default is 2.3 ± 6.1 points below. So we see no certain loss, but **these tests cannot rule out a loss of
+a few points**.
+
+- **Code** (LiveCodeBench, 131 problems, 9B): the default solves 88 and 83, uncompressed 82 to 90 in four runs.
+- **Short math** (GSM8K, 1,000 problems): 919 on the 4B, uncompressed 919 to 922 in three runs; 946 on the 9B, uncompressed 952
+  (one run each, within chance). This test only shows big problems.
+- **Copying long text word for word is a known weak spot.** Where a chat repeats earlier text and the uncompressed model
+  is over 90% sure of the next token, ours prefers another one 11 (4B) to 18 (9B) times in 1,000.
+- **Lower ranks lose**: an average of 8 loses 10 points on HMMT, and so does a cheaper rule for dropping directions.
+
+**Other models** need ranks of their own, which the package does not bring. We measured them with the scripts in this
+repository:
+
+| | state per chat | uncompressed | right answers, against uncompressed |
+|---|---:|---:|---|
+| Qwen3.5-27B | 14.9 MiB | 144 MiB | HMMT 2026, one run each: 109 against 112 of 132, with 11 against 7 unfinished |
+| Qwen4-35B-A3B | 6.2 MiB | 60 MiB | HMMT 2026: 109 / 110 against 111 / 105 of 132; GSM8K: 966 against 968 |
+| Kimi Linear 48B (16-bit) | 8.1 MiB | 40 MiB | GSM8K only: 920 against 916 |
 
 [docs/results.md](docs/results.md) has every experiment, the comparison with other methods, and how to repeat it.
 
 ## Limits
 
-- No prefix caching of recurrent states (the launcher passes `--disable-radix-cache`) and no speculative decoding.
-- Every request still has a dense state while its prompt is processed.
-- Uneven ranks were tested on Qwen3.5-4B and 9B. Equal ranks also ran on 27B and 35B-A3B, with a simpler rule (`rotate`).
+- **Guessing ahead (MTP, speculative decoding) is off by default and experimental.** It doubles the speed of the 4B at up to
+  32 chats, but more HMMT answers stay unfinished with it. That also happens to the uncompressed model, so it is not our
+  states alone, and we are still looking for the cause. [docs/spec-dec.md](docs/spec-dec.md) has the numbers and the flags.
+- No reuse of prompts that share a beginning (the launcher passes `--disable-radix-cache`).
+- Every chat still has an uncompressed state while its prompt is processed.
+- The 27B was tested only once per setup, and Kimi Linear only on short math. Kimi Linear does not run with
+  `lowrank_qwen.serve` yet, see [docs/kimi-linear.md](docs/kimi-linear.md).
 - Tested on math, code and long chats, in English. Long documents and other languages are untested.
 - The batch scripts in `slurm/` are written for our cluster: change the log folder, the partition and `slurm/env.sh` for
   yours.
 
 ## Related work
 
-The core idea is not new. [ReBasis](https://arxiv.org/abs/2612.27979) also keeps a low-rank state per request and updates
-it at every token; its authors have released no code that we know of. New here are, as far as we know, the repair that
-makes its rule work in bf16 and choosing uneven ranks by their effect on the model's output. Also compared:
-[SPARE](https://arxiv.org/abs/2611.07552) (one fixed basis), [SinkState](https://arxiv.org/abs/2611.14246),
-[FastRebase](https://arxiv.org/abs/2612.28739) (both rebuilt from their papers) and
-[LeapQuant](https://arxiv.org/abs/2609.38166) (its authors' kernels).
+**The core idea is not new.** [ReBasis](https://arxiv.org/abs/2612.27979) (December 2026) published it before us: it also
+keeps a low-rank state per request and updates it at every token, and we use its rule for what to drop. Its authors have
+released no code that we know of. New here are, as far as we know, choosing uneven ranks by their effect on the model's
+output, and the repair that makes its rule work in 16-bit numbers. Also compared: [SPARE](https://arxiv.org/abs/2611.07552) (one fixed basis),
+[SinkState](https://arxiv.org/abs/2611.14246), [FastRebase](https://arxiv.org/abs/2612.28739) (both rebuilt from their
+papers; they collect tokens in a buffer too) and [LeapQuant](https://arxiv.org/abs/2609.38166) (its authors' kernels).
 
 ## License
 

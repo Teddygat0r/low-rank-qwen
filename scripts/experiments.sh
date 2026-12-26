@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build every basis of the study and submit its benchmark jobs.
-# Run from the repository root once artifacts/stats/{general,gsm8k}.pt exist (see README).
+# Run from the repository root once artifacts/stats/{general,gsm8k}.pt exist (see docs/results.md).
 #
 #   scripts/experiments.sh quick       # GSM8K (1000 problems) + MMLU (500 questions), every configuration
 #   scripts/experiments.sh variants    # follow-ups at rank 16/32; also needs artifacts/stats/mixed.pt
