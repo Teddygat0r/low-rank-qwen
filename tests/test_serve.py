@@ -39,6 +39,8 @@ def test_flashinfer_reads_prompts_where_our_cuda_kernels_run():
         (WITHOUT_CUDA, [], []),
         (DEFAULT_STATE, [flag, "triton"], [flag, "triton"]),
         (DEFAULT_STATE, ["--linear-attn-backend=triton"], []),
+        (DEFAULT_STATE, ["--chunked-prefill-size", "8192"], both),
+        (DEFAULT_STATE, ["--chunked-prefill-size", "65536"], []),
     ):
         command = server_command(state, "Qwen/Qwen3.5-4B", extra)[1]
         found = [word for word in command if word in (flag, "flashinfer", "triton")]

@@ -17,5 +17,6 @@ source slurm/env.sh
 #    freed while the session still uses it. The large prefill budget makes every batch fit.
 SGLANG_ARGS="--enable-streaming-session --disable-overlap-schedule"
 SGLANG_ARGS+=" --chunked-prefill-size 65536 --max-prefill-tokens 65536"
+SGLANG_ARGS+=" --linear-attn-prefill-backend triton"  # SGLang trusts FlashInfer's kernel only up to 32768 tokens
 start_server "$1"
 python scripts/chat.py --port "$PORT" --label "$1" "${@:2}"
