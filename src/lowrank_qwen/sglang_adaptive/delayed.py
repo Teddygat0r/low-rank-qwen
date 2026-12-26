@@ -597,6 +597,11 @@ class DelayedStore(StateStore):
         self.fold_groups = [
             (size, *(x[(self.columns == size).to(device)] for x in tables)) for size in self.columns.unique().tolist()
         ]
+        self.first_cut = None  # the kernel for prompts in plain CUDA, if any are turned on and it can write these states
+        if cuda.ENABLED:
+            from lowrank_qwen.sglang_adaptive.cuda import first_cut
+
+            self.first_cut = first_cut.first_cut if first_cut.can_cut(self) else None
 
     def _table(self, layer: int, mask: torch.Tensor):
         heads = mask.nonzero()[:, 0].to(self.pool.device)
@@ -687,7 +692,7 @@ class DelayedStore(StateStore):
         return rows[..., None] + torch.arange(count, device=rows.device)
 
     def _members(self, layers: slice) -> list[tuple[int, torch.Tensor, torch.Tensor]]:
-        """For every size of state in `layers`: the size, and which layers (from the start of `layers`) and heads have it."""
+        """For every size of state in `layers`: it, and which layers (from the start of `layers`) and heads have it."""
         key = layers.start, layers.stop
         if key not in self.members:  # copying them to the GPU waits for all its work, so only once
             columns = self.columns[layers]
@@ -716,14 +721,22 @@ class DelayedStore(StateStore):
                     stored[..., 0, :] = torch.cat(halves, dim=-1).float()
                 states = stored[..., : self.value_dim].mT @ stored[..., self.value_dim :]
             dense[layer, :, head] = states * last[layer, :, head].exp()[..., None]
-        buffers = self._rows(self.buffer_rows[layers].flatten(), self.period, slots)  # [layers * heads, requests, period]
+        buffers = self._rows(self.buffer_rows[layers].flatten(), self.period, slots)  # [states, requests, period]
         weights = (last - totals).exp()[..., None]
         tokens = self._read(buffers.unflatten(0, (-1, self.heads)).transpose(1, 2)).where(weights > 0, 0.0)
-        left, right = (tokens[..., : self.value_dim] * weights).flatten(0, 2), tokens[..., self.value_dim :].flatten(0, 2)
-        dense.flatten(0, 2).baddbmm_(left.mT, right)
+        left, right = tokens[..., : self.value_dim] * weights, tokens[..., self.value_dim :]
+        dense.flatten(0, 2).baddbmm_(left.flatten(0, 2).mT, right.flatten(0, 2))
         return dense
 
     def compress(self, layers, slots, dense):
+        if self.first_cut:
+            self.first_cut(self, layers, slots, dense)
+        else:
+            self.cut(layers, slots, dense)
+        self.totals[layers, slots.long()] = EMPTY
+
+    def cut(self, layers, slots, dense):
+        """`compress` without emptying the buffers, in PyTorch."""
         rows, dense = self.pool.view(-1, self.row), dense.transpose(1, 2)
         for size, layer, head in self._members(layers):
             states = dense[layer, head]
@@ -748,4 +761,3 @@ class DelayedStore(StateStore):
                 strongest = self._rows(self.strongest_rows[layers][layer, head], 1, slots)[..., 0]
                 for place, half in zip((index[..., 0], strongest), first.split(self.key_dim, dim=-1), strict=True):
                     rows[place] = F.pad(half, (0, self.row - self.key_dim))
-        self.totals[layers, slots.long()] = EMPTY

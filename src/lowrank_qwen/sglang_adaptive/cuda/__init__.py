@@ -2,7 +2,8 @@
 
 `LOWRANK_QWEN_CUDA=decode,fold` turns them on: `decode.py` and `decode.cu` read the states and append a token,
 `check.py` and `check.cu` append several guessed ones, `fold.py` writes the buffers back, with `fold.cu` and, for
-rank 16, `fold16.cu`. The layout of the pool is the same for both kinds.
+rank 16, `fold16.cu`. With either of the two, `first_cut.py` and `first_cut.cu` cut the full states after a prompt.
+The layout of the pool is the same for both kinds.
 """
 
 import os
