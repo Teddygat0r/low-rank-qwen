@@ -1066,8 +1066,9 @@ prepared but has not been run.
 - Not supported: SGLang's prefix cache for recurrent states (the server runs with
   `--disable-radix-cache`). The fused kernels need a power-of-two
   rank. The `svd` rule cannot be recorded into a CUDA graph.
-- Guessing ahead (speculative decoding, several tokens per step) works with the model's extra head (MTP) and has its own
-  page: [docs/spec-dec.md](docs/spec-dec.md).
+- Guessing ahead (speculative decoding, several tokens per step) works with the model's extra head (MTP). With int8
+  states and short prompts it is 1.1x (32 requests) to 1.2x (128 and more) as fast as dense with MTP. See its own page:
+  [docs/spec-dec.md](docs/spec-dec.md).
 - **Copying text word for word is a weak spot in chats.** Where a chat repeats earlier text (a chorus, for instance) and dense is over 90%
   sure of the next token, average 16 with rank 16 prefers another one 11 (4B) to 18 (9B) times in 1,000. This rests on 16 chats, and two or
   three of them hold most of the cases. HMMT and LiveCodeBench do not show it, and there is no benchmark for it yet.
