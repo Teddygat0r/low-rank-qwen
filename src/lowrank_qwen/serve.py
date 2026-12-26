@@ -6,7 +6,7 @@
 
 `--state` names the state format (`lowrank_qwen.adaptive.AdaptiveState`). Everything else goes to
 `sglang.launch_server` as it is. The default format needs an H100 or H200; the formats of the other two
-examples do not.
+examples do not. With speculative decoding (`--speculative-algorithm NEXTN`) the default is another one, `WITH_GUESSING`.
 """
 
 from __future__ import annotations
@@ -23,6 +23,9 @@ from lowrank_qwen import uneven
 from lowrank_qwen.adaptive import AdaptiveState
 
 DEFAULT_STATE = "adaptive-u16-rebasis-int8-w8-r16"
+WITH_GUESSING = "adaptive-u16-rebasis-int8-w12-r16"
+"""The default if the server guesses tokens ahead (MTP) and checks 4 at a time. Every write-back costs accuracy: a buffer of
+12 rows is written back every third check, after about 9 accepted tokens, one of 8 rows every second, after about 6."""
 WITHOUT_CUDA = "adaptive-u16-rebasis-bf16"
 """Average rank 16 too, but written back at every token, by Triton kernels, which are compiled for the GPU at hand."""
 
@@ -40,25 +43,51 @@ SETS_RECORDED_CHATS = (
     "--disable-decode-cuda-graph",
     "--max-running-requests",  # SGLang then records up to this many
     "--speculative-algorithm",  # SGLang then runs at most 48 chats, unless --max-running-requests says otherwise
-    "--config",  # a file that may hold any of these; the command line would win over it
 )
 """Options of SGLang with which the user, or SGLang itself, chooses how many chats to record for."""
 
 
-def cuda_kernels(config: AdaptiveState) -> str:
+def cuda_kernels(config: AdaptiveState, guessing: bool) -> str:
     """Which steps run on the kernels in `sglang_adaptive/cuda/`; the others, and all other formats, run on Triton's."""
-    built = config.period in (4, 8) and config.rule == "rebasis" and config.dtype != torch.float32
-    return "decode,fold" if built else ""
+    if config.rule != "rebasis" or config.dtype == torch.float32:
+        return ""
+    if config.period == 12:  # only the kernel that checks guesses can read 12 rows
+        return "decode" if guessing else ""
+    return "decode,fold" if config.period in (4, 8) else ""
 
 
-def chooses_recorded_chats(extra: list[str]) -> bool:
-    """Whether the user's options hold one of `SETS_RECORDED_CHATS`, perhaps shortened, which SGLang allows."""
-    names = [word.split("=")[0] for word in extra if word.startswith("--") and word != "--"]
-    return any(option.startswith(name) for name in names for option in SETS_RECORDED_CHATS)
+class Options:
+    """The user's options for SGLang, with their first values. Those in a `--config` file count too."""
+
+    def __init__(self, words: list[str]):
+        self.given, name = {}, None
+        for word in words:
+            if word.startswith("--"):
+                name, _, value = word.partition("=")
+                self.given[name] = value
+            elif name and not self.given[name]:
+                self.given[name] = word
+        if "--config" in self.given:
+            import yaml  # comes with SGLang
+
+            settings = yaml.safe_load(Path(self.given["--config"]).read_text())
+            if isinstance(settings, dict):  # SGLang says what is wrong with other files
+                in_file = {f"--{key.replace('_', '-')}": str(value) for key, value in settings.items()}
+                self.given = in_file | self.given
+
+    def get(self, option: str) -> str | None:
+        """Its value, or None. SGLang also takes shortened names."""
+        return next((value for name, value in self.given.items() if option.startswith(name)), None)
 
 
-def server_command(state: str, model: str, extra: list[str]) -> tuple[dict[str, str], list[str]]:
-    """The environment variables and the command that serve `model` with states in the format `state`."""
+def server_command(state: str | None, model: str, extra: list[str]) -> tuple[dict[str, str], list[str]]:
+    """The environment variables and the command that serve `model` with states in the format `state`, or the default."""
+    options = Options(extra)
+    guessing = options.get("--speculative-algorithm") is not None
+    if state is None:
+        # SGLang checks 4 tokens if nothing else is asked for. With 2, the kernel cannot read 12 rows.
+        four = options.get("--speculative-num-draft-tokens") in (None, "4")
+        state = WITH_GUESSING if guessing and four else DEFAULT_STATE
     config = AdaptiveState.parse(state)
     if config is None:
         raise ValueError(f"{state!r} is not a state format, expected a name like {DEFAULT_STATE}")
@@ -67,7 +96,7 @@ def server_command(state: str, model: str, extra: list[str]) -> tuple[dict[str, 
     environment = {
         "SGLANG_EXTERNAL_MODEL_PACKAGE": PLUGIN,
         "LOWRANK_QWEN_ADAPTIVE": state,
-        "LOWRANK_QWEN_CUDA": cuda_kernels(config),
+        "LOWRANK_QWEN_CUDA": cuda_kernels(config, guessing),
     }
     if config.uneven:
         environment["LOWRANK_QWEN_RANKS"] = str(uneven.cost_file(model).resolve())
@@ -76,14 +105,14 @@ def server_command(state: str, model: str, extra: list[str]) -> tuple[dict[str, 
         flags += ["--mamba-ssm-dtype", "bfloat16"]
     if config.rule == "svd":  # its solver cannot be recorded into a CUDA graph
         flags += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
-    elif not chooses_recorded_chats(extra):
+    elif all(options.get(option) is None for option in SETS_RECORDED_CHATS):
         flags += ["--cuda-graph-max-bs-decode", str(RECORDED_CHATS)]
     return environment, [sys.executable, "-m", "sglang.launch_server", "--model-path", model, *flags, *extra]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--state", default=DEFAULT_STATE)
+    parser.add_argument("--state", help=f"default: {DEFAULT_STATE}, or {WITH_GUESSING} with speculative decoding")
     parser.add_argument("--model-path", default="Qwen/Qwen3.5-4B")
     args, extra = parser.parse_known_args()
     try:
@@ -91,6 +120,7 @@ def main() -> None:
     except (ValueError, FileNotFoundError) as error:
         parser.error(str(error))
     os.environ.update(environment)
+    state = environment["LOWRANK_QWEN_ADAPTIVE"]
     # SGLang compiles kernels at startup with the `ninja` of this environment.
     os.environ["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"
     if environment["LOWRANK_QWEN_CUDA"]:
@@ -99,11 +129,11 @@ def main() -> None:
         try:
             check_machine()
         except RuntimeError as error:
-            parser.error(f"cannot serve {args.state}: {error}. Without these kernels: --state {WITHOUT_CUDA}")
+            parser.error(f"cannot serve {state}: {error}. Without these kernels: --state {WITHOUT_CUDA}")
     # SGLang only warns when a plug-in fails to import, and then serves dense states. Fail here instead.
     importlib.import_module(f"{PLUGIN}.gdn_adaptive")
     ranks = environment.get("LOWRANK_QWEN_RANKS")
-    print(f"State format: {args.state}" + (f", ranks from {ranks}" if ranks else ""), flush=True)
+    print(f"State format: {state}" + (f", ranks from {ranks}" if ranks else ""), flush=True)
     os.execv(command[0], command)
 
 
