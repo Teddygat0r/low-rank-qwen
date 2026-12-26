@@ -55,14 +55,33 @@ says `Kernels in plain CUDA: decode, fold` and `Gated DeltaNet state format acti
 
 | `--state` | what it does | state per chat (4B, 9B) | models | GPU |
 |---|---|---:|---|---|
-| `adaptive-u16-rebasis-int8-w8-r16` | **default**: rank 16 on average, 8-bit numbers, written back every 8 tokens | 5.0 MiB | 4B, 9B | H100, H200 |
-| `adaptive-u20-rebasis-int8-w8-r16` | the same with rank 20 on average: not measurably better on HMMT | 5.8 MiB | 4B, 9B | H100, H200 |
-| `adaptive-u16-rebasis-int8-w12-r16` | the default if you turn on [MTP](#limits): written back about every 9 tokens | 5.8 MiB | 4B, 9B | H100, H200 |
-| `adaptive-u16-rebasis-bf16` | rank 16 on average, 16-bit numbers, written back at every token: slower (28,116 tokens/s at 256 chats) | 6 MiB | 4B, 9B | any, tested on H200 |
+| `adaptive-u16-rebasis-int8-w8-r16` | **default**: rank 16 on average, 8-bit numbers, written back every 8 tokens | 5.0 MiB | 4B, 9B, [your own](#your-own-model) | H100, H200 |
+| `adaptive-u20-rebasis-int8-w8-r16` | the same with rank 20 on average: not measurably better on HMMT | 5.8 MiB | the same | H100, H200 |
+| `adaptive-u16-rebasis-int8-w12-r16` | the default if you turn on [MTP](#limits): written back about every 9 tokens | 5.8 MiB | the same | H100, H200 |
+| `adaptive-u16-rebasis-bf16` | rank 16 on average, 16-bit numbers, written back at every token: slower (28,116 tokens/s at 256 chats) | 6 MiB | the same | any, tested on H200 |
 | `adaptive-r16-rebasis-bf16` | rank 16 for every state, needs no measured ranks; 2.4 ± 3.5 points below uncompressed on HMMT | 6 MiB | any Qwen3.5 with Gated DeltaNet layers | any, tested on H200 |
 
 *Rank 16 on average* means that every state gets the rank it needs: 4, 8 or 16, and the most demanding ones stay
 uncompressed. The ranks for the 4B and the 9B come with the package.
+
+### Your own model
+
+For another model, or a fine-tuned one, measure it once on a GPU (4 minutes for the 0.8B, 6 for the 4B, 12 for the 27B on an
+H200):
+
+```bash
+uv run python -m lowrank_qwen.calibrate --model-path my-org/my-qwen3.5 --out my-ranks.pt
+uv run python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ranks.pt
+```
+
+- It works for dense models with the architecture of Qwen3.5 (`qwen3_5_text`), at any size. Mixture-of-experts models
+  such as 35B-A3B are refused. For Qwen4-35B-A3B use `scripts/calibrate_ranks.py` ([how](docs/results.md#uneven-ranks)).
+- The file holds what every state costs at every rank. The server picks the ranks from it, so the same file serves every
+  average rank and every `-w` setting.
+- By default it reads 24 texts: long chats and worked math problems. With `--texts my-texts.jsonl` it reads yours, one
+  `{"text": ...}` per line. Use texts like those the model will serve: ranks chosen on chats alone do clearly worse on math.
+- From Python: `lowrank_qwen.calibrate.calibrate(model_path, texts)` returns the path of the file.
+- These ranks are untested ranks: run a benchmark with long answers before you rely on them.
 
 ## How it works
 
@@ -100,13 +119,12 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
   is over 90% sure of the next token, ours prefers another one 11 (4B) to 18 (9B) times in 1,000.
 - **Lower ranks lose**: an average of 8 loses 10 points on HMMT, and so does a cheaper rule for dropping directions.
 
-**Other models** need ranks of their own, which the package does not bring. `scripts/calibrate_ranks.py` measures them on one GPU
-([how](docs/results.md#uneven-ranks)), as we did here:
+**Other models** need [ranks of their own](#your-own-model), which the package does not bring. We measured them for these:
 
 | | state per chat | uncompressed | right answers, against uncompressed |
 |---|---:|---:|---|
-| Qwen3.5-27B | 14.9 MiB | 144 MiB | HMMT 2026, one run each: 109 against 112 of 132, with 11 against 7 unfinished |
-| Qwen4-35B-A3B | 6.2 MiB | 60 MiB | only against uncompressed 16-bit states so far: HMMT 2026: 109 / 110 against 111 / 105 of 132; GSM8K: 966 against 968 |
+| Qwen3.5-27B | 14.9 MiB | 144 MiB | HMMT 2026: 109 / 108 against 112 / 111 of 132, with 11 / 11 against 7 / 8 unfinished |
+| Qwen4-35B-A3B | 6.2 MiB | 60 MiB | HMMT 2026: 109 / 110 against 118 / 109 of 132, with 14 / 13 against 9 / 12 unfinished; GSM8K: 966 against 968 with uncompressed 16-bit states |
 | Kimi Linear 48B (16-bit) | 8.1 MiB | 40 MiB | GSM8K only: 920 against 916 |
 
 [docs/results.md](docs/results.md) has every experiment, the comparison with other methods, and how to repeat it.
@@ -118,7 +136,8 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
   setup on the 4B only. [docs/spec-dec.md](docs/spec-dec.md) has the numbers and the flags.
 - No reuse of prompts that share a beginning (the launcher passes `--disable-radix-cache`).
 - Every chat still has an uncompressed state while its prompt is processed.
-- The 27B was tested only once per setup, and Kimi Linear only on short math. Kimi Linear does not run with
+- Over the 4B, 9B, 27B and Qwen4, ours solves 1.7 ± 2.9 points fewer HMMT problems than uncompressed states: within chance, but a small
+  loss is possible. Kimi Linear was tested only on short math, and does not run with
   `lowrank_qwen.serve` yet, see [docs/kimi-linear.md](docs/kimi-linear.md).
 - Tested on math, code and long chats, in English. Long documents and other languages are untested.
 - The batch scripts in `slurm/` are written for our cluster: change the log folder, the partition and `slurm/env.sh` for

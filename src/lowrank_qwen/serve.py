@@ -1,11 +1,13 @@
 """Serve a Qwen3.5 model with SGLang and per-request low-rank states.
 
     python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
+    python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ranks.pt
     python -m lowrank_qwen.serve --state adaptive-u16-rebasis-bf16 --model-path Qwen/Qwen3.5-4B
     python -m lowrank_qwen.serve --state adaptive-r16-rebasis-bf16 --model-path Qwen/Qwen3.5-27B
 
-`--state` names the state format (`lowrank_qwen.adaptive.AdaptiveState`). Everything else goes to
-`sglang.launch_server` as it is. The default format needs an H100 or H200; the formats of the other two
+`--state` names the state format (`lowrank_qwen.adaptive.AdaptiveState`). `--ranks` is a file that
+`lowrank_qwen.calibrate` wrote; Qwen3.5-4B and 9B come with theirs. Everything else goes to
+`sglang.launch_server` as it is. The default format needs an H100 or H200; the formats of the last two
 examples do not. With speculative decoding (`--speculative-algorithm NEXTN`) the default is another one, `WITH_GUESSING`.
 """
 
@@ -80,8 +82,13 @@ class Options:
         return next((value for name, value in self.given.items() if option.startswith(name)), None)
 
 
-def server_command(state: str | None, model: str, extra: list[str]) -> tuple[dict[str, str], list[str]]:
-    """The environment variables and the command that serve `model` with states in the format `state`, or the default."""
+def server_command(
+    state: str | None, model: str, extra: list[str], ranks: Path | None = None
+) -> tuple[dict[str, str], list[str]]:
+    """The environment variables and the command that serve `model` with states in the format `state`, or the default.
+
+    `ranks` is the file with the measured costs for uneven ranks; by default the one `uneven.cost_file` finds.
+    """
     options = Options(extra)
     guessing = options.get("--speculative-algorithm") is not None
     if state is None:
@@ -98,8 +105,12 @@ def server_command(state: str | None, model: str, extra: list[str]) -> tuple[dic
         "LOWRANK_QWEN_ADAPTIVE": state,
         "LOWRANK_QWEN_CUDA": cuda_kernels(config, guessing),
     }
+    if ranks and not config.uneven:
+        raise ValueError(f"{state} gives every state the same rank, so it takes no file with ranks")
+    if ranks and not ranks.is_file():
+        raise FileNotFoundError(f"no file {ranks}")
     if config.uneven:
-        environment["LOWRANK_QWEN_RANKS"] = str(uneven.cost_file(model).resolve())
+        environment["LOWRANK_QWEN_RANKS"] = str((ranks or uneven.cost_file(model)).resolve())
     flags = ["--disable-radix-cache"]  # prefix caching of recurrent states is not supported
     if config.dtype != torch.float32:  # int8 states are packed into bfloat16 numbers
         flags += ["--mamba-ssm-dtype", "bfloat16"]
@@ -114,9 +125,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--state", help=f"default: {DEFAULT_STATE}, or {WITH_GUESSING} with speculative decoding")
     parser.add_argument("--model-path", default="Qwen/Qwen3.5-4B")
+    parser.add_argument("--ranks", type=Path, help="file written by lowrank_qwen.calibrate")
     args, extra = parser.parse_known_args()
     try:
-        environment, command = server_command(args.state, args.model_path, extra)
+        environment, command = server_command(args.state, args.model_path, extra, args.ranks)
     except (ValueError, FileNotFoundError) as error:
         parser.error(str(error))
     os.environ.update(environment)

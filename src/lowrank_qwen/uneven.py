@@ -2,7 +2,7 @@
 
 Some heads forget within a few tokens and hold two or three directions, others remember for
 thousands of tokens and hold far more than 16. And an error matters much more in some heads than
-in others. `scripts/calibrate_ranks.py` measures once per model what every state costs at every
+in others. `lowrank_qwen.calibrate` measures once per model what every state costs at every
 rank; `allocate` then spends a given amount of memory where it saves the most.
 
 Memory is counted in columns: one direction of a state, `value_dim + key_dim` numbers. A state of
@@ -31,22 +31,24 @@ kernel call per layer.
 """
 
 
-def calibrated_file(model: str) -> Path:
-    """Where the calibration scripts put the costs of a model, given by name or path."""
-    return Path("artifacts/ranks") / f"{model.rstrip('/').split('/')[-1]}.pt"
+def calibrated_file(model: str | Path) -> Path:
+    """Where `lowrank_qwen.calibrate` puts the costs of a model, given by name or path, unless told otherwise."""
+    return Path("artifacts/ranks") / f"{Path(model).name}.pt"
 
 
 def cost_file(model: str) -> Path:
     """The measured costs of a model, given by name or path.
 
-    What a calibration wrote in the working directory comes first, then the costs that this package
-    ships (only `output`, the ones `load_columns` reads). Raises if there is neither.
+    What `lowrank_qwen.calibrate` wrote in the working directory comes first, then the costs that
+    this package ships (only `output`, the ones `load_columns` reads). Raises if there is neither.
     """
     calibrated = calibrated_file(model)
     for path in (calibrated, SHIPPED / calibrated.name):
         if path.is_file():
             return path
-    raise FileNotFoundError(f"no ranks for {model}: run scripts/calibrate_ranks.py, which writes {calibrated}")
+    raise FileNotFoundError(
+        f"no ranks for {model}: python -m lowrank_qwen.calibrate --model-path {model} measures them ({calibrated})"
+    )
 
 
 def ranks_for(period: int, rank_16: bool = False) -> tuple[int, ...]:
