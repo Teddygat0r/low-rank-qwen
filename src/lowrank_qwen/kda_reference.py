@@ -118,20 +118,26 @@ def set_rule(model: torch.nn.Module, rule: Rule | None) -> None:
         layer.own_rule = None if rule is None else functools.partial(rule, i)
 
 
-def cut_every(period: int, columns: torch.Tensor, full: int = 64) -> Rule:
+def cut_every(period: int, columns: torch.Tensor, weights=None, full: int = 64) -> Rule:
     """States cut back to their best approximation every `period` tokens, exact in between.
 
-    `columns` `[layers, heads]` holds the ranks; a state with `full` columns stays dense (`uneven.DENSE`).
+    `columns` `[layers, heads]` holds the ranks; a state with `full` columns stays dense (`uneven.DENSE`). `weights`: factors for
+    the value and the key coordinates `[layers, heads, ...]`, and the approximation is the best one after multiplying by them.
     """
 
     def rule(layer, *tokens):
         ranks = columns[layer].to(tokens[0].device)
 
         def cut(_, states):
-            directions = torch.linalg.eigh(states.mT @ states)[1].flip(-1)
+            on_keys = 1.0
+            weighted = states
+            if weights is not None:
+                on_values, on_keys = (x[layer].to(states)[:, None] for x in weights)
+                weighted = states * on_values.mT * on_keys
+            directions = torch.linalg.eigh(weighted.mT @ weighted)[1].flip(-1)
             kept = torch.arange(directions.shape[-1], device=ranks.device) < ranks[:, None]
             directions = directions * (kept | (ranks == full)[:, None])[:, None, :]
-            return states @ directions @ directions.mT
+            return (states * on_keys) @ directions @ directions.mT / on_keys
 
         return kda.run(*tokens, chunk=period, after_chunk=cut)[0]
 
