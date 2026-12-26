@@ -166,9 +166,17 @@ The 9B has the same state size, and on it the original solves 93 / 91 of 132 and
 
 Over all our HMMT runs of this design, the difference from the original is -1.2 ± 2.9 points on the 4B (including runs in 16 bits, and runs where the model guesses several tokens ahead) and +0.6 ± 3.7 on the 9B. With 256 chats, state work now takes about 0.6 ms per step, down from 6.8 ms. A whole step takes 7 ms, so most of what remains is the rest of the model.
 
-![Time of one step with 256 chats: 13.0 ms for SGLang as shipped, 8.6 for LeapQuant and 7.1 for ours, with 6.8, 2.3 and 0.6 ms of state work](images/step-time.png)
+![Time of one step with 256 chats: 12.8 ms for SGLang as shipped, 8.6 for LeapQuant and 7.1 for ours, with 6.8, 2.3 and 0.6 ms of state work](images/step-time.png)
 
-*Ours was recorded with ranks 4, 8 and full size only. Allowing rank 16 adds about 0.04 ms.*
+This is what the GPU does during one step. The 24 blue blocks of SGLang as shipped are the states of the 24 Gated DeltaNet layers. In ours they shrink to thin lines, and every 8th step ends with the cut:
+
+![Timeline of all GPU kernels in one step: 24 wide state blocks in SGLang as shipped, 12.7 ms in total; thin lines in ours, 6.7 ms, or 8.1 ms with the cut](images/step-timeline.png)
+
+In a single layer, everything except the states takes as long as before:
+
+![One Gated DeltaNet layer: 428 microseconds in SGLang as shipped, 284 of them for states; 171 in ours, 18 for reading and writing states and 6 for the cut](images/one-layer.png)
+
+*Mean of the 24 layers, each with the feed-forward layer that follows it.*
 
 Be careful with the second row. Storing the *uncompressed* states in 16 bits takes one server flag, and on GSM8K it looks free: 92.0% against 92.2%. On HMMT it loses 14.9 ± 8.8 points across the 4B and 9B, with about three times as many unfinished answers. The 27B, run once this way, loses 9.5 ± 8.1. We suspect the repeated rounding of the whole state at every token, though we have not proved it. If you serve one of these models with 16-bit states, test it on long answers.
 
