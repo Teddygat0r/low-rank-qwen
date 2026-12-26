@@ -34,6 +34,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpForCausalLM,
     Qwen4ExpTextConfig,
     Qwen4ExpTextGatedDeltaNet,
+    Qwen4ExpTextNGramEmbedding,
     Qwen4ExpTextQSAIndexer,
 )
 
@@ -113,7 +114,6 @@ def load_model(name: str = MODEL_NAME, device: str = "cuda"):
     if settings["model_type"] == "qwen4_moe":
         Qwen4ExpTextQSAIndexer.forward = choose_tokens
         config = qwen4_config(settings["text_config"])
-        # 111 GB without the vision tower and the head that guesses ahead: one H200, but not next to a server.
         model, info = Qwen4ExpForCausalLM.from_pretrained(
             name, config=config, dtype=torch.bfloat16, output_loading_info=True
         )
@@ -121,6 +121,10 @@ def load_model(name: str = MODEL_NAME, device: str = "cuda"):
         model, info = Qwen3_5ForCausalLM.from_pretrained(name, dtype=torch.bfloat16, output_loading_info=True)
     if info["missing_keys"]:
         raise RuntimeError(f"checkpoint is missing weights: {sorted(info['missing_keys'])[:5]}")
+    for module in model.modules():
+        if isinstance(module, Qwen4ExpTextNGramEmbedding):
+            # 41 of the 111 GB, and it is looked up wherever it is: `to` leaves this table in the host's memory.
+            module.ngram_embedding._apply = lambda function, recurse=True, table=module.ngram_embedding: table
     model = model.to(device).eval()
     set_state_basis(model, None)
     return model, load_tokenizer(name)
