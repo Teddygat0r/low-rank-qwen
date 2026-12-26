@@ -1344,12 +1344,15 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/uneven.py` | uneven ranks: choosing them from the calibrated costs, and where each state goes in the pool |
 | `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode), `kernels.py` (fused Triton kernels) `delayed.py` (the same with a buffer) and `cuda/` (its kernels in plain CUDA) |
 | `src/lowrank_qwen/sglang_states.py` | what all per-request plug-ins share: the hooks into SGLang and the `StateStore` interface of a state format |
+| `src/lowrank_qwen/kda.py`, `sglang_kda/` | per-request factors for the KDA states of Kimi Linear: reference in PyTorch, store, SGLang plug-in |
 | `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |
 | `src/lowrank_qwen/spectra.py`, `formats.py` | recorded singular values, the ranks that follow; size and memory traffic of every format |
 | `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |
 | `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `buffer_speed`, `kernel_race` with `race_kernels` and `fetch_kernels.sh` (published kernels, one by one), `kernel_profile` and `ncu_report` (Nsight Compute), `server_profile`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
 | `docs/published_kernels.md` | links, licences and speeds of the published kernels |
 | `docs/hmmt-analysis.md` | why the score on HMMT dropped, and the weighted cut |
+| `docs/spec-dec.md` | guessing ahead (MTP) on low-rank states |
+| `docs/kimi-linear.md` | low-rank states for Kimi Linear: how, checks, speed |
 | `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
 
 `artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.
