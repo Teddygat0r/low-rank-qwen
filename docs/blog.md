@@ -108,9 +108,9 @@ A state's *own* best 16 directions keep 99.3% of its energy, but one shared set 
 
 ## Attempt 2: directions that follow the chat
 
-We then gave each chat its own `L` and `R` and updated them at every token. Writing is easy in this form: the new token's key pattern and value become one more column in `R` and `L`. But then there are 17 directions where there is room for 16, and one has to go. Do this badly and the errors add up over thousands of tokens.
+We then gave each chat its own `L` and `R` and updated them at every token. Writing is easy in this form: the new token's key pattern and value become, in effect, one more column in `R` and `L`. But then there are 17 directions where there is room for 16, and one has to go. Do this badly and the errors add up over thousands of tokens.
 
-The columns as stored are a poor guide to which one. Two columns can point almost the same way and share one strong direction between them, or a column can look weak while holding part of something important. The textbook answer is a singular value decomposition (SVD). It rewrites the same matrix as directions at right angles to each other, sorted by strength, so you can drop the weakest and lose as little as possible. It scored 92.5% on GSM8K, level with the original. It also took about 19 times as long as the full-size update it was meant to replace.
+The columns as stored are a poor guide to which one. One strong direction can be spread over several columns, so even the weakest-looking column may hold part of it. The textbook answer is a singular value decomposition (SVD). It rewrites the same matrix as directions at right angles to each other, sorted by strength, so you can drop the weakest and lose as little as possible. It scored 92.5% on GSM8K, level with the original. It also took about 19 times as long as the full-size update it was meant to replace.
 
 We tried two cheaper rules:
 
@@ -155,7 +155,7 @@ It also cost 3 to 5 points on HMMT, in 32-bit, 16-bit and 8-bit numbers alike.
 
 We traced the loss to a shortcut in our kernel. It works on the stored columns plus the 8 buffered tokens, padded to a power of two. Rank 8 fits into 16 rows. Rank 16 needs 24, which pads to 32 and takes about three times as long. To keep the kernel fast we had removed rank 16 from the menu, leaving 4, 8 and full size. That pushed 192 more states down to rank 8, and it doubled the drift, our measure of how far the next-token probabilities move from the original's. Waiting 8 tokens between cuts *reduced* drift when the ranks stayed the same, because the state gets cut less often.
 
-We rewrote the kernels in CUDA, NVIDIA's own GPU language, which gives finer control than the Triton language we had used. There, rank 16 costs at most 1.5% of the decoding speed, and put it back. The runs with rank 16 score 3.7 ± 2.3 points above the runs without, and level with the original.
+We rewrote the kernels in CUDA, NVIDIA's own GPU language, instead of the higher-level Triton. In CUDA, rank 16 costs at most 1.5% of the decoding speed, so we put it back. The runs with rank 16 score 3.7 ± 2.3 points above the runs without, and level with the original.
 
 We also looked for rare accidents behind the lost points, such as a miscopied number. On HMMT we found a small, steady noise on every token, mostly where the model was choosing between several plausible next words. It wrote "Wait" a little less often and "So" a little more. The compressed model made the same kinds of mistakes as the original, more often.
 
