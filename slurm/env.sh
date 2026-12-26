@@ -61,6 +61,8 @@ EOF
 start_server() {
     local config=$1
     : "${MODEL:=Qwen/Qwen3.5-4B}" "${MAX_BATCH:=256}"
+    # Its tokenizer is code in the model's repository. The weights alone take 92 GiB: use MEM_FRACTION=0.85 or so.
+    if [[ "$MODEL" == *Kimi-Linear* ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --trust-remote-code"; fi
     case "$config" in
     dense) ;;
     dense-bf16) SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16" ;;
@@ -79,6 +81,7 @@ start_server() {
     dense-replay-bf16) SGLANG_ARGS="${SGLANG_ARGS:-} --enable-linear-replayssm --mamba-ssm-dtype bfloat16" ;;
     adaptive-*)
         export SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_adaptive
+        if [[ "$MODEL" == *Kimi-Linear* ]]; then SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_kda; fi
         export LOWRANK_QWEN_ADAPTIVE="$config"
         # Read for uneven ranks (adaptive-u...); written by scripts/calibrate_ranks.py.
         export LOWRANK_QWEN_RANKS="$PWD/artifacts/ranks/$(basename "${MODEL:-Qwen3.5-4B}").pt"
