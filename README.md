@@ -1048,12 +1048,80 @@ To repeat it: `scripts/experiments.sh 27b ranks`, `speed`, `profile` and `code C
 at 49,152 tokens to fit into jobs of 30 minutes; dense solves 96 of 131, with 21 answers cut off). `hmmt CONFIG...` is
 prepared but has not been run.
 
+### Qwen4-35B-A3B
+
+Qwen4 keeps the Gated DeltaNet layers of Qwen3.5: 30 of its 40 layers, with 32 states of 128 x 128 each, so 960 states per
+request. New are sparse attention in the other 10 layers (an indexer picks at most 2048 earlier tokens), four residual streams
+and a table of n-grams (41 of the 114 GB of weights), which SGLang keeps in the host's memory; reading it takes 0.1 ms per
+step. The plug-in needed one change: it sets the state layout on the class that both models inherit from.
+
+**The gain hardly shrinks with long prompts,** unlike on Qwen3.5, because attention hardly grows: with 64k tokens per prompt
+instead of 128, 16 requests decode only 2% slower (1757 and 1786 tokens per second). But the states are a smaller part of a
+step: the experts take half of it.
+
+Tokens per second on one H200, median of 3 runs (2 for 4k prompts and longer), dense in bf16 with the FlashInfer kernel, all
+with `--qsa-indexer-dtype fp8_e4m3`:
+
+| requests x prompt tokens | 1 x 128 | 32 x 128 | 128 x 128 | 256 x 128 | 512 x 128 | 128 x 4k | 32 x 16k | 16 x 64k | state per request |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| dense, bf16 | 185 | 2755 | 7099 | 10296 | 14823 | 6936 | 2779 | 1708 | 30 MiB |
+| ours, bf16 |  | 2877 | 7825 | 11933 |  | 7678 | 2907 |  | 11.3 MiB |
+| ours, int8 | 196 | 2864 | 7874 | 12025 | 18619 | 7715 | 2915 | 1757 | 6.2 MiB |
+| *ours, int8, against dense* | 1.06x | 1.04x | 1.11x | 1.17x | 1.26x | 1.11x | 1.05x | 1.03x | |
+
+Each server was started once, dense at 32 to 256 requests twice (within 1%). **Reading the prompts is slower with ours:** 1.28 s
+instead of 0.87 s for 256 short ones, 14.9 s instead of 12.9 s for 32 of 16k tokens, but level for 16 of 64k. Dense uses
+SGLang's recorded graphs and FlashInfer's kernel for prompts, which the plug-in switches off; which of the two matters more
+is not measured.
+
+Milliseconds per decode step (kernels on two GPU streams overlap, so the parts add up to more than the step):
+
+| | states | experts | attention, with choosing tokens | step |
+|---|---:|---:|---:|---:|
+| 32 requests, prompts of 128 tokens: dense | 0.54 | 8.0 | 0.38 | 12.1 |
+| 32 requests, prompts of 16k tokens: dense | 0.54 | 7.6 | 0.76 | 12.0 |
+| 32 requests, prompts of 16k tokens: ours, int8 | 0.17 | 7.5 | 0.75 | 11.5 |
+| 256 requests, prompts of 128 tokens: dense | 4.38 | 14.0 | 0.96 | 24.7 |
+| 256 requests, prompts of 128 tokens: ours, bf16 | 0.95 | 13.9 | 0.96 | 21.3 |
+| 256 requests, prompts of 128 tokens: ours, int8 | 0.69 | 13.9 | 0.97 | 21.0 |
+| 512 requests, prompts of 128 tokens: dense | 8.56 | 15.7 | 1.66 | 34.7 |
+| 512 requests, prompts of 128 tokens: ours, int8 | 1.27 | 15.6 | 1.66 | 27.5 |
+
+GSM8K, 1000 problems, paired by problem: dense 96.8%, int8 96.6% (-0.2 ± 0.8), bf16 96.7% (-0.1 ± 0.9). **Longer answers are
+untested** (HMMT, LiveCodeBench), and GSM8K was too easy to show the losses we found there on Qwen3.5.
+
+Against the PyTorch reference (12 prompts, 96 tokens each): share of the server's tokens that it would also pick, and mean
+difference of their log-probabilities:
+
+| server | reference in the same format | dense reference |
+|---|---:|---:|
+| dense | | 97.9%, 0.031 |
+| every state stored dense (`adaptive-u64-rebasis-bf16-w8`) | 97.9%, 0.033 | 97.8%, 0.031 |
+| bf16, average 16 | 97.6%, 0.040 | 98.0%, 0.039 |
+| int8, average 16 (8 prompts, reference in bf16) | 97.5%, 0.041 | 97.8%, 0.038 |
+| bf16, every state at rank 4 | **97.4%, 0.041** | 96.0%, 0.072 |
+
+At average 16 the compression changes less than the noise between server and reference, so only the last row shows that the
+plug-in computes what it should. On Qwen3.5-4B the noise is at most 0.008; here it is larger probably because SGLang rounds
+Qwen4's keys and values to 4 bits and the reference does not.
+
+The ranks come from `scripts/calibrate_ranks.py` as on the other models (10 seconds per text). Qwen4's states are a little harder to
+compress: 2.2% of their energy lies outside 16 directions, 0.9 to 1.3% on Qwen3.5. Two of the 24 texts cause most of the estimated
+error, so more texts could give better ranks.
+
+    export MODEL=/path/to/Qwen4-35B-A3B MEM_FRACTION=0.85 LOWRANK_QWEN_CUDA=decode,fold SGLANG_ARGS="--qsa-indexer-dtype fp8_e4m3"
+    sbatch -p background --time=00:10:00 slurm/python.sbatch scripts/calibrate_ranks.py --model $MODEL --part 0/1  # then --merge
+    GSM8K=1000 sbatch -p background --time=00:15:00 slurm/throughput.sbatch adaptive-u16-rebasis-int8-w8-r16
+
+`$MODEL` is a folder with the weights and `tokenizer-compat/`; nothing in it is run as code. Images are switched off, and guessing
+ahead (MTP) is not supported.
+
 ### Limits
 
 - `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is much better. That uneven
   ranks lose nothing on HMMT holds to about 2 points at average 16 and 4 points at average 12: 63 problems and 3
   runs per model cannot show less.
-- Uneven ranks are calibrated per model, on the 4B, 9B and 27B so far, and only built for `rebasis`.
+- Uneven ranks are calibrated per model, on the 4B, 9B, 27B and Qwen4-35B-A3B so far, and only built for `rebasis`.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
   the price of the extra prompt work.
