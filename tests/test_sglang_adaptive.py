@@ -426,3 +426,25 @@ def test_fused_gram_schmidt_matches_the_reference():
     left, right = adaptive.factor(states.cuda(), RANK, orthonormal=kernels.gram_schmidt)
     expected_left, expected_right = adaptive.factor(states.cuda(), RANK)
     assert relative_error(adaptive.expand(left, right), adaptive.expand(expected_left, expected_right)) < 1e-3
+
+
+@pytest.mark.parametrize("family", ["qwen3_5.Qwen3_5TextConfig", "qwen4_exp.Qwen4ExpTextConfig"])
+def test_state_pool_of_every_model_family(plugin, family, monkeypatch):
+    """SGLang reads the shape of the recurrent states from the model's configuration."""
+    import importlib
+
+    from sglang.srt.configs import qwen3_next
+
+    monkeypatch.setattr(qwen3_next, "linear_attn_tp_size", lambda: 1)  # otherwise from a running server
+    module, name = family.split(".")
+    config = getattr(importlib.import_module(f"sglang.srt.configs.{module}"), name)(
+        num_hidden_layers=8,
+        full_attention_interval=4,
+        linear_num_key_heads=KEY_HEADS,
+        linear_num_value_heads=HEADS,
+        linear_key_head_dim=KEY_DIM,
+        linear_value_head_dim=VALUE_DIM,
+    )
+    params = config.mamba2_cache_params
+    assert params.shape.temporal == (HEADS, VALUE_DIM + KEY_DIM, RANK)
+    assert list(params.layers) == [0, 1, 2, 4, 5, 6]

@@ -55,12 +55,18 @@ EOF
 # most MAX_BATCH=256 MEM_FRACTION=0.65.
 # Other engines, installed by scripts/setup_engines.sh: `vllm[-bf16]`, `vllm-replay[-bf16]` (with ReplaySSM) and
 # `trtllm[-bf16]`. They speak the OpenAI protocol, so $ENGINE is `openai` for them and `sglang` otherwise.
+# For Qwen4, $MODEL is a folder (it needs MEM_FRACTION=0.85): scripts and servers use the plain tokenizer inside it.
 # $MAX_BATCH (default 256) is the most requests that run at once. Every server gets the same limits.
 # Extra server flags go in $SGLANG_ARGS or $ENGINE_ARGS. Sets $PORT and stops the server when the job script exits. Fails if a
 # low-rank state was requested but not loaded.
 start_server() {
     local config=$1
     : "${MODEL:=Qwen/Qwen3.5-4B}" "${MAX_BATCH:=256}"
+    if [ -d "$MODEL/tokenizer-compat" ]; then
+        # Qwen4: its own tokenizer and image processor are code in the model's folder, which we do not run. Loading its
+        # 256 experts from memory-mapped files takes 7 minutes.
+        SGLANG_ARGS="${SGLANG_ARGS:-} --disable-multimodal --tokenizer-path $MODEL/tokenizer-compat --weight-loader-disable-mmap"
+    fi
     case "$config" in
     dense) ;;
     dense-bf16) SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16" ;;
