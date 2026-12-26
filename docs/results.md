@@ -264,6 +264,9 @@ Dense bf16 is SGLang's own Triton kernel; with FlashInfer's kernel the 4B solves
 float32 4B solves 85 and 84, with 18 and 24 unfinished ([spec-dec.md](spec-dec.md#hmmt-and-livecodebench)). These two runs also count as dense
 float32 for the 4B below, which makes four.
 
+LeapQuant (int8 states of full size, its authors' kernels) solves 83 and 83 on the 4B, with 23 and 22 unfinished, and 92 and 93 on
+the 9B, with 19 and 20 unfinished (HMMT 2026, SGLang 1.0.1).
+
 Points against dense float32, paired by problem, with a 95% interval:
 
 | | problems | solved | unfinished |
@@ -271,6 +274,9 @@ Points against dense float32, paired by problem, with a 95% interval:
 | **dense bf16**, 4B | 33 | **-15.0 ± 8.0** | **+31.4 ± 10.2** |
 | **dense bf16**, 9B | 33 | **-14.8 ± 10.2** | **+26.9 ± 12.3** |
 | **dense bf16**, both models | 33 | **-14.9 ± 8.8** | **+29.2 ± 11.0** |
+| LeapQuant, 4B | 33 | -0.9 ± 2.9 | +0.4 ± 2.9 |
+| LeapQuant, 9B | 33 | +0.4 ± 3.2 | -0.4 ± 3.4 |
+| LeapQuant, both models | 33 | -0.3 ± 2.5 | +0.0 ± 1.7 |
 | average 16, 4B: int8, bf16, and int8 with MTP and 12 rows | 33 | -1.2 ± 2.9 | +4.0 ± 3.4 |
 | average 16, 9B, both years | 63 | +0.6 ± 3.7 | +1.2 ± 4.4 |
 | average 16, 27B | 33 | -2.3 ± 7.1 | +3.0 ± 4.3 |
