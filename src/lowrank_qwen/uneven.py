@@ -20,6 +20,9 @@ import torch
 DENSE = 64
 """Columns of a dense 128 x 128 state."""
 
+SHIPPED = Path(__file__).parent / "ranks"
+"""Measured costs of Qwen3.5-4B and 9B, so that uneven ranks work without a calibration."""
+
 RANKS = (4, 8, 16)
 """Ranks to choose from besides dense. The fused kernel needs powers of two, and is slow above 16.
 
@@ -28,9 +31,22 @@ kernel call per layer.
 """
 
 
-def cost_file(model: str) -> Path:
-    """Where `scripts/calibrate_ranks.py` puts the costs of a model, given by name or path."""
+def calibrated_file(model: str) -> Path:
+    """Where the calibration scripts put the costs of a model, given by name or path."""
     return Path("artifacts/ranks") / f"{model.rstrip('/').split('/')[-1]}.pt"
+
+
+def cost_file(model: str) -> Path:
+    """The measured costs of a model, given by name or path.
+
+    What a calibration wrote in the working directory comes first, then the costs that this package
+    ships (only `output`, the ones `load_columns` reads). Raises if there is neither.
+    """
+    calibrated = calibrated_file(model)
+    for path in (calibrated, SHIPPED / calibrated.name):
+        if path.is_file():
+            return path
+    raise FileNotFoundError(f"no ranks for {model}: run scripts/calibrate_ranks.py, which writes {calibrated}")
 
 
 def ranks_for(period: int, rank_16: bool = False) -> tuple[int, ...]:

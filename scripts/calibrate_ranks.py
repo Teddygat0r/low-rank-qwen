@@ -27,6 +27,7 @@ from pathlib import Path
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from lowrank_qwen import uneven
 from lowrank_qwen.data import text_sequences
 from lowrank_qwen.hf_reference import l2norm, linear_attention_layers, load_model
 
@@ -132,7 +133,7 @@ def main() -> None:
     parser.add_argument("--merge", action="store_true", help="average the texts that all parts have measured")
     args = parser.parse_args()
 
-    path = Path(f"artifacts/ranks/{args.model.split('/')[-1]}.pt")
+    path = uneven.calibrated_file(args.model)
     if args.merge:
         merge(path)
         return

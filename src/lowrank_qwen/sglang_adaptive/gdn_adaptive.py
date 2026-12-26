@@ -22,14 +22,15 @@ does the wiring):
 Uneven ranks (`adaptive-u16-rebasis[-bf16]`, see `lowrank_qwen.uneven`) use the same pool, but its
 heads and columns lose their meaning: a slot is one stretch of memory per layer, and
 `UnevenStore` knows where in it each state lies. They need the costs that
-`scripts/calibrate_ranks.py` measures, in the file named by `LOWRANK_QWEN_RANKS`.
+`scripts/calibrate_ranks.py` measures, in the file named by `LOWRANK_QWEN_RANKS` (`uneven.cost_file`).
 
 Otherwise no calibration and no basis file are needed. Not supported: prefix caching of
 recurrent states (hence `--disable-radix-cache`). The `svd` rule calls a solver, which cannot be
-recorded into a CUDA graph: add `--disable-cuda-graph` for it.
+recorded into a CUDA graph: add `--disable-decode-cuda-graph --disable-prefill-cuda-graph` for it.
+`python -m lowrank_qwen.serve` sets all of this.
 
 Speculative decoding (`--speculative-algorithm NEXTN --speculative-eagle-topk 1`, in our scripts `-mtp3` after the name
-of the configuration) works with states that are cut back every few tokens, in float32 and bfloat16 (`guessing.py`).
+of the configuration) works with states that are cut back every few tokens (`guessing.py`); int8 needs the CUDA kernels.
 """
 
 from __future__ import annotations
