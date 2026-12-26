@@ -508,7 +508,9 @@ The rows with `-r16` use our CUDA kernels, the row `-w8` still the Triton ones. 
     16,724 tokens per second at 32 x 128 and 31,655 against 31,596 at 256 x 128 (job 26104).
   - The answers are as good as before: 921 of 1000 GSM8K problems against 928 and 922 in two runs of the old code, with MTP
     923 against 920. New and old answers are as far apart as two runs of the old code (mean gap of the log-probabilities
-    0.0066 and 0.0062; after prompts of 16k tokens 0.0071 and 0.0083; job 25983). HMMT was not repeated.
+    0.0066 and 0.0062; after prompts of 16k tokens 0.0071 and 0.0083; job 25983).
+    HMMT 2026 agrees: 82 and 81 of 132 solved with 24 and 29 unfinished, against 84 and 78 with 27 and 27 for the old code
+    (jobs 26190 and 26191).
   - A chat's next turns also gain: 32 chats of 12 turns with the state carried take 27 to 29 s instead of 33 to 42 s, three runs
     each (job 26105).
   - Temporary memory on the 4B: 48 MiB per new prompt. Reading back the states of prompts that continue takes 112 MiB for
@@ -1348,11 +1350,11 @@ Seconds until all are read, median of 5 runs (3 to 7 for long ones and the old c
 |---|---:|---:|---:|---:|---:|---|
 | SGLang as shipped (float32) | 0.068 | 0.181 | 0.844 | 3.10 | 12.9 | 26053, long prompts 25956 |
 | SGLang, bf16 | 0.068 | 0.180 | 0.850 | 3.23 | 13.6 | 25956 |
-| ours before | 0.134 | 0.326 | 1.39 | 3.82 | 15.8 | 25978 |
+| ours before | 0.08 | 0.22 | 1.11 | 3.33 | 13.9 | 25956 |
 | **ours, int8** | **0.062** | **0.170** | **0.820** | **3.07** | **12.9** | 26053, long prompts 25978 |
 
 Compare short prompts only within a job: they depend on how busy the CPU is. In job 25978 our new code took 0.090, 0.201 and
-0.872 s for them, and in the first measurements the old one 1.28 s for 256 short prompts and 14.9 s for 32 of 16k tokens.
+0.872 s for them and the old one 0.134, 0.326 and 1.39 s, and 15.8 s for 32 prompts of 16k tokens.
 
 Milliseconds per decode step (kernels on two GPU streams overlap, so the parts add up to more than the step):
 
