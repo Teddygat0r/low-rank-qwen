@@ -6,7 +6,7 @@ Three quarters of Qwen3.5's layers are Gated DeltaNet layers, a kind of linear a
 memory, the *recurrent state*, instead of a growing key-value cache: 48 MiB per chat on Qwen3.5-4B and 9B, all of it
 read and written for every token. This repository stores each state as two thin matrices (a *low-rank* form) that follow
 the chat as it is decoded. The states get almost 10 times smaller. With 256 chats at once, decoding is 1.8 times as fast as
-in SGLang as shipped, and our tests on long competition problems (HMMT) find no fewer right answers.
+in SGLang as shipped, and on long competition problems (HMMT) we measure no loss of right answers.
 
 | Qwen3.5-4B on one H200 | state per chat | HMMT: right of 132, two runs | tokens/s, 1 chat | 32 chats | 256 chats |
 |---|---:|---:|---:|---:|---:|
