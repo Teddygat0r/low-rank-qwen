@@ -11,8 +11,9 @@ agrees with. So a check has to give the output of `tokens` tokens per request, a
 
 How many tokens were accepted is only known on the GPU, and waiting for it would cost time. So `before_check` counts on
 the CPU the most rows that each request can have, and a request it does not know may have a full buffer. If a buffer had
-no room in spite of that, `check` would leave it alone and count the case. `accept` counts its calls on the GPU, as SGLang
-can record it in a CUDA graph. A write-back sends both counts to the CPU, and a later one raises an error if they are wrong.
+no room in spite of that, `check` would leave it alone and count the case. `accept` counts its calls on the GPU, as
+SGLang can record it in a CUDA graph. A write-back sends both counts to the CPU, and a later one raises an error if they
+are wrong.
 
 The kernel below takes float32 and bfloat16 and any rank. With `LOWRANK_QWEN_CUDA=decode,fold` the kernels in `cuda/`
 take bfloat16 and int8; int8 needs them. See docs/spec-dec.md.
@@ -269,7 +270,7 @@ class GuessingStore(DelayedStore):
         self.write_back(slots)
 
     def write_back(self, slots):
-        """Afterwards the buffers count as empty. Nobody reads `totals` from `filled` on, so there is no need to reset it."""
+        """Afterwards the buffers count as empty. Nobody reads `totals` from `filled` on, so it needs no reset."""
         if self.cuda:
             self.cuda.close(self, slots)
         else:

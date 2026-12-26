@@ -1,4 +1,4 @@
-// The small steps around a check of guessed tokens (`check.cu`, `guessing.py`). Each replaces several PyTorch operations.
+// The small steps around a check of guessed tokens (`check.cu`, `guessing.py`). Each replaces several PyTorch calls.
 // Compiled with -DHEADS -DPERIOD.
 #include <cstdint>
 

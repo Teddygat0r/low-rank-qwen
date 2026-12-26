@@ -3,11 +3,12 @@
     python scripts/server_profile.py --port 30000 --label dense-bf16
     python scripts/server_profile.py --port 30000 --label dense-mtp3-bf16 --text aime --points 32x128 128x128 32x16384
 
-For each point `REQUESTSxPROMPT` decodes that many requests at once and has the server record `--steps` steps in the middle
-(every kernel, also those inside CUDA graphs). Prints milliseconds per step by group and the longest kernels, and saves both
-to `<out-dir>/server-profile/<label>[-<point>].json`. Recording slows the server down a little, so only compare shares and
-kernels. With speculative decoding a step is one check of the guesses: guessing, the target model's pass over all of
-them, and undoing the wrong ones. It is then also split into the target's pass and the rest.
+For each point `REQUESTSxPROMPT` decodes that many requests at once and has the server record `--steps` steps in the
+middle (every kernel, also those inside CUDA graphs). Prints milliseconds per step by group and the longest kernels, and
+saves both to `<out-dir>/server-profile/<label>[-<point>].json`. Recording slows the server's CPU loop down, by up to
+half with few requests: compare kernels, not the time in which nothing runs. With speculative decoding a step is one
+check of the guesses: guessing, the target model's pass over all of them, and undoing the wrong ones. It is then also
+split into the target's pass and the rest.
 """
 
 import argparse
@@ -42,7 +43,9 @@ def group(name: str) -> str:
     return next((label for label, pattern in GROUPS if re.search(pattern, name, re.IGNORECASE)), "other")
 
 
-async def record(url: str, batch: list[list[int]], folder: str, steps: int, wait: float, new_tokens: int, cpu: bool) -> list:
+async def record(
+    url: str, batch: list[list[int]], folder: str, steps: int, wait: float, new_tokens: int, cpu: bool
+) -> list:
     """Records `steps` steps, `wait` seconds after sending the prompts. Returns the answers."""
     decoding = asyncio.create_task(decode(url, SGLang, batch, new_tokens))
     await asyncio.sleep(wait)
@@ -74,7 +77,7 @@ def recorded_kernels(folder: str, keep: Path | None = None) -> list[dict]:
 
 
 def target_pass(events: list[dict]) -> float:
-    """Milliseconds from the first state kernel of every check to its undoing: the target model without its first few kernels."""
+    """Milliseconds from the first state kernel of every check to its undoing: nearly all of the target model's pass."""
     total, started = 0.0, None
     for e in events:
         kind = group(e["name"])
@@ -105,7 +108,7 @@ def main() -> None:
     parser.add_argument("--text", default="gsm8k", help="what the prompts are made of, see scripts/throughput.py")
     parser.add_argument("--steps", type=int, default=32, help="a multiple of every write-back period")
     parser.add_argument("--new-tokens", type=int, default=800)
-    parser.add_argument("--cpu", action="store_true", help="record the CPU too and keep the trace; slows the server down")
+    parser.add_argument("--cpu", action="store_true", help="record the CPU too and keep the trace; slower still")
     parser.add_argument("--out-dir", default="results")
     args = parser.parse_args()
 

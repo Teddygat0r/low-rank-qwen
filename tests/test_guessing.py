@@ -226,7 +226,8 @@ def test_guessing_is_one_token_at_a_time(kind, directions):
             assert worst[f"{what}, guessing to one by one"] < 1.25 * max(controls), worst
         # Rounding every write-back to 16 or 8 bits is 0.011 or 0.033 off here with one token at a time.
         assert directions is None or to_truth < (0.04 if "int8" in kind else 0.02), worst
-        assert to_truth < 1.1 * max(worst["output, one by one to float64"], worst["states, one by one to float64"]), worst
+        one_by_one = max(worst["output, one by one to float64"], worst["states, one by one to float64"])
+        assert to_truth < 1.1 * one_by_one, worst
 
 
 def test_a_full_buffer_is_left_alone(kind):

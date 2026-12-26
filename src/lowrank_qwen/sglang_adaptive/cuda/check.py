@@ -1,4 +1,4 @@
-"""The check of guessed tokens in plain CUDA (`check.cu`) and the small steps around it, for `guessing.GuessingStore`."""
+"""The check of guessed tokens in plain CUDA (`check.cu`) and the small steps around it, for `GuessingStore`."""
 
 import torch
 
