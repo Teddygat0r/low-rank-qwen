@@ -155,7 +155,7 @@ def _append_kernel(
         p_totals = totals + (slot * HEADS + i_head) * PERIOD
         # Only rows of earlier tokens may be read, by a mask: another program of the same state may have
         # stored this token already.
-        filled, o_t = tl.load(position), tl.arange(0, PERIOD)
+        filled, o_t = tl.load(position), tl.arange(0, 16 if PERIOD == 12 else PERIOD)
         total = tl.load(p_totals + o_t, mask=o_t < filled, other=0.0)
         before = tl.minimum(tl.min(total, axis=0), 0.0)  # totals only fall
 
