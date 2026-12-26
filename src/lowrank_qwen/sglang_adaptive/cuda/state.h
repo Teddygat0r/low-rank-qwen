@@ -1,5 +1,5 @@
-// What `decode.cu` (one token) and `check.cu` (several guessed ones) share: where the states of a layer are, fetching and
-// multiplying their rows, and writing new ones. `delayed.py` describes the layout of the pool.
+// What `decode.cu` (one token) and `check.cu` (several guessed ones) share: where the states of a layer are, fetching
+// and multiplying their rows, and writing new ones. `delayed.py` describes the layout of the pool.
 //
 // Compiled with -DINT8=0/1 -DPERIOD=4/8 -DHEADS -DKEY_HEADS -DBIAS_BF16=0/1, with -DRANK_16=1 for layers with states of
 // rank 16, so that the others do not pay for them, and with -DTOKENS for several tokens per request.
@@ -15,7 +15,7 @@ namespace ptx = cuda::ptx;
 
 constexpr int T = TOKENS;                    // per request in one launch
 constexpr int DIM = 128;                     // of keys and values
-constexpr int NUMBERS = (2 * KEY_HEADS + HEADS) * DIM;  // of a token: the queries of all key heads, the keys, all values
+constexpr int NUMBERS = (2 * KEY_HEADS + HEADS) * DIM;  // of a token: queries of all key heads, their keys, all values
 constexpr int KEPT = PERIOD > T ? PERIOD - T : 1;       // the most tokens that a buffer holds before a launch
 constexpr int WARPS = 4;                     // per group
 constexpr int GROUPS = INT8 ? 4 : 1;         // of numbers with a scale of their own, in half a row

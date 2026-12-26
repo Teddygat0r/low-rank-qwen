@@ -21,7 +21,9 @@ def guessing_store(store, tokens):
     return guessing
 
 
-@pytest.mark.parametrize("tokens, period, bias_dtype", [(4, 8, torch.bfloat16), (2, 8, torch.float32), (4, 4, torch.bfloat16)])
+@pytest.mark.parametrize(
+    "tokens, period, bias_dtype", [(4, 8, torch.bfloat16), (2, 8, torch.float32), (4, 4, torch.bfloat16)]
+)
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
 @pytest.mark.parametrize("shape", SHAPES)
 def test_check_is_token_by_token(shape, int8, tokens, period, bias_dtype, monkeypatch):
@@ -100,7 +102,8 @@ def test_check_is_token_by_token(shape, int8, tokens, period, bias_dtype, monkey
                     for x in (out[:, t], one_by_one)
                 )
                 worst[size] = tuple(map(max, worst.get(size, (0, 0)), (off.max().item(), off_single.max().item())))
-    print(", ".join(f"size {size}: {ours:.5f}, one by one {theirs:.5f}" for size, (ours, theirs) in worst.items()), end="; ")
+    for size, (ours, theirs) in worst.items():
+        print(f"size {size}: {ours:.5f}, one by one {theirs:.5f}", end="; ")
     # The same limit as for one token (`test_cuda_decode.py`), where it is mostly the output's own rounding to bfloat16.
     assert max(ours for ours, _ in worst.values()) < 3e-3, worst
     assert store.counts[0].item() == int((~room).sum()) * heads * layers
@@ -112,13 +115,14 @@ def test_check_is_token_by_token(shape, int8, tokens, period, bias_dtype, monkey
     mine, theirs = (x.totals[:, slots.long()].double() for x in (store, single))
     allowed = 1e-6 + 1e-5 * theirs.abs() + tokens * 2**-23 * A_log.double().exp()[:, None]
     assert ((mine - theirs).abs() <= allowed)[new].all()
-    # The new rows, rounded to bfloat16, or at random to one of the two next steps of int8 (126.5 to the largest number, with
-    # a scale in bfloat16), but right on average.
+    # The new rows, rounded to bfloat16, or at random to one of the two next steps of int8 (126.5 to the largest number,
+    # with a scale in bfloat16), but right on average.
     written, exact = store._read(rows[new]), new_rows[new]
     for name, half in ("left", slice(0, DIM)), ("right", slice(DIM, None)):
         off = (written - exact)[..., half] / exact[..., half].abs().amax(-1, keepdim=True)
         print(f"{name} off by {off.abs().max():.4f}, on average {off.mean().abs():.1e}", end="; ")
-        assert off.abs().max() <= 1.01 / (126 if int8 else 256)  # half the last digit of bfloat16 is up to 2^-8 of a number
+        # Half the last digit of bfloat16 is up to 2^-8 of a number.
+        assert off.abs().max() <= 1.01 / (126 if int8 else 256)
         assert off.mean().abs() < 5e-5
     # Nothing else was touched.
     store.pool.view(-1, store.row)[rows[new]] = 0

@@ -1,8 +1,8 @@
 // `TOKENS` (2 or 4) tokens per request for the states of a layer in one launch, as the check of guessed tokens needs it
 // (`guessing.py`). Built like `decode.cu`, for the reasons given there.
 //
-// Each state is read once. The products of the state S before the check with all queries and keys are taken at once, and
-// then each token corrects those of the later ones:
+// Each state is read once. The products of the state S before the check with all queries and keys are taken at once,
+// and then each token corrects those of the later ones:
 //     S_t x = decay_t S_{t-1} x + write_t (key_t . x)
 // So the tokens depend on each other only by way of the overlaps of their keys and queries.
 //
@@ -65,7 +65,8 @@ __device__ __forceinline__ Vectors load_vectors(S& shared, const Place& at, int 
     float squares[8] = {};
 #pragma unroll
     for (int v = 0; v < VECTORS; v++) {
-        const uint2* from = reinterpret_cast<const uint2*>(at.row + v / 2 * NUMBERS + (v % 2 * KEY_HEADS + key_head) * DIM);
+        const int first = v / 2 * NUMBERS + (v % 2 * KEY_HEADS + key_head) * DIM;
+        const uint2* from = reinterpret_cast<const uint2*>(at.row + first);
         const Four numbers(from[lane]);
 #pragma unroll
         for (int i = 0; i < 4; i++) result.x[v][i] = numbers[i], squares[v] += numbers[i] * numbers[i];
@@ -131,8 +132,8 @@ __device__ __forceinline__ float first_products(uint2 row, const Vectors& vector
 
 // ---- the weights of rows ----
 
-// This thread's part of the vectors of tokens 2 pair and 2 pair + 1: lane % 4 is the query and key of the first, then of
-// the second.
+// This thread's part of the vectors of tokens 2 pair and 2 pair + 1: lane % 4 is the query and key of the first, then
+// of the second.
 __device__ __forceinline__ Parts load_parts(const Probe (&probes)[T], int pair, int lane) {
     return Parts(probes[2 * pair + (lane >> 4)], lane & 15);
 }
@@ -241,8 +242,8 @@ template <int N> struct Values {
     }
 };
 
-// The delta rule S <- decay S + write key^T, with write = beta (value - decay S key), token by token. Stores the outputs
-// and the new rows.
+// The delta rule S <- decay S + write key^T, with write = beta (value - decay S key), token by token. Stores the
+// outputs and the new rows.
 template <int N>
 __device__ __forceinline__ void take_tokens(Products<N>& state, const Values<N>& values, const float (&decay)[T],
                                             const float (&beta)[T], const float (&overlaps)[16], const Place& at,
@@ -476,8 +477,8 @@ __device__ __forceinline__ void full_size(Full& shared, const Place& at, const I
             }
         }
     }
-    // Each thread has one vector times the quad's 4 lines, and needs its own line times all vectors. Hand them out by way
-    // of this warp's part of the state, which is no longer needed.
+    // Each thread has one vector times the quad's 4 lines, and needs its own line times all vectors. Hand them out by
+    // way of this warp's part of the state, which is no longer needed.
     float4(*handed)[8][4] = reinterpret_cast<float4(*)[8][4]>(shared.stored + warp * (FULL_BYTES / WARPS));
 #pragma unroll
     for (int pair = 0; pair < PAIRS; pair++)
@@ -496,8 +497,8 @@ __device__ __forceinline__ void full_size(Full& shared, const Place& at, const I
     take_tokens(state, values, shared.gates.decay, shared.gates.beta, shared.overlaps, at, line);
 }
 
-// As `decode` in `decode.cu`, but `mixed`, `a`, `b` and `out` have `TOKENS` rows per request, and `filled` one entry per
-// slot. A request whose buffer has no room is left alone, gets zeros, and is counted in `overflows`.
+// As `decode` in `decode.cu`, but `mixed`, `a`, `b` and `out` have `TOKENS` rows per request, and `filled` one entry
+// per slot. A request whose buffer has no room is left alone, gets zeros, and is counted in `overflows`.
 extern "C" __global__ void check(const uint16_t* __restrict__ mixed, const uint16_t* __restrict__ a,
                                  const uint16_t* __restrict__ b, const float* __restrict__ A_log,
                                  const Bias* __restrict__ dt_bias, uint16_t* __restrict__ out, char* __restrict__ pool,
