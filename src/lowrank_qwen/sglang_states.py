@@ -1,7 +1,7 @@
 """What every SGLang plug-in with its own recurrent-state format has in common.
 
 A plug-in describes its format as a `StateStore` and calls `install`. From then on, for every
-Gated DeltaNet model (Qwen3.5 and relatives):
+Gated DeltaNet model (Qwen3.5, Qwen4 and relatives):
 
 * decoding goes through `StateStore.decode`, one token per request and layer;
 * prompts run through SGLang's stock kernel on dense states that exist only during that
