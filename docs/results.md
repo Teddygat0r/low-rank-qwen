@@ -257,8 +257,8 @@ each answered 4 times per run, with up to 81,920 tokens per answer. All runs, de
 | unfinished | | 18, 28 | **65, 62** | 27, 27 | 28, 35, 26, 30 |
 | 27B, HMMT 2026: solved | 132 | 112 | not run | 109 | not run |
 | unfinished | | 7 | | 11 | |
-| Qwen4-35B-A3B, HMMT 2026: solved | 132 | 111, 105 | not run | 109, 110 | not run |
-| unfinished | | 13, 15 | | 14, 13 | |
+| Qwen4-35B-A3B, HMMT 2026: solved | 132 | not run | 111, 105 (FlashInfer) | 109, 110 | not run |
+| unfinished | | | 13, 15 | 14, 13 | |
 
 Dense bf16 is SGLang's own Triton kernel; with FlashInfer's kernel the 4B solves 63 and 67, with 63 and 60 unfinished. With MTP the dense
 float32 4B solves 85 and 84, with 18 and 24 unfinished ([spec-dec.md](spec-dec.md#hmmt-and-livecodebench)). These two runs also count as dense
@@ -280,7 +280,7 @@ Points against dense float32, paired by problem, with a 95% interval:
 | average 16, 4B: int8, bf16, and int8 with MTP and 12 rows | 33 | -1.2 ± 2.9 | +4.0 ± 3.4 |
 | average 16, 9B, both years | 63 | +0.6 ± 3.7 | +1.2 ± 4.4 |
 | average 16, 27B | 33 | -2.3 ± 7.1 | +3.0 ± 4.3 |
-| average 16, Qwen4-35B-A3B | 33 | +1.1 ± 6.8 | -0.4 ± 5.0 |
+| average 16, Qwen4-35B-A3B, **against dense bf16** | 33 | +1.1 ± 6.8 | -0.4 ± 5.0 |
 | average 20, 4B | 33 | +1.1 ± 2.8 | +5.9 ± 3.8 |
 | average 20, 9B, both years | 63 | +1.8 ± 3.1 | +1.8 ± 3.2 |
 | *average 20 against average 16 (int8), both models* | 33 | +2.7 ± 3.5 | +1.8 ± 4.0 |
@@ -308,7 +308,7 @@ Memory of the recurrent states per request, in MiB:
 
 GSM8K, 1,000 problems, greedy: the 4B solves 919 to 933 in eight runs with the default of `lowrank_qwen.serve`, 924 on average, and 921 to 926
 in earlier runs of the same setup (dense: 919, 922 and 922). Recording decode steps up to 256 or 512 requests makes no difference: 919,
-919, 924 and 929 against 920, 924, 927 and 933 (jobs 25801, 25827; 25819, 25826). The 9B solves 946, dense 952, one run each (-0.6 ± 0.8 points, paired by problem). Qwen4 solves 966 (dense 968) and Kimi Linear in bf16 920 (dense 916). With MTP and 12 rows the 4B solves 924,
+919, 924 and 929 against 920, 924, 927 and 933 (jobs 25801, 25827; 25819, 25826). The 9B solves 946, dense 952, one run each (-0.6 ± 0.8 points, paired by problem). Qwen4 solves 966 (dense bf16 968) and Kimi Linear in bf16 920 (dense 916). With MTP and 12 rows the 4B solves 924,
 929 and 923 (jobs 25847, 25850). GSM8K only shows big problems.
 
 #### Are the tokens drawn as they should be?
@@ -1234,7 +1234,7 @@ Milliseconds per decode step (kernels on two GPU streams overlap, so the parts a
 | 512 requests, prompts of 128 tokens: dense | 8.56 | 15.7 | 1.66 | 34.7 |
 | 512 requests, prompts of 128 tokens: ours, int8 | 1.27 | 15.6 | 1.66 | 27.5 |
 
-GSM8K, 1000 problems, paired by problem: dense 96.8%, int8 96.6% (-0.2 ± 0.8), bf16 96.7% (-0.1 ± 0.9). GSM8K is too
+Every dense run of Qwen4 here has bf16 states; float32 was not run. GSM8K, 1000 problems, paired by problem: dense 96.8%, int8 96.6% (-0.2 ± 0.8), bf16 96.7% (-0.1 ± 0.9). GSM8K is too
 easy to show the losses we found with long answers on Qwen3.5. **On HMMT 2026**, two runs each, int8 solves 109 and 110 of 132, dense 111 and 105:
 +1.1 ± 6.8 points ([table](#the-default-setup-on-hmmt)). LiveCodeBench was not run.
 

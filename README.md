@@ -106,7 +106,7 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
 | | state per chat | uncompressed | right answers, against uncompressed |
 |---|---:|---:|---|
 | Qwen3.5-27B | 14.9 MiB | 144 MiB | HMMT 2026, one run each: 109 against 112 of 132, with 11 against 7 unfinished |
-| Qwen4-35B-A3B | 6.2 MiB | 60 MiB | HMMT 2026: 109 / 110 against 111 / 105 of 132; GSM8K: 966 against 968 |
+| Qwen4-35B-A3B | 6.2 MiB | 60 MiB | only against uncompressed 16-bit states so far: HMMT 2026: 109 / 110 against 111 / 105 of 132; GSM8K: 966 against 968 |
 | Kimi Linear 48B (16-bit) | 8.1 MiB | 40 MiB | GSM8K only: 920 against 916 |
 
 [docs/results.md](docs/results.md) has every experiment, the comparison with other methods, and how to repeat it.
