@@ -56,6 +56,19 @@ def function(source: str, name: str, defines: tuple[str, ...] = ()) -> ctypes.c_
     return found
 
 
+@functools.cache
+def _launcher():
+    launcher = _driver().cuLaunchKernel
+    pointers = ctypes.POINTER(ctypes.c_void_p)
+    launcher.argtypes = [ctypes.c_void_p, *[ctypes.c_uint] * 7, ctypes.c_void_p, pointers, ctypes.c_void_p]
+    return launcher
+
+
+@functools.cache
+def _stream(stream_id: int, device: int, device_type: int) -> int:
+    return torch.cuda.Stream(stream_id=stream_id, device_index=device, device_type=device_type).cuda_stream
+
+
 def _argument(x):
     if isinstance(x, torch.Tensor):
         return ctypes.c_void_p(x.data_ptr())
@@ -69,7 +82,7 @@ def _argument(x):
 def launch(kernel: ctypes.c_void_p, groups, threads, *arguments, scratch_bytes: int = 0) -> None:
     """Run `kernel` on a grid of `groups` (x, y, z) of `threads` (x, y, z) each."""
     values = [_argument(x) for x in arguments]
-    pointers = (ctypes.c_void_p * len(values))(*(ctypes.addressof(value) for value in values))
-    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-    sizes = [ctypes.c_uint(x) for x in (*groups, *threads, scratch_bytes)]
-    _check(_driver().cuLaunchKernel(kernel, *sizes, stream, pointers, None))
+    pointers = (ctypes.c_void_p * len(values))(*map(ctypes.addressof, values))
+    # The same as `torch.cuda.current_stream().cuda_stream`, which takes a quarter of the time of a launch.
+    stream = _stream(*torch._C._cuda_getCurrentStream(torch._C._cuda_getDevice()))
+    _check(_launcher()(kernel, *groups, *threads, scratch_bytes, stream, pointers, None))
