@@ -6,8 +6,8 @@ recurrent states and keys that `subspace.build_basis` needs. Ground truth: `set_
 keep its recurrent state low-rank, which is what the SGLang plug-ins (`sglang_ext`,
 `sglang_adaptive`) are checked against.
 
-All of it works by giving each `Qwen3_5GatedDeltaNet` layer its own two gated-delta-rule kernels, as the
-attributes `chunk_gated_delta_rule` and `recurrent_gated_delta_rule`, so no model code is copied.
+All of it works by giving each Gated DeltaNet layer (of Qwen3.5 or Qwen4) its own two gated-delta-rule kernels, as
+the attributes `chunk_gated_delta_rule` and `recurrent_gated_delta_rule`, so no model code is copied.
 Importing this module makes the layers use them (`_use_own_rules`).
 """
 
@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import functools
 import itertools
+import math
 import re
 
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedConfig
 from transformers.cache_utils import LinearAttentionLayer
 from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
@@ -28,12 +29,23 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     torch_chunk_gated_delta_rule,
     torch_recurrent_gated_delta_rule,
 )
+from transformers.models.qwen4_exp import modeling_qwen4_exp
+from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+    Qwen4ExpForCausalLM,
+    Qwen4ExpTextConfig,
+    Qwen4ExpTextGatedDeltaNet,
+    Qwen4ExpTextQSAIndexer,
+)
 
 from lowrank_qwen import adaptive, uneven
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.subspace import Basis, StateStats
 
 MODEL_NAME = "Qwen/Qwen3.5-4B"
+
+# The layers of both have the same code and call the same two rules, each by the names in its own module.
+FAMILIES = ((modeling_qwen3_5, Qwen3_5GatedDeltaNet), (modeling_qwen4_exp, Qwen4ExpTextGatedDeltaNet))
+GatedDeltaNet = Qwen3_5GatedDeltaNet | Qwen4ExpTextGatedDeltaNet
 
 
 def _use_own_rules() -> None:
@@ -42,20 +54,23 @@ def _use_own_rules() -> None:
     transformers calls both rules by their names in the model's module, the same for all layers. It also
     copies each new state into the cache as one tensor, while our factors are lists of several.
     """
-    running: list[Qwen3_5GatedDeltaNet] = []  # the layer whose forward pass is going on
-    forward, update = Qwen3_5GatedDeltaNet.forward, LinearAttentionLayer.update_recurrent_state
+    running: list[GatedDeltaNet] = []  # the layer whose forward pass is going on
+    update = LinearAttentionLayer.update_recurrent_state
 
-    @functools.wraps(forward)
-    def layer_forward(self, *args, **kwargs):
-        running.append(self)
-        try:
-            return forward(self, *args, **kwargs)
-        finally:
-            running.pop()
+    def noted(forward):
+        @functools.wraps(forward)
+        def layer_forward(self, *args, **kwargs):
+            running.append(self)
+            try:
+                return forward(self, *args, **kwargs)
+            finally:
+                running.pop()
+
+        return layer_forward
 
     def dispatching(name, stock):
         @functools.wraps(stock)
-        def rule(query, key, value, *, cu_seqlens=None, use_cache=None, **kwargs):
+        def rule(query, key, value, *, cu_seqlens=None, use_cache=None, output_router_logits=None, **kwargs):
             assert cu_seqlens is None, "packed sequences are not supported"
             own = getattr(running[-1], name, stock) if running else stock
             return own(query, key, value, **kwargs)
@@ -69,12 +84,13 @@ def _use_own_rules() -> None:
         self.recurrent_states[state_idx] = state
         return state
 
-    Qwen3_5GatedDeltaNet.forward = layer_forward
     LinearAttentionLayer.update_recurrent_state = update_recurrent_state
-    modeling_qwen3_5.torch_chunk_gated_delta_rule = dispatching("chunk_gated_delta_rule", torch_chunk_gated_delta_rule)
-    modeling_qwen3_5.torch_recurrent_gated_delta_rule = dispatching(
-        "recurrent_gated_delta_rule", torch_recurrent_gated_delta_rule
-    )
+    for module, layer in FAMILIES:
+        layer.forward = noted(layer.forward)
+        module.torch_chunk_gated_delta_rule = dispatching("chunk_gated_delta_rule", torch_chunk_gated_delta_rule)
+        module.torch_recurrent_gated_delta_rule = dispatching(
+            "recurrent_gated_delta_rule", torch_recurrent_gated_delta_rule
+        )
 
 
 _use_own_rules()
@@ -82,8 +98,19 @@ _use_own_rules()
 
 def load_model(name: str = MODEL_NAME, device: str = "cuda"):
     """Load the text-only model (the checkpoint's vision tower is not needed) and its tokenizer."""
-    tokenizer = AutoTokenizer.from_pretrained(name)
-    model, info = Qwen3_5ForCausalLM.from_pretrained(name, dtype=torch.bfloat16, output_loading_info=True)
+    settings = PreTrainedConfig.get_config_dict(name)[0]
+    if settings["model_type"] == "qwen4_moe":
+        # Its own tokenizer is code in the model's folder; this one gives the same tokens for ordinary text.
+        tokenizer = AutoTokenizer.from_pretrained(f"{name}/tokenizer-compat")
+        Qwen4ExpTextQSAIndexer.forward = choose_tokens
+        config = qwen4_config(settings["text_config"])
+        # 111 GB without the vision tower and the head that guesses ahead: one H200, but not next to a server.
+        model, info = Qwen4ExpForCausalLM.from_pretrained(
+            name, config=config, dtype=torch.bfloat16, output_loading_info=True
+        )
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(name)
+        model, info = Qwen3_5ForCausalLM.from_pretrained(name, dtype=torch.bfloat16, output_loading_info=True)
     if info["missing_keys"]:
         raise RuntimeError(f"checkpoint is missing weights: {sorted(info['missing_keys'])[:5]}")
     model = model.to(device).eval()
@@ -91,9 +118,56 @@ def load_model(name: str = MODEL_NAME, device: str = "cuda"):
     return model, tokenizer
 
 
-def linear_attention_layers(model: torch.nn.Module) -> dict[int, Qwen3_5GatedDeltaNet]:
+def qwen4_config(text_config: dict) -> Qwen4ExpTextConfig:
+    """Settings of a released Qwen4 for the preview of the architecture in our transformers, which has another name."""
+    return Qwen4ExpTextConfig(**{k: v for k, v in text_config.items() if k != "model_type"})
+
+
+def choose_tokens(self: Qwen4ExpTextQSAIndexer, hidden_states, position_embeddings, attention_mask, past_key_values):
+    """Which tokens every token attends to in Qwen4's sparse attention, for texts without padding.
+
+    The same as `Qwen4ExpTextQSAIndexer.forward`, which goes through the tokens in a Python loop. Every
+    `compress_ratio` tokens form a block. A token sees the `block_topk` blocks with the highest scores and
+    the tokens after the last full block.
+    """
+    length = hidden_states.shape[1]
+    ratio, dim = self.compress_ratio, self.index_head_dim
+    cos, sin = position_embeddings
+    query, keys = self.index_qk_proj(hidden_states).split([self.index_n_heads * dim, dim], dim=-1)
+    if past_key_values is not None:
+        keys = past_key_values.update_indexer(keys, self.layer_idx)
+    visible = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
+    total = visible.shape[-1]
+    seen = torch.arange(total - length, total, device=hidden_states.device) + 1  # by each token, itself included
+    assert (visible.sum(-1) == seen).all(), "texts with padding are not supported"
+
+    full_blocks = seen // ratio
+    if full_blocks[-1] <= self.block_topk:
+        chosen = visible
+    else:
+        blocks = keys[:, : total // ratio * ratio].unflatten(1, (-1, ratio)).float().mean(2).to(keys.dtype)
+        starts = slice(0, total // ratio * ratio, ratio)
+        rotate = modeling_qwen4_exp.apply_rotary_pos_emb
+        blocks = self.k_layernorm(blocks)[:, :, None]
+        blocks = rotate(blocks, cos=cos[:, starts], sin=sin[:, starts], unsqueeze_dim=2)[:, :, 0]
+        query = self.q_layernorm(query.unflatten(-1, (-1, dim)))
+        query = rotate(query, cos=cos[:, -length:], sin=sin[:, -length:], unsqueeze_dim=2)
+        scores = torch.einsum("bthd,bnd->btnh", query.float(), blocks.float()).relu().sum(-1) / math.sqrt(dim)
+        number = torch.arange(blocks.shape[1], device=scores.device)
+        complete = number < full_blocks[:, None]
+        best = scores.masked_fill(~complete, -1.0).topk(self.block_topk, dim=-1).indices
+        picked = torch.zeros_like(scores, dtype=torch.bool).scatter(-1, best, True) & complete
+        after = torch.arange(total, device=scores.device) >= full_blocks[:, None] * ratio
+        tokens = torch.nn.functional.pad(picked.repeat_interleave(ratio, -1), (0, total % ratio))
+        chosen = visible & (tokens | after)[:, None]
+    if attention_mask.dtype == torch.bool:
+        return chosen
+    return torch.where(chosen, attention_mask.new_zeros(()), torch.finfo(attention_mask.dtype).min)
+
+
+def linear_attention_layers(model: torch.nn.Module) -> dict[int, GatedDeltaNet]:
     """The Gated DeltaNet layers of `model`, keyed by their index in the layer stack."""
-    return {m.layer_idx: m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)}
+    return {m.layer_idx: m for m in model.modules() if isinstance(m, GatedDeltaNet)}
 
 
 def to_state_space(query: torch.Tensor, key: torch.Tensor, basis: torch.Tensor, renormalize: bool = False):
