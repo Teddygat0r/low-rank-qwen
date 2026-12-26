@@ -7,8 +7,9 @@ Start the server with
     LOWRANK_QWEN_RANKS=artifacts/ranks/Kimi-Linear-48B-A3B-Instruct.pt
     ... --disable-radix-cache
 
+With LOWRANK_QWEN_CUDA=decode,fold the CUDA kernels of `sglang_adaptive.cuda` run instead of Triton's (bfloat16 only).
 With LOWRANK_QWEN_WEIGHTED=1 the cuts keep what will be read most later on, by the weights in the file with the ranks, and
-uneven ranks are chosen for such cuts.
+uneven ranks are chosen for such cuts; their write-back always runs in Triton.
 
 The counterpart of `sglang_adaptive.gdn_adaptive` for Qwen3.5, with the same names of configurations. Built are the
 `rebasis` rule in float32 and bfloat16, cut back every 4 or 8 tokens (`-w4`, `-w8`): ranks 4, 8 and 16 or
@@ -22,6 +23,7 @@ Linear has been run.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 
 import torch
@@ -32,6 +34,7 @@ from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKerne
 
 from lowrank_qwen import sglang_states
 from lowrank_qwen.adaptive import AdaptiveState
+from lowrank_qwen.sglang_adaptive import cuda
 from lowrank_qwen.sglang_kda.store import KdaStore, layout
 
 CONFIG_ENV, RANKS_ENV, WEIGHTED_ENV = "LOWRANK_QWEN_ADAPTIVE", "LOWRANK_QWEN_RANKS", "LOWRANK_QWEN_WEIGHTED"
@@ -100,6 +103,7 @@ def _make_store(pool: torch.Tensor, config: KimiLinearConfig) -> KdaStore:
     heads, dim = config.linear_attn_config["num_heads"], config.linear_attn_config["head_dim"]
     columns, weights = layout(CONFIG, os.environ.get(RANKS_ENV, ""), WEIGHTED, len(pool), heads)
     gate_bound = config.linear_attn_config.get("gate_lower_bound")
+    logging.getLogger(__name__).info("Kernels in plain CUDA: %s", ", ".join(sorted(cuda.ENABLED)) or "none")
     return KdaStore(pool, heads, dim, dim, columns, CONFIG.period, gate_bound, weights)
 
 
