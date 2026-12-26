@@ -16,21 +16,19 @@ WARPS = 4  # per group: a full-size state, 2 states of rank 16, or 4 of the rank
 
 
 class _Member(ctypes.Structure):
-    _fields_ = [("first_row", ctypes.c_int64), ("head", ctypes.c_int32), ("rank", ctypes.c_int32)]
+    _fields_ = [("first_row", ctypes.c_uint32), ("head", ctypes.c_int32), ("rank", ctypes.c_int32)]
 
 
 @functools.cache
-def _layer_type(heads: int, rank_16: bool, kda: bool):
-    middle = [("middle", ctypes.c_int32), ("middle_inverse", ctypes.c_uint32)] if rank_16 else []
+def _layer_type(heads: int, kda: bool):
     copies = [("next_copy", ctypes.c_int64)] if kda else []
 
     class Layer(ctypes.Structure):
         _fields_ = [
-            *((name, ctypes.c_int64) for name in ("slot_rows", "buffer_row", "strongest_row")),
-            *((name, ctypes.c_int32) for name in ("full", "low")),
-            *((name, ctypes.c_uint32) for name in ("full_inverse", "low_inverse")),
+            *((name, ctypes.c_uint32) for name in ("slot_rows", "buffer_row", "strongest_row")),
+            *((name, ctypes.c_int32) for name in ("full", "middle", "low", "groups")),
+            ("group_inverse", ctypes.c_uint32),
             *copies,
-            *middle,
             ("members", _Member * heads),
         ]
 
@@ -47,12 +45,11 @@ def _plan(store):
         low = [head for head, size in enumerate(columns) if size in RANKS]
         buffer_row = store.layer_buffers[layer]
         members = [_Member(first_rows[layer][head], head, columns[head]) for head in full + middle + low]
-        inverse = {count: 2**31 // max(count, 1) + 1 for count in map(len, (full, middle, low))}
-        table = _layer_type(store.heads, bool(middle), kda)(
+        groups = len(full) + -(-(2 * len(middle) + len(low)) // WARPS)
+        table = _layer_type(store.heads, kda)(
             *(store.slot_rows, buffer_row, buffer_row - store.heads),
-            *(len(full), len(low), inverse[len(full)], inverse[len(low)]),
+            *(len(full), len(middle), len(low), groups, 2**31 // max(groups, 1) + 1),
             *((store.decays[layer, 0].numel(),) if kda else ()),
-            *((len(middle), inverse[len(middle)]) if middle else ()),
         )
         table.members[: len(members)] = members
         others = torch.tensor([size not in (*RANKS, 16, uneven.DENSE) for size in columns])
@@ -92,14 +89,13 @@ def run(source, name, store, layer, mixed, a, b, A_log, dt_bias, slots, out, pos
         defines += ("KDA=1",)
     else:
         totals, gates = store.totals[layer], ()
-    middle = getattr(table, "middle", 0)
-    defines += (f"RANK_16={int(middle > 0)}", f"TOKENS={tokens}")
-    if table.full + middle + table.low:
+    defines += (f"RANK_16={int(table.middle > 0)}", f"TOKENS={tokens}")
+    if table.groups:
         assert requests * heads**2 < 2**31  # for the kernel's way to divide
-        groups = requests * table.full + -(-requests * middle // 2) + -(-requests * table.low // WARPS)
+        assert store.pool.nbytes < 2**32 * 272  # it counts rows (of at least 272 bytes) in 32 bits
         launch(
             function(source, name, defines),
-            (groups, 1, 1),
+            (requests * table.groups, 1, 1),
             (32 * WARPS, 1, 1),
             *(mixed, a, b, A_log, dt_bias, out, store.pool, totals, slots, position),
             *(store.key_dim**-0.5, requests, *gates, table, *more),

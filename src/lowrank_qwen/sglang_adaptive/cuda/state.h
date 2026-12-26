@@ -35,21 +35,18 @@ constexpr int FULL_BYTES = INT8 ? DIM / 2 * ROW : DIM * HALF;
 constexpr float EMPTY = __builtin_huge_valf();
 
 struct Member {
-    int64_t first_row;  // of the state, in slot 0
+    uint32_t first_row;  // of the state, in slot 0
     int head, rank;
 };
 
 struct Layer {
-    int64_t slot_rows, buffer_row, strongest_row;  // rows per slot; where the buffers and strongest directions begin
-    int full, low;                                 // how many heads have full-size and low-rank states, in this order in
-                                                   // `members`
-    uint32_t full_inverse, low_inverse;            // 2^31 / full and 2^31 / low, rounded up
+    uint32_t slot_rows, buffer_row, strongest_row;  // rows per slot; where the buffers and strongest directions begin
+    int full, middle, low;   // how many heads have states of full size, of rank 16 and smaller ones, in this order in
+                             // `members`
+    int groups;              // that a request needs
+    uint32_t group_inverse;  // 2^31 / groups, rounded up
 #if KDA
     int64_t next_copy;  // from one copy of the products of gates to the other, in numbers
-#endif
-#if RANK_16
-    int middle;  // the same for states of rank 16, which stand between the two others in `members`
-    uint32_t middle_inverse;
 #endif
     Member members[HEADS];
 };
@@ -85,7 +82,19 @@ template <int selector> __device__ __forceinline__ float signed_byte(uint32_t x)
     return result;
 }
 
+// `x`, which is the same in all threads of a warp. The compiler only believes it of a vote; without that it makes sure at
+// every shuffle behind a branch on `x` that the threads are still together.
+__device__ __forceinline__ bool same(bool x) { return __any_sync(0xffffffffu, x); }
+
 template <class T> __device__ __forceinline__ T load(const void* p) { return *static_cast<const T*>(p); }
+
+// `BYTES * count` bytes behind `base`: one instruction, where an index of 64 bits takes up to six.
+template <uint32_t BYTES> __device__ __forceinline__ const char* ahead(const void* base, uint32_t count) {
+    return static_cast<const char*>(base) + uint64_t(count) * BYTES;
+}
+template <uint32_t BYTES> __device__ __forceinline__ char* ahead(void* base, uint32_t count) {
+    return static_cast<char*>(base) + uint64_t(count) * BYTES;
+}
 
 // The GPU's own functions, good to about 22 bits.
 #define GPU_FUNCTION(name, instruction)                    \
@@ -106,9 +115,14 @@ template <int FROM = 0> __device__ __forceinline__ float sum(float x) {
     return x;
 }
 
+// The largest `x` of 2^TO threads, for numbers that are not negative: in a whole warp their bits are compared at once.
 template <int TO = 5> __device__ __forceinline__ float largest(float x) {
-    for (int bit = 0; bit < TO; bit++) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1 << bit));
-    return x;
+    if constexpr (TO == 5) {
+        return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(x)));
+    } else {
+        for (int bit = 0; bit < TO; bit++) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1 << bit));
+        return x;
+    }
 }
 
 __device__ __forceinline__ void fetch(uint64_t* arrived, void* to, const void* from, uint32_t bytes) {
@@ -282,20 +296,45 @@ struct Decay {
     float logarithm, decay, beta;
 };
 
-__device__ __forceinline__ Decay load_decay(const Inputs& in, int request, int head) {
-    const int i = request * HEADS + head;
-    const float x = low_bf16(in.a[i]) + bias(in.dt_bias[head]), speed = in.A_log[head], strength = low_bf16(in.b[i]);
+// What it is made of. To load it is a step of its own, so that a warp can ask main memory for all it needs before it
+// calculates.
+#if KDA
+struct RawDecay {
+    uint32_t b;
+};
+
+__device__ __forceinline__ RawDecay load_raw_decay(const Inputs& in, int request, int head) {
+    return {in.b[request * HEADS + head]};
+}
+
+__device__ __forceinline__ Decay decay_of(const RawDecay& raw) {  // see `gate_channels` for the decays
+    return {0, 1, inverse(1 + fast_exp(-low_bf16(raw.b)))};
+}
+#else
+struct RawDecay {
+    uint32_t a, b;
+    float bias, speed;
+};
+
+__device__ __forceinline__ RawDecay load_raw_decay(const Inputs& in, int request, int head) {
+    const uint32_t i = request * HEADS + head;
+    return {in.a[i], in.b[i], bias(in.dt_bias[uint32_t(head)]), in.A_log[uint32_t(head)]};
+}
+
+__device__ __forceinline__ Decay decay_of(const RawDecay& raw) {
+    const float x = low_bf16(raw.a) + raw.bias, strength = low_bf16(raw.b);
     const float softplus = x <= 20 ? fast_log(1 + fast_exp(x)) : x;
-    const float logarithm = -fast_exp(speed) * softplus;
+    const float logarithm = -fast_exp(raw.speed) * softplus;
     return {logarithm, fast_exp(logarithm), inverse(1 + fast_exp(-strength))};
+}
+#endif
+
+__device__ __forceinline__ Decay load_decay(const Inputs& in, int request, int head) {
+    return decay_of(load_raw_decay(in, request, head));
 }
 
 // The smallest of the totals of the tokens so far, of which this thread has `total`. They only fall.
-__device__ __forceinline__ float total_before(float total) {
-    float least = fminf(total, 0.f);
-    for (int bit = 2; bit < 5; bit++) least = fminf(least, __shfl_xor_sync(0xffffffffu, least, 1 << bit));
-    return least;
-}
+__device__ __forceinline__ float total_before(float total) { return -largest(fmaxf(-total, 0.f)); }
 
 struct Pool {
     char* __restrict__ rows;
@@ -305,7 +344,7 @@ struct Pool {
 // A state, and the first of its new tokens. The others follow, `HEADS` or `NUMBERS` further on.
 struct Place {
     int request, head, rank, slot, filled;
-    const uint16_t* row;  // of `mixed`
+    uint32_t line;  // the first of the token's `NUMBERS / DIM` lines of `mixed`
     uint16_t* results;
     const char *state, *strongest;
     char* tokens;  // the buffer in the pool
@@ -314,52 +353,56 @@ struct Place {
     int64_t next_copy;
 #endif
 
-    // State number `job` of a batch, counted by the `count` members of the layer from `first` on and then by request:
-    // the states of a request share its query, key and slot, which are then in the cache. `inverse`: see `Layer`.
-    __device__ __forceinline__ Place(const Inputs& in, const Pool& pool, const Layer& layer, uint16_t* out, int first,
-                                     int count, uint32_t inverse, uint32_t job) {
-        request = (uint64_t(job) * inverse) >> 31;  // job / count
-        const Member member = layer.members[first + job - request * count];
+    __device__ __forceinline__ Place(const Inputs& in, const Pool& pool, const Layer& layer, uint16_t* out, int request,
+                                     int number)
+        : request(request) {
+        const Member member = layer.members[number];
         head = member.head, rank = member.rank;
         slot = in.slots[request];
         filled = T == 1 ? *in.position : slot < 0 ? 0 : in.position[slot];
-        row = in.mixed + int64_t(request) * T * NUMBERS;
-        results = out + (request * T * HEADS + head) * DIM;
-        const int64_t shift = slot * layer.slot_rows;
-        state = pool.rows + (member.first_row + shift) * ROW;
-        strongest = pool.rows + (layer.strongest_row + shift + head) * ROW;
-        tokens = pool.rows + (layer.buffer_row + shift + head * PERIOD) * ROW;
+        line = request * (T * NUMBERS / DIM);
+        results = reinterpret_cast<uint16_t*>(ahead<2 * DIM>(out, request * (T * HEADS) + head));
+        const uint32_t shift = slot * layer.slot_rows;
+        state = ahead<ROW>(pool.rows, member.first_row + shift);
+        strongest = ahead<ROW>(pool.rows, layer.strongest_row + shift + head);
+        tokens = ahead<ROW>(pool.rows, layer.buffer_row + shift + head * PERIOD);
 #if KDA
         totals = pool.totals + (int64_t(slot) * HEADS + head) * DIM, next_copy = layer.next_copy;
 #else
-        totals = pool.totals + (slot * HEADS + head) * PERIOD;
+        totals = reinterpret_cast<float*>(ahead<4 * PERIOD>(pool.totals, slot * HEADS + head));
 #endif
     }
 };
 
-// Share out the states of a layer. A group of `WARPS` warps takes one of full size, or two of rank 16, or four smaller
-// ones. The last two functions also get which of these it is, and whether there is none left for it.
+// Share out the states of a layer. A group has `WARPS` warps: a state of full size takes them all, one of rank 16 takes two
+// and a smaller one takes one. Each request has groups of its own, so that at any time some groups wait for memory, which
+// full-size states need the most of, and others calculate. The last two functions also get which part of the group they
+// are, and the last one whether there is no state left for it.
 template <class Full, class Middle, class Low>
 __device__ __forceinline__ void share_out(const Inputs& in, const Pool& pool, const Layer& layer, uint16_t* out,
                                           Full full_size, Middle rank_16, Low low_rank) {
-    // Full-size states first: they take the longest.
-    const int full_groups = in.requests * layer.full;
-    if (blockIdx.x < full_groups) {
-        full_size(Place(in, pool, layer, out, 0, layer.full, layer.full_inverse, blockIdx.x));
+    const int request = (uint64_t(blockIdx.x) * layer.group_inverse) >> 31;  // blockIdx.x / groups
+    const int group = blockIdx.x - request * layer.groups;
+    if (group < layer.full) {
+        full_size(Place(in, pool, layer, out, request, group));
         return;
     }
-    int before = full_groups, first = layer.full;  // groups and members
+    int warp = (group - layer.full) * WARPS + (threadIdx.x >> 5), first = layer.full;
 #if RANK_16
-    const int middle_groups = (in.requests * layer.middle + 1) / 2;
-    if (blockIdx.x < full_groups + middle_groups) {
-        const int pair = threadIdx.x >> 6, job = (blockIdx.x - full_groups) * 2 + pair;
-        const bool idle = job >= in.requests * layer.middle;
-        rank_16(pair, Place(in, pool, layer, out, first, layer.middle, layer.middle_inverse, idle ? 0 : job), idle);
+    if (same(warp < 2 * layer.middle)) {
+        rank_16(threadIdx.x >> 6, Place(in, pool, layer, out, request, first + (warp >> 1)));
         return;
     }
-    before += middle_groups, first += layer.middle;
+    warp -= 2 * layer.middle, first += layer.middle;
 #endif
-    const int warp = threadIdx.x >> 5, job = (blockIdx.x - before) * WARPS + warp;
-    const bool idle = job >= in.requests * layer.low;  // some warps of the last group
-    low_rank(warp, Place(in, pool, layer, out, first, layer.low, layer.low_inverse, idle ? 0 : job), idle);
+    const bool idle = warp >= layer.low;  // some warps of the last group
+    low_rank(threadIdx.x >> 5, Place(in, pool, layer, out, request, first + (idle ? 0 : warp)), idle);
+}
+
+// Waits for the other warp of a state of rank 16, but not for the rest of the group.
+__device__ __forceinline__ void sync_pair() {
+    if (same(threadIdx.x < 64))
+        asm volatile("bar.sync 1, 64;" ::: "memory");
+    else
+        asm volatile("bar.sync 2, 64;" ::: "memory");
 }

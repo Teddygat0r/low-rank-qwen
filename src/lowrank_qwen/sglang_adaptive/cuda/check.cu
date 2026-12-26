@@ -59,15 +59,14 @@ struct Vectors {
 
 // Loads and normalises all queries and keys, and stores their overlaps.
 template <class S>
-__device__ __forceinline__ Vectors load_vectors(S& shared, const Place& at, int lane, float query_scale) {
-    const int key_head = at.head / (HEADS / KEY_HEADS);
+__device__ __forceinline__ Vectors load_vectors(S& shared, const Place& at, const Inputs& in, int lane) {
+    const uint32_t line = at.line + uint32_t(at.head) / (HEADS / KEY_HEADS);
     Vectors result;
     float squares[8] = {};
 #pragma unroll
     for (int v = 0; v < VECTORS; v++) {
-        const int first = v / 2 * NUMBERS + (v % 2 * KEY_HEADS + key_head) * DIM;
-        const uint2* from = reinterpret_cast<const uint2*>(at.row + first);
-        const Four numbers(from[lane]);
+        const uint32_t from = line + v / 2 * (NUMBERS / DIM) + v % 2 * KEY_HEADS;
+        const Four numbers(load<uint2>(ahead<8>(in.mixed, from * (DIM / 4) + lane)));
 #pragma unroll
         for (int i = 0; i < 4; i++) result.x[v][i] = numbers[i], squares[v] += numbers[i] * numbers[i];
     }
@@ -98,7 +97,7 @@ __device__ __forceinline__ Vectors load_vectors(S& shared, const Place& at, int 
 #pragma unroll
     for (int half = 0; half < 2; half++) {
         const float overlap = sum_eight(products[half], lane);
-        if (lane < 8) shared.overlaps[8 * half + lane] = overlap * (8 * half + lane < 10 ? query_scale : 1.f);
+        if (lane < 8) shared.overlaps[8 * half + lane] = overlap * (8 * half + lane < 10 ? in.query_scale : 1.f);
     }
     result.per_unit = result.unit = 1;
     if (INT8) {
@@ -228,11 +227,12 @@ template <int N> __device__ __forceinline__ void store_left(char* row, int line,
 template <int N> struct Values {
     uint32_t packed[T][(N + 1) / 2];
 
-    __device__ __forceinline__ Values(const Place& at, int line) {
+    __device__ __forceinline__ Values(const Place& at, const Inputs& in, int line) {
 #pragma unroll
         for (int t = 0; t < T; t++) {
-            const uint16_t* from = at.row + t * NUMBERS + (2 * KEY_HEADS + at.head) * DIM + line;
-            if constexpr (N == 1) packed[t][0] = *from;
+            const uint32_t first = at.line + t * (NUMBERS / DIM) + 2 * KEY_HEADS + at.head;
+            const char* from = ahead<2>(in.mixed, first * DIM + line);
+            if constexpr (N == 1) packed[t][0] = load<uint16_t>(from);
             if constexpr (N == 2) packed[t][0] = load<uint32_t>(from);
             if constexpr (N == 4) *reinterpret_cast<uint2*>(packed[t]) = load<uint2>(from);
         }
@@ -315,14 +315,14 @@ __device__ __forceinline__ void low_rank(Low& shared, const Place& at, const Inp
     if (lane == 0 && present)
         fetch_rows(&shared.arrived, shared.stored, at.state, at.rank * ROW, shared.buffer, at.tokens, at.filled);
     // Before the first return, or the compiler makes sure at every shuffle that the threads are still together.
-    const Vectors probe = load_vectors(shared, at, lane, in.query_scale);
+    const Vectors probe = load_vectors(shared, at, in, lane);
     const float total = present && quad < at.filled ? at.totals[quad] : EMPTY;
     const float before = total_before(total);
     if (!present) {
         if (!idle) store_zeros<4>(at, 4 * lane);
         return;
     }
-    const Values<4> values(at, 4 * lane);
+    const Values<4> values(at, in, 4 * lane);
     float token_weight;
     const Gates gates = load_gates(at, in, lane, total, before, token_weight);
     store_vectors(shared, at, lane, probe);
@@ -365,20 +365,19 @@ __device__ __forceinline__ void low_rank(Low& shared, const Place& at, const Inp
     take_tokens(state, values, gates.decay, gates.beta, shared.overlaps, at, 4 * lane);
 }
 
-// A state of rank 16 on two warps, side by side with another one. The first warp multiplies the stored rows by the
+// A state of rank 16 on two warps, side by side with others. The first warp multiplies the stored rows by the
 // vectors, the second the tokens in the buffer. Then each makes half of the numbers.
-__device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const Inputs& in, bool idle, bool present) {
+__device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const Inputs& in, bool present) {
     const int half = (threadIdx.x >> 5) & 1, lane = threadIdx.x & 31, quad = lane >> 2;
     const int line = 2 * (32 * half + lane);
-    if (idle) return;  // the other state does not wait for threads that have returned
     if (!present) return store_zeros<2>(at, line);
-    const Values<2> values(at, line);
+    const Values<2> values(at, in, line);
     if (half == 0) {
         if (lane == 0)
             fetch_rows(&shared.arrived, shared.stored, at.state, 16 * ROW, shared.buffer, at.tokens, at.filled);
         uint2 raw_strongest;
         if (INT8) raw_strongest = reinterpret_cast<const uint2*>(at.strongest)[lane];
-        const Vectors probe = load_vectors(shared, at, lane, in.query_scale);
+        const Vectors probe = load_vectors(shared, at, in, lane);
         store_vectors(shared, at, lane, probe);
         if (lane == 0) shared.gates.unit = probe.unit;
         if constexpr (INT8) {
@@ -388,7 +387,7 @@ __device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const I
     } else {
         share_gates(shared.gates, at, in, lane);
     }
-    __syncthreads();
+    sync_pair();
     const float stored_weight = shared.gates.stored_weight;
     const float unit = lane & 1 ? shared.gates.unit : in.query_scale * shared.gates.unit;
     wait(&shared.arrived);
@@ -416,7 +415,7 @@ __device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const I
             }
         }
     }
-    __syncthreads();
+    sync_pair();
 
     Products<2> state;
     if constexpr (INT8) {
@@ -440,11 +439,11 @@ __device__ __forceinline__ void full_size(Full& shared, const Place& at, const I
     // The line of this thread. The quad's 4 lines are those whose products its threads get.
     const int line = 32 * warp + (INT8 ? 2 * quad + (slot & 1 ? 16 : 0) + (slot >> 1)
                                        : quad + (slot & 1 ? 8 : 0) + (slot >> 1) * 16);
-    const Values<1> values(at, line);
+    const Values<1> values(at, in, line);
     if (warp == 0) {
         if (lane == 0)
             fetch_rows(&shared.arrived, shared.stored, at.state, FULL_BYTES, shared.buffer, at.tokens, at.filled);
-        const Vectors probe = load_vectors(shared, at, lane, in.query_scale);
+        const Vectors probe = load_vectors(shared, at, in, lane);
         store_vectors(shared, at, lane, probe);
         if (lane == 0) shared.gates.unit = probe.unit;
     } else if (warp == 1) {
@@ -519,9 +518,7 @@ extern "C" __global__ void check(const uint16_t* __restrict__ mixed, const uint1
     };
     share_out(
         in, {pool, totals}, layer, out, [&](const Place& at) { full_size(shared.full, at, in, present(at, 128)); },
-        [&](int i, const Place& at, bool idle) {
-            rank_16(shared.middle[i], at, in, idle, !idle && present(at, 64));
-        },
+        [&](int i, const Place& at) { rank_16(shared.middle[i], at, in, present(at, 64)); },
         [&](int i, const Place& at, bool idle) {
             low_rank(shared.low[i], at, in, idle, !idle && present(at, 32));
         });

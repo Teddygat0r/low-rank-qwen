@@ -1,12 +1,15 @@
 // One token for the states of a layer: read them, append `write | key` to their buffers. `delayed._append_kernel` in
 // plain CUDA; `delayed.py` describes the layout of the pool.
 //
-// What limits this kernel is main memory first, then the number of instructions. Hence:
+// What limits this kernel is main memory, and next to it how long a state occupies its group. For 256 requests in int8
+// (4B, average rank 16) loading alone takes 0.29 ms per token, calculating alone 0.32 and both together 0.42. Hence:
 // * One launch handles low-rank and full-size states. A group of 4 warps (of 32 threads) takes one full-size state, of
-//   which the setup is shared, 4 low-rank ones up to rank 8, one per warp, or 2 of rank 16, on two warps each. More and
-//   smaller groups would take longer to start (the GPU starts about one per clock cycle).
+//   which the setup is shared, or up to 4 low-rank ones: one warp for each up to rank 8, two for rank 16. More and smaller
+//   groups would take longer to start (the GPU starts about one per clock cycle).
 // * As soon as a group knows the slot, the copy engine (TMA) fetches all rows of a state into its shared memory. No
 //   registers wait for them, so an SM (the GPU has 132) has about 150 kB on the way at any time.
+// * The small loads (query, key, value, gates) take as long as the large one. So a warp starts them all, as far as it can
+//   even before it knows the slot, and only then calculates.
 // * The tensor cores multiply 16 rows at a time by the query and the key. In int8 they take the stored numbers as they
 //   are, and one product covers just the 32 columns that share a scale.
 #include "state.h"
@@ -76,10 +79,23 @@ struct Key {
     float per_unit, unit;  // what `cut` multiplies by to use its whole range, and the inverse
 };
 
-__device__ __forceinline__ Key load_key(const uint16_t* row, int head, int lane, float query_scale) {
-    const int key_head = head / (HEADS / KEY_HEADS);
-    const uint2* queries = reinterpret_cast<const uint2*>(row + key_head * DIM);
-    Four query(queries[lane]), key(queries[lane + KEY_HEADS * DIM / 4]);
+struct RawKey {
+    uint2 query, key;
+};
+
+__device__ __forceinline__ RawKey load_raw_key(const Inputs& in, const Place& at, int lane) {
+    const uint32_t line = at.line + uint32_t(at.head) / (HEADS / KEY_HEADS);
+    const uint2* query = reinterpret_cast<const uint2*>(ahead<8>(in.mixed, line * (DIM / 4) + lane));
+    return {query[0], query[KEY_HEADS * DIM / 4]};
+}
+
+// `N` of the numbers of the value.
+template <int N, class Raw> __device__ __forceinline__ Raw load_raw_value(const Inputs& in, const Place& at, int place) {
+    return load<Raw>(ahead<2 * N>(in.mixed, (at.line + 2 * KEY_HEADS + at.head) * (DIM / N) + place));
+}
+
+__device__ __forceinline__ Key unit_key(const RawKey& raw, float query_scale) {
+    const Four query(raw.query), key(raw.key);
     float query_size = 0, key_size = 0, overlap = 0;
     for (int i = 0; i < 4; i++) {
         query_size += query[i] * query[i];
@@ -125,56 +141,66 @@ __device__ __forceinline__ void gate_channels(Key& probe, float (&new_key)[4], c
     }
     *reinterpret_cast<float4*>(totals + (second ? 0 : at.next_copy)) = {now[0], now[1], now[2], now[3]};
 }
-
-__device__ __forceinline__ float write_strength(const Inputs& in, const Place& at) {
-    return inverse(1 + fast_exp(-low_bf16(in.b[at.request * HEADS + at.head])));
-}
 #endif
 
-// ---- the two kinds of states ----
+// For states on several warps: one of them hands over what does not depend on query and key.
+__device__ __forceinline__ void share_gates(Gates& gates, float (&token_weights)[8], const Place& at, const Inputs& in,
+                                            const RawDecay& raw, int lane) {
+    const int quad = lane >> 2;
+    const Decay gate = decay_of(raw);
+#if KDA
+    const float stored_weight = 1, token_weight = in.marks[at.slot] >> quad & 1;
+#else
+    const float total = quad < at.filled ? at.totals[quad] : EMPTY, before = total_before(total);
+    const float stored_weight = fast_exp(before), token_weight = fast_exp(before - total);
+    if (lane == 0) at.totals[at.filled] = before + fmaxf(gate.logarithm, -69.0775528f);  // the decay is at least 1e-30
+#endif
+    if ((lane & 3) == 0) token_weights[quad] = token_weight;
+    if (lane == 0) gates.decay = gate.decay, gates.beta = gate.beta, gates.stored_weight = stored_weight;
+}
+
+// ---- the kinds of states ----
 
 __device__ __forceinline__ void low_rank(Low& shared, const Place& at, const Inputs& in, bool idle) {
     const int lane = threadIdx.x & 31, quad = lane >> 2;
-    const bool absent = idle || at.slot < 0;
-    if (lane == 0 && !absent)
-        fetch_rows(&shared.arrived, shared.stored, at.state, at.rank * ROW, shared.buffer, at.tokens, at.filled);
-    // Before the first return, or the compiler makes sure at every shuffle that the threads are still together.
-    Key probe = load_key(at.row, at.head, lane, in.query_scale);
-#if !KDA
-    const float total = quad < at.filled && !absent ? at.totals[quad] : EMPTY;
-    const float before = total_before(total);
-#endif
-    if (absent) {
+    const RawKey raw_key = load_raw_key(in, at, lane);
+    const uint2 raw_value = load_raw_value<4, uint2>(in, at, lane);
+    const RawDecay raw_decay = load_raw_decay(in, at.request, at.head);
+    if (same(idle || at.slot < 0)) {
         if (!idle) reinterpret_cast<uint2*>(at.results)[lane] = {0, 0};
         return;
     }
+    // All loads from main memory at once, then what does not need them.
+    if (lane == 0)
+        fetch_rows(&shared.arrived, shared.stored, at.state, at.rank * ROW, shared.buffer, at.tokens, at.filled);
     uint2 raw_strongest;
     if (INT8) raw_strongest = reinterpret_cast<const uint2*>(at.strongest)[lane];
-    const uint2 raw_value = reinterpret_cast<const uint2*>(at.row + (2 * KEY_HEADS + at.head) * DIM)[lane];
+#if !KDA
+    const float total = quad < at.filled ? at.totals[quad] : EMPTY;
+#endif
+    Key probe = unit_key(raw_key, in.query_scale);
 #if KDA
     const uint32_t marks = in.marks[at.slot];
     float new_key[4];
     gate_channels(probe, new_key, at, in, marks, lane);
-    const Decay gate = {0, 1, write_strength(in, at)};
-    const float stored_weight = 1, token_weight = marks >> quad & 1;
 #else
-    const Decay gate = load_decay(in, at.request, at.head);
     const float(&new_key)[4] = probe.key;
 #endif
     cut(shared.probe, 0, lane, probe.query, probe.per_unit);
     cut(shared.probe, 2, lane, probe.key, probe.per_unit);
-#if !KDA
-    const float stored_weight = fast_exp(before), token_weight = fast_exp(before - total);
-#endif
     __syncwarp();
     const Parts parts(shared.probe, lane);
-
-    char* new_row = at.tokens + at.filled * ROW;
+    char* new_row = ahead<ROW>(at.tokens, at.filled);
     store_half(new_row, 1, lane, new_key);
-#if !KDA
+
+    const Decay gate = decay_of(raw_decay);
+#if KDA
+    const float stored_weight = 1, token_weight = marks >> quad & 1;
+#else
+    const float before = total_before(total);
+    const float stored_weight = fast_exp(before), token_weight = fast_exp(before - total);
     if (lane == 0) at.totals[at.filled] = before + fmaxf(gate.logarithm, -69.0775528f);  // the decay is at least 1e-30
 #endif
-
     wait(&shared.arrived);
     const float unit = lane & 1 ? 1.f : in.query_scale;
     const float2 found = row_products(parts, lane, shared.stored, shared.buffer);
@@ -232,26 +258,30 @@ __device__ __forceinline__ void low_rank(Low& shared, const Place& at, const Inp
     store_half(new_row, 0, lane, write);
 }
 
-// A state of rank 16 on two warps, side by side with another one. The first warp multiplies the stored rows by query and
+// A state of rank 16 on two warps, side by side with others. The first warp multiplies the stored rows by query and
 // key, the second the tokens. Then each makes half of the numbers.
-__device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const Inputs& in, bool idle) {
+__device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const Inputs& in) {
     const int half = (threadIdx.x >> 5) & 1, lane = threadIdx.x & 31, quad = lane >> 2, slot = lane & 3;
     uint32_t* result = reinterpret_cast<uint32_t*>(at.results) + 32 * half + lane;
-    if (idle) return;  // the other state does not wait for threads that have returned
-    if (at.slot < 0) {
+    const uint32_t raw_value = load_raw_value<2, uint32_t>(in, at, 32 * half + lane);
+    RawKey raw_key;
+    RawDecay raw_decay;
+    if (same(half == 0))
+        raw_key = load_raw_key(in, at, lane);
+    else
+        raw_decay = load_raw_decay(in, at.request, at.head);
+    if (same(at.slot < 0)) {
         *result = 0;
         return;
     }
-    const uint32_t raw_value =
-        reinterpret_cast<const uint32_t*>(at.row + (2 * KEY_HEADS + at.head) * DIM)[32 * half + lane];
-    char* new_row = at.tokens + at.filled * ROW;
+    char* new_row = ahead<ROW>(at.tokens, at.filled);
     float2 first = {0, 0};
-    if (half == 0) {
+    if (same(half == 0)) {
         if (lane == 0)
             fetch_rows(&shared.arrived, shared.stored, at.state, 16 * ROW, shared.buffer, at.tokens, at.filled);
         uint2 raw_strongest;
         if (INT8) raw_strongest = reinterpret_cast<const uint2*>(at.strongest)[lane];
-        Key probe = load_key(at.row, at.head, lane, in.query_scale);
+        Key probe = unit_key(raw_key, in.query_scale);
 #if KDA
         float new_key[4];
         gate_channels(probe, new_key, at, in, in.marks[at.slot], lane);
@@ -268,22 +298,9 @@ __device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const I
             first.x = sum(first.x) * in.query_scale, first.y = sum(first.y);
         }
     } else {
-#if KDA
-        if (slot == 0) shared.token_weights[quad] = in.marks[at.slot] >> quad & 1;
-        if (lane == 0) shared.gates.decay = shared.gates.stored_weight = 1, shared.gates.beta = write_strength(in, at);
-#else
-        const float total = quad < at.filled ? at.totals[quad] : EMPTY;
-        const Decay gate = load_decay(in, at.request, at.head);
-        const float before = total_before(total);
-        if (slot == 0) shared.token_weights[quad] = fast_exp(before - total);
-        if (lane == 0) {
-            shared.gates.decay = gate.decay, shared.gates.beta = gate.beta;
-            shared.gates.stored_weight = fast_exp(before);
-            at.totals[at.filled] = before + fmaxf(gate.logarithm, -69.0775528f);  // the decay is at least 1e-30
-        }
-#endif
+        share_gates(shared.gates, shared.token_weights, at, in, raw_decay, lane);
     }
-    __syncthreads();
+    sync_pair();
     const Parts parts(shared.probe, lane);
     const Gates gates = shared.gates;
     wait(&shared.arrived);
@@ -309,7 +326,7 @@ __device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const I
             store_weights(shared.weights[quad + 16], shared.buffer + quad * ROW, lane,
                           found.y * unit * shared.token_weights[quad]);
     }
-    __syncthreads();
+    sync_pair();
 
     float at_query[2] = {0, 0}, at_key[2] = {0, 0};
     const int group = INT8 ? 2 * half + (lane >> 4) : 0, bytes = INT8 ? 2 : 4, place = (32 * half + lane) * bytes;
@@ -356,20 +373,26 @@ __device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const I
 }
 
 __device__ __forceinline__ void full_size(Full& shared, const Place& at, const Inputs& in) {
-    if (at.slot < 0) {
-        at.results[threadIdx.x] = 0;
-        return;
-    }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, quad = lane >> 2, slot = lane & 3;
     // The line of this thread. The quad's 4 lines are those whose products its threads get.
     const int line = 32 * warp + (INT8 ? 2 * quad + (slot & 1 ? 16 : 0) + (slot >> 1)
                                        : quad + (slot & 1 ? 8 : 0) + (slot >> 1) * 16);
-    const uint32_t raw_value = at.row[(2 * KEY_HEADS + at.head) * DIM + line];
-    char* new_row = at.tokens + at.filled * ROW;
-    if (warp == 0) {
+    const uint32_t raw_value = load_raw_value<1, uint16_t>(in, at, line);
+    RawKey raw_key;
+    RawDecay raw_decay;
+    if (same(warp == 0))
+        raw_key = load_raw_key(in, at, lane);
+    else if (same(warp == 1))
+        raw_decay = load_raw_decay(in, at.request, at.head);
+    if (same(at.slot < 0)) {
+        at.results[threadIdx.x] = 0;
+        return;
+    }
+    char* new_row = ahead<ROW>(at.tokens, at.filled);
+    if (same(warp == 0)) {
         if (lane == 0)
             fetch_rows(&shared.arrived, shared.stored, at.state, FULL_BYTES, shared.buffer, at.tokens, at.filled);
-        Key probe = load_key(at.row, at.head, lane, in.query_scale);
+        Key probe = unit_key(raw_key, in.query_scale);
 #if KDA
         float new_key[4];
         gate_channels(probe, new_key, at, in, in.marks[at.slot], lane);
@@ -380,21 +403,8 @@ __device__ __forceinline__ void full_size(Full& shared, const Place& at, const I
         cut(shared.probe, 2, lane, probe.key, probe.per_unit);
         if (lane == 0) shared.gates.overlap = probe.overlap, shared.gates.unit = probe.unit;
         store_half(new_row, 1, lane, new_key);
-    } else if (warp == 1) {
-#if KDA
-        if (slot == 0) shared.token_weights[quad] = in.marks[at.slot] >> quad & 1;
-        if (lane == 0) shared.gates.decay = shared.gates.stored_weight = 1, shared.gates.beta = write_strength(in, at);
-#else
-        const float total = quad < at.filled ? at.totals[quad] : EMPTY;
-        const Decay gate = load_decay(in, at.request, at.head);
-        const float before = total_before(total);
-        if (slot == 0) shared.token_weights[quad] = fast_exp(before - total);
-        if (lane == 0) {
-            shared.gates.decay = gate.decay, shared.gates.beta = gate.beta;
-            shared.gates.stored_weight = fast_exp(before);
-            at.totals[at.filled] = before + fmaxf(gate.logarithm, -69.0775528f);  // the decay is at least 1e-30
-        }
-#endif
+    } else if (same(warp == 1)) {
+        share_gates(shared.gates, shared.token_weights, at, in, raw_decay, lane);
     }
     __syncthreads();
     const Parts parts(shared.probe, lane);
@@ -473,6 +483,6 @@ extern "C" __global__ void decode(const uint16_t* __restrict__ mixed, const uint
     };
     share_out(
         in, {pool, totals}, layer, out, [&](const Place& at) { full_size(shared.full, at, in); },
-        [&](int i, const Place& at, bool idle) { rank_16(shared.middle[i], at, in, idle); },
+        [&](int i, const Place& at) { rank_16(shared.middle[i], at, in); },
         [&](int i, const Place& at, bool idle) { low_rank(shared.low[i], at, in, idle); });
 }
