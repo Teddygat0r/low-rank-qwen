@@ -8,17 +8,22 @@ Results land in `<out-dir>/<benchmark>/<label>.json`. With `--part 2/3` a run ta
 second on and its file is called `<label>.part2of3.json`; `--merge` joins the parts of a benchmark:
 
     python scripts/bench.py --merge --label dense livecodebench:131
+
+If no answer of a reasoning benchmark shows where the reasoning ends, the tag was lost on the way and all answers count
+as wrong. The results are saved then too, but the script fails.
 """
 
 import argparse
 import asyncio
+import dataclasses
 import json
+import sys
 import time
 from pathlib import Path
 
 import aiohttp
 
-from lowrank_qwen.data import BENCHMARKS, Benchmark, Problem
+from lowrank_qwen.data import BENCHMARKS, END_OF_REASONING, Benchmark, Problem
 
 
 async def solve(session: aiohttp.ClientSession, url: str, benchmark: Benchmark, problem: Problem) -> dict:
@@ -29,6 +34,10 @@ async def solve(session: aiohttp.ClientSession, url: str, benchmark: Benchmark, 
         **benchmark.sampling,
         "chat_template_kwargs": {"enable_thinking": benchmark.thinking},
     }
+    if benchmark.thinking:
+        # In Qwen4's tokenizer `</think>` is a special token, which servers leave out of the text by default. The token
+        # that ends the answer is special too, but SGLang drops it in any case.
+        request["skip_special_tokens"] = False
     async with session.post(url, json=request) as response:
         response.raise_for_status()
         body = await response.json()
@@ -75,6 +84,11 @@ def summary(problems: list[dict], seconds: float) -> dict:
     }
 
 
+def lost_the_tag(benchmark: Benchmark, problems: list[dict]) -> bool:
+    """Whether the grader could not find a single end of the reasoning."""
+    return benchmark.thinking and not any(END_OF_REASONING in p["response"] for p in problems)
+
+
 def merge(folder: Path, label: str, ids: list[str]) -> dict:
     """The run that the parts of `label` make up, with the problems `ids`; `seconds` is the sum over the parts."""
     parts = [json.loads(path.read_text()) for path in folder.glob(f"{label}.part*of*.json")]
@@ -91,21 +105,24 @@ def main() -> None:
     parser.add_argument("--label", required=True, help="name of the served configuration")
     parser.add_argument("--out-dir", default="results")
     parser.add_argument("--part", default="1/1", help="I/N: only every Nth problem, from the Ith on")
+    parser.add_argument("--max-tokens", type=int, help="cut answers off here instead of at the benchmark's own limit")
     parser.add_argument("--merge", action="store_true", help="join the parts that were run before")
     args = parser.parse_args()
     if not args.merge and args.port is None:
         parser.error("--port is needed")
     part, parts = map(int, args.part.split("/"))
 
-    url = f"http://127.0.0.1:{args.port}/v1/chat/completions"
+    url, lost = f"http://127.0.0.1:{args.port}/v1/chat/completions", []
     for spec in args.benchmarks:
         name, limit = spec.split(":")
         benchmark, folder = BENCHMARKS[name](int(limit)), Path(args.out_dir) / name
+        if args.max_tokens:
+            benchmark = dataclasses.replace(benchmark, max_tokens=args.max_tokens)
         if args.merge:
             graded = merge(folder, args.label, [p.id for p in benchmark.problems])
         else:
             graded = asyncio.run(run(url, benchmark, slice(part - 1, None, parts)))
-        result = {"benchmark": name, "label": args.label, **graded}
+        result = {"benchmark": name, "label": args.label, "max_tokens": benchmark.max_tokens, **graded}
         path = folder / (args.label + (f".part{part}of{parts}" if parts > 1 else "") + ".json")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(result, indent=1))
@@ -116,6 +133,10 @@ def main() -> None:
             f"{result['generated_tokens_per_second']:.0f} tokens/s over {result['seconds']:.0f}s",
             flush=True,
         )
+        if lost_the_tag(benchmark, result["problems"]):
+            lost.append(name)
+    if lost:
+        sys.exit(f"ERROR: no answer of {', '.join(lost)} contains {END_OF_REASONING}, so all count as without answer")
 
 
 if __name__ == "__main__":

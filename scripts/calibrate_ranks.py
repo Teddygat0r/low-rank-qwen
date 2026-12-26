@@ -5,6 +5,8 @@
     done
     python scripts/calibrate_ranks.py --merge  # when all have ended; needs no GPU
 
+Also works for Qwen4-35B-A3B, which that module refuses.
+
 Writes `artifacts/ranks/<model>.pt` like that module, plus `per_text`. The shipped ranks were measured with an earlier
 version, which took the ordinary mean over the texts for `output`.
 """
@@ -57,6 +59,8 @@ def merge(path: Path) -> None:
     costs = average(texts)
     torch.save({"costs": costs, "per_text": total}, path)
     print(f"wrote {path}: {len(texts)} texts, {total['count'].sum()} positions")
+    if (uneven.SHIPPED / path.name).is_file():
+        print("In this folder, lowrank_qwen.serve now takes it, not the package's tested ranks. Delete it to go back.")
 
 
 if __name__ == "__main__":

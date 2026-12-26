@@ -21,13 +21,26 @@ work without the paper's extra machinery?
 
 ## Short answer
 
-All numbers are from 2026-12-21 to 2026-12-24: GSM8K = first 1000 test problems, MMLU = 500
+All numbers are from 2026-12-21 to 2026-12-26: GSM8K = first 1000 test problems, MMLU = 500
 random test questions, one H200 per run.
 
 **A fixed basis does not get this model to rank 16. A basis that follows each request does,
 and it needs no SVD while decoding. For very long answers it has to drop the weakest direction
 almost exactly, as ReBasis does; our own cheaper rule fails there. Giving every state the rank it needs,
 16 on average, closes what gap was left to the dense model.**
+
+**The setup to use on the 4B and 9B, which `python -m lowrank_qwen.serve` starts: `adaptive-u16-rebasis-int8-w8-r16` with our
+CUDA kernels** (uneven ranks, average 16, int8, cut back every 8 tokens). It takes 5.0 MiB per request instead of 48. We see no loss
+against dense that is larger than chance on HMMT (9B, two years: +0.6 ± 3.7 points; 4B, one year: -1.2 ± 2.9), LiveCodeBench (9B:
+0.0 ± 3.7) and GSM8K (4B: 91.9% to 93.3% in several runs, dense 91.9% to 92.2%; 9B: 94.6% against 95.2%). These tests cannot rule out a
+loss of a few points. With 128 prompt tokens and 256 requests it serves 1.84x the tokens of SGLang as shipped, 1.38x of SGLang with bf16
+states and FlashInfer's kernel, and 1.20x of LeapQuant with the same attention kernel. The lead shrinks with long prompts. On the 4B
+about 4 points more HMMT answers stay unfinished than with dense float32 states:
+[accuracy](#the-default-setup-on-hmmt), [speed](#other-engines-small-batches-and-long-prompts).
+
+**Dense bf16 states are fast, but not a safe choice for these models**: on HMMT they lose 14.9 ± 8.8 points against dense float32, on the 4B
+and on the 9B alike, with almost three times as many unfinished answers. GSM8K does not show it (next table).
+[Details](#the-default-setup-on-hmmt).
 
 | state | per request | GSM8K | GSM8K, reasoning mode | decode speed at batch 256 |
 |---|---:|---:|---:|---:|
@@ -75,7 +88,7 @@ Per-request state (our follow-up):
   (rank 16 by 3 to 10%, rank 8 by 8 to 20%) and smaller. Both beat our rebuilds of SinkState and
   FastRebase, which released no code: [comparison](#compared-with-sinkstate-fastrebase-and-leapquant).
 - **The idea is not new.** ReBasis ([arXiv 2612.27979](https://arxiv.org/abs/2612.27979), December
-  2026) also keeps a fixed-rank basis per request and updates it on every token.
+  2026) published the same core idea: it also keeps a fixed-rank basis per request and updates it on every token.
 - **One compression per prompt remains**, at the end of prefill. It is a short Gram-Schmidt
   iteration over all layers in one call and takes 0.3 ms for a single prompt.
 
@@ -102,14 +115,20 @@ Fixed basis (the SPARE reproduction):
 
 ## Versions
 
-**All results below, except
-those in "SGLang 1.0", were measured with the versions before that** (SGLang 0.5.10.post1, torch 2.9.1 for CUDA 12.8,
+This release runs on SGLang 1.0.1. It was used for everything under [SGLang 1.0](#sglang-10) (which includes the CUDA kernels, the
+default setup and the other engines), the later LiveCodeBench runs, the CUDA kernels on the 27B, Qwen4, Kimi Linear and guessing ahead.
+
+**All other results below were measured with the versions before that** (SGLang 0.5.10.post1, torch 2.9.1 for CUDA 12.8,
 transformers 5.3.0, driver 570.x), which are pinned up to commit `1613891`.
+
+**HMMT has two sets of dense runs, one per SGLang version.** With 0.5.10 dense solves 81 and 81 of 132 problems on the 4B and 95 and 97 on
+the 9B (HMMT 2026), with 1.0.1 it solves 84 and 84, and 93 and 91. That is within chance (-0.4 ± 3.3 points), but large enough to make a
+setup look worse or better. So every setup is compared with the dense runs of its own version, unless the text says otherwise.
 
 ### SGLang 1.0
 
 SGLang 1.0 can buffer the state updates and write the dense states only every few tokens
-(`--enable-linear-replayssm`, 16 tokens unless set). That loses nothing and makes it the baseline to beat. Decode
+(`--enable-linear-replayssm`, 16 tokens unless set). The buffer itself loses nothing, which makes it the baseline to beat in speed. Decode
 speed of Qwen3.5-4B on one H200, tokens per second, one run each:
 
 | | state per request | batch 32 | batch 128 | batch 256 | GSM8K |
@@ -148,8 +167,8 @@ average 12, bf16 (`scripts/delay_speed.py`):
 | 256 | 2.26 | 1.72 | **1.57** | 2.09 |
 
 - **8 tokens is the best choice.** A fold works on rank + period rows, padded to a power of two, and 32 rows cost
-  about 3 times as much as 16. So up to 8 tokens the ranks to choose from are 4, 8 and dense, without 16. By the
-  calibration this costs more accuracy per MiB (0.23 instead of 0.13 of the cost of rank 16 everywhere).
+  about 3 times as much as 16. So in these Triton kernels the ranks to choose from are 4, 8 and dense up to 8 tokens, without 16.
+  **That loses 4.5 points on HMMT.** The CUDA kernels below have rank 16 as well, and with it nothing measurable is lost.
 - With rank 16 everywhere it does not pay at 4 or 8 tokens (0.6x and 0.9x at batch 256); 16 tokens give 1.24x.
 - A fold loses 0.01% of the state in float32 and 0.1% in bf16 on top of the best possible cut, on average over the
   random states of `tests/test_delayed.py`.
@@ -171,19 +190,147 @@ average 12, bf16 (`scripts/delay_speed.py`):
 - **Average 12 every 8 tokens solves fewer problems than any other format.** Two dense runs differ by 8 problems, so
   one run says little.
 
-**HMMT 2026** (the problems and settings of [the section below](#very-long-answers-hmmt), two runs each). Average 16 every
-8 tokens ran on SGLang 1.0.1 with newer CUDA kernels that are not in this release, dense and every token on SGLang 0.5.10:
+### Kernels in CUDA, int8 and rank 16
 
-| | 4B | 9B | against dense, both |
+`sglang_adaptive/cuda/` holds the same two kernels in plain CUDA, for H100 and H200. `lowrank_qwen.serve` turns them on by itself, the
+scripts in `slurm/` with `LOWRANK_QWEN_CUDA=decode,fold`; they replace the Triton ones for low-rank states with a buffer. Milliseconds per token for the 24 layers of the 4B, writing back included:
+
+| requests at once | MiB per request | 1 | 8 | 32 | 128 | 256 | 512 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| average 16, bf16 | 9.0 | 0.071 | 0.092 | 0.164 | 0.442 | 0.776 | 1.439 |
+| **the same with rank 16** (`-r16`) | 9.0 | 0.072 | 0.093 | 0.169 | 0.460 | 0.805 | 1.495 |
+| average 16, int8 | 5.0 | 0.074 | 0.086 | 0.133 | 0.325 | 0.548 | 0.992 |
+| **the same with rank 16** (`-r16`) | 5.0 | 0.074 | 0.086 | 0.141 | 0.347 | 0.588 | 1.079 |
+
+- **"With rank 16" adds a size to choose from**; the memory stays the same. On the 4B, 768 states get rank 4 / 8 / 16 / dense in
+  the numbers 238 / 177 / 264 / 89 instead of 270 / 369 / - / 129. In the server it costs at most 1.5% of the decode speed and about 5%
+  of the prompt speed at 128 prompt tokens.
+- **Rare bad cuts, fixed.** When keys nearly repeat and a token wipes out most of a state, the cut could divide rounding errors by
+  rounding errors. In a bf16 stress test 61 of 18.2 million cuts lost over 30% more than Triton's; now none does, at the same speed. Real HMMT
+  text had none in 94 million cuts before the fix either, so it does not explain any score below.
+
+#### Rank 16 is needed when cutting every 8 tokens
+
+HMMT 2026, problems solved of 132, two runs per model, SGLang 1.0.1 except for the last two rows. The difference from dense is in points,
+paired by problem. "Unfinished" is how many of the 528 answers reached the limit of 81,920 tokens:
+
+| average 16, cut every 8 tokens | 4B | 9B | against dense, both | unfinished |
+|---|---:|---:|---:|---:|
+| dense | 84, 84 | 93, 91 | | 86 |
+| **int8, with rank 16** | 84, 78 | 94, 92 | **-0.8 ± 3.9** | 92 |
+| **bf16, with rank 16** | 85, 79 | 93, 95 | **0.0 ± 3.5** | 87 |
+| int8, without | 74, 78 | 88, 90 | -4.2 ± 4.0 | 113 |
+| bf16, without | 77, 74 | 84, 91 | -4.9 ± 3.3 | 109 |
+| float32, without | 76, 80 | 90, 89 | -3.2 ± 2.8 | 101 |
+| *dense, SGLang 0.5.10* | 81, 81 | 95, 97 | | 69 |
+| *bf16, cut every token, with rank 16, SGLang 0.5.10* | 89, 87 | 91, 93 | +1.1 ± 2.4 against the row above | 89 |
+
+- **The eight runs with rank 16 score 3.7 ± 2.3 points above the twelve without.** Together they are 0.4 ± 3.2 points below dense, so a
+  loss of up to about 4 points cannot be ruled out. They reach the token limit about as often as dense (+0.7 ± 3.3 points);
+  with more runs the 4B does so more often ([next section](#the-default-setup-on-hmmt)).
+- An earlier version of this page compared all rows with the older dense runs. That made every setup look 3.0 points worse on the 9B
+  and 2.3 points better on the 4B.
+- **The number format of our states is not the cause**: float32 loses as well, and int8 and bf16 are level. (*Uncompressed* bf16 states do lose,
+  see the next section.)
+- **The low-rank cut is.** Leaving out rank 16 doubles the drift from dense (KL divergence on the 4B's HMMT text: 0.0102 against
+  0.0050 in bf16, 0.0127 against 0.0086 in int8). It is a small, steady error of every token, not a rare accident:
+  [hmmt-analysis.md](hmmt-analysis.md).
+- **A cut with less drift exists, but does not score higher.** Ours keeps what is large now, not what later tokens read. With fixed weights per coordinate that
+  account for this, average 12 drifts less than average 16 does today, in simulation: 0.0028 against 0.0047 on the 4B and against 0.0039 on the 9B.
+  We have since tried it in CUDA kernels at average 16 (int8, not in this release). On HMMT 2026 it solves 82 and 77 of 132 on the 4B and 93
+  and 88 on the 9B: 1.5 ± 3.9 points *below* the present cut.
+- **Average 12 is not enough here**: in int8 with rank 16 its drift is 0.0119, about that of the setups that lose. On LiveCodeBench it
+  solved 83 and 79 of 131 (-3.4 ± 4.2); HMMT was not run.
+
+#### The default setup on HMMT
+
+Average 16 and average 20, both in int8 with rank 16, cut every 8 tokens, on our CUDA kernels. HMMT 2026 has 33 problems and HMMT 2025 has 30,
+each answered 4 times per run, with up to 81,920 tokens per answer. All runs, dense too, use SGLang 1.0.1. Commas separate runs:
+
+| | answers per run | dense, float32 | dense, bf16 | average 16 | average 20 |
+|---|---:|---:|---:|---:|---:|
+| 9B, HMMT 2026: solved | 132 | 93, 91 | **73, 72** | 94, 92 | 95, 96 |
+| unfinished | | 20, 20 | **55, 56** | 17, 21 | 21, 21 |
+| 9B, HMMT 2025: solved | 120 | 96, 95 | not run | 95, 97 | 95, 98 |
+| unfinished | | 11, 15 | | 16, 18 | 17, 16 |
+| 4B, HMMT 2026: solved | 132 | 84, 84 | **65, 64** | 84, 78 | 86, 83, 88, 86 |
+| unfinished | | 18, 28 | **65, 62** | 27, 27 | 28, 35, 26, 30 |
+| 27B, HMMT 2026: solved | 132 | 112 | not run | 109 | not run |
+| unfinished | | 7 | | 11 | |
+| Qwen4-35B-A3B, HMMT 2026: solved | 132 | not run | 111, 105 (FlashInfer) | 109, 110 | not run |
+| unfinished | | | 13, 15 | 14, 13 | |
+
+Dense bf16 is SGLang's own Triton kernel; with FlashInfer's kernel the 4B solves 63 and 67, with 63 and 60 unfinished. With MTP the dense
+float32 4B solves 85 and 84, with 18 and 24 unfinished ([spec-dec.md](spec-dec.md#hmmt-and-livecodebench)). These two runs also count as dense
+float32 for the 4B below, which makes four.
+
+LeapQuant (int8 states of full size, its authors' kernels) solves 83 and 83 on the 4B, with 23 and 22 unfinished, and 92 and 93 on
+the 9B, with 19 and 20 unfinished (HMMT 2026, SGLang 1.0.1).
+
+Points against dense float32, paired by problem, with a 95% interval:
+
+| | problems | solved | unfinished |
 |---|---:|---:|---:|
-| dense | 61.4% | 72.7% | |
-| uneven, average 16, every token, bf16 | 66.7% | 69.7% | +1.1 ± 2.4 |
-| uneven, average 16, every 8 tokens, bf16 | 57.2% | 66.3% | -5.3 ± 3.3 |
-| uneven, average 16, every 8 tokens, float32 | 59.1% | 67.8% | -3.6 |
+| **dense bf16**, 4B | 33 | **-15.0 ± 8.0** | **+31.4 ± 10.2** |
+| **dense bf16**, 9B | 33 | **-14.8 ± 10.2** | **+26.9 ± 12.3** |
+| **dense bf16**, both models | 33 | **-14.9 ± 8.8** | **+29.2 ± 11.0** |
+| LeapQuant, 4B | 33 | -0.9 ± 2.9 | +0.4 ± 2.9 |
+| LeapQuant, 9B | 33 | +0.4 ± 3.2 | -0.4 ± 3.4 |
+| LeapQuant, both models | 33 | -0.3 ± 2.5 | +0.0 ± 1.7 |
+| average 16, 4B: int8, bf16, and int8 with MTP and 12 rows | 33 | -1.2 ± 2.9 | +4.0 ± 3.4 |
+| average 16, 9B, both years | 63 | +0.6 ± 3.7 | +1.2 ± 4.4 |
+| average 16, 27B | 33 | -2.3 ± 7.1 | +3.0 ± 4.3 |
+| average 16, Qwen4-35B-A3B, **against dense bf16** | 33 | +1.1 ± 6.8 | -0.4 ± 5.0 |
+| average 20, 4B | 33 | +1.1 ± 2.8 | +5.9 ± 3.8 |
+| average 20, 9B, both years | 63 | +1.8 ± 3.1 | +1.8 ± 3.2 |
+| *average 20 against average 16 (int8), both models* | 33 | +2.7 ± 3.5 | +1.8 ± 4.0 |
 
-- **Cutting back every 8 tokens loses on very long answers**, and float32 does not repair it. So
-  `python -m lowrank_qwen.serve` cuts back at every token unless told otherwise. The likely reason is that rank 16 is
-  missing from the ranks to choose from at 8 tokens (see above).
+"Both models" is HMMT 2026. The differences of the two models are averaged for every problem first, since both answer the same 33.
+
+- **Ours solves as many problems as dense float32**, as far as these tests can tell. They cannot rule out a loss of a few points: about 3 on the
+  9B, 4 on the 4B, and more on the 27B, which ran once.
+- **On the 4B about 4 points more answers stay unfinished.** That is small, but more than chance. Average 20 does not remove it. On the 9B we
+  measure no difference.
+- **Average 20 is not measurably better** (`--state adaptive-u20-rebasis-int8-w8-r16`, 5.8 MiB per request). It only drifts less from
+  dense: 0.0026 instead of 0.0047 on the 4B in bf16 ([hmmt-analysis.md](hmmt-analysis.md), section 5).
+- **Dense bf16 loses about 15 points on both models, and GSM8K does not show it** (92.0% against 92.2% on the 4B). The likely reason is that the
+  whole state is rounded at every token, over tens of thousands of tokens; with MTP it is rounded less often, about every 3.5 tokens, and loses
+  less (4B: 75 and 69 solved). We have not proved this, and have not tested other models or other servers.
+
+Memory of the recurrent states per request, in MiB:
+
+| | dense, float32 | dense, bf16 | average 16 |
+|---|---:|---:|---:|
+| Qwen3.5-4B and 9B | 48 | 24 | 5.0 (int8) |
+| Qwen3.5-27B | 144 | 72 | 14.9 (int8) |
+| Qwen4-35B-A3B | 60 | 30 | 6.2 (int8) |
+| Kimi Linear 48B | 40 | 20 | 8.1 (bf16) |
+
+GSM8K, 1,000 problems, greedy: the 4B solves 919 to 933 in eight runs with the default of `lowrank_qwen.serve`, 924 on average, and 921 to 926
+in earlier runs of the same setup (dense: 919, 922 and 922). Recording decode steps up to 256 or 512 requests makes no difference: 919,
+919, 924 and 929 against 920, 924, 927 and 933 (jobs 25801, 25827; 25819, 25826). The 9B solves 946, dense 952, one run each (-0.6 ± 0.8 points, paired by problem). Qwen4 solves 966 (dense bf16 968) and Kimi Linear in bf16 920 (dense 916). With MTP and 12 rows the 4B solves 924,
+929 and 923 (jobs 25847, 25850). GSM8K only shows big problems.
+
+#### Are the tokens drawn as they should be?
+
+`scripts/sampling_check.py` tests a server token by token, without waiting for right or wrong answers. It reads saved HMMT answers with the
+uncompressed model of Hugging Face and works out, for every token, the probabilities that the server should have drawn it from. Then it compares
+how likely the drawn tokens were with how likely they should be on average. The gap is 0 if the server draws exactly as it should, and
+grows as its states go wrong. Here on the 4B, in thousandths (of the log-probability per token), lower is better, ± 95% over the answers:
+
+| | answers | whole answers | tokens 4k to 16k | beyond 49k |
+|---|---:|---:|---:|---:|
+| dense, float32 | 96 | 3.8 ± 0.6 | 4.6 ± 1.0 | 3.5 ± 1.0 |
+| dense, float32, MTP | 62 | 4.0 ± 0.5 | 4.2 ± 1.1 | 3.5 ± 1.3 |
+| **dense, bf16** | 33 | **33.4 ± 3.5** | **21.0 ± 3.0** | **44.0 ± 7.2** |
+| dense, bf16, MTP | 33 | 20.9 ± 1.8 | 13.6 ± 3.0 | 29.2 ± 2.8 |
+| ours, int8 | 65 | 15.1 ± 1.5 | 14.8 ± 1.7 | 16.3 ± 2.9 |
+| ours, int8, MTP, 8 rows | 132 | 18.4 ± 1.0 | 16.4 ± 1.4 | 20.7 ± 1.9 |
+| ours, int8, MTP, 12 rows | 66 | 14.8 ± 1.5 | 13.7 ± 1.6 | not measured |
+
+- **Ours has a small, steady error; the one of dense bf16 is larger and grows along the answer.**
+- Float32 is not at 0 either, probably because the server and Hugging Face do not round alike.
+- The answers with 12 rows were cut off at 49,152 tokens. Up to there ours without MTP has 14.8 ± 1.5 as well, and 8 rows 17.7 ± 0.9.
 
 ### The other methods with a better kernel
 
@@ -246,6 +393,141 @@ GPU can sustain:
 - **Nothing is limited by arithmetic.** Reading states waits for main memory, so smaller numbers can still help there.
 - **Folding low-rank states is limited by scratch memory**, where the matrix products exchange rows between threads.
   Smaller stored numbers would not speed it up; fewer or smaller products would.
+
+### Other engines, small batches and long prompts
+
+Decode speed of Qwen3.5-4B on one H200, tokens per second (`scripts/experiments.sh speed`, then
+`scripts/speed_table.py`). All servers get the same limits (512 requests, 8192 prompt tokens per step, 85% of the
+memory); each number is the median of 2 to 4 runs. Runs in one server mostly differ by 0.1% (vLLM once by 2.7%), two
+starts of the same server by up to 1.9%, so read differences below 2% as a tie.
+The rows with `-r16` use our CUDA kernels, the row `-w8` still the Triton ones. "+ attention" is FlashInfer's attention kernel.
+
+| prompt tokens | 128 | 128 | 128 | 128 | 128 | 128 | 4k | 4k | 4k | 4k | 4k | 4k | 16k | 16k | 16k | 16k | 64k | 64k | 64k |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **requests at once** | **1** | **8** | **32** | **128** | **256** | **512** | **1** | **8** | **32** | **128** | **256** | **512** | **1** | **8** | **32** | **128** | **1** | **8** | **32** |
+| SGLang as shipped | 320 | 2292 | 7204 | 15959 | 19373 | 20901 | 315 | 2132 | 5911 | 10476 | 11685 | 12193 | 304 | 1772 | 3713 | 4947 | 271 | 1046 | 1440 |
+| SGLang, bf16 | 322 | 2389 | 7945 | 19805 | 25168 | 27710 | 316 | 2216 | 6398 | 11926 | 13428 | 14176 | 306 | 1834 | 3889 | 5245 | 273 | 1053 | 1459 |
+| SGLang, bf16, FlashInfer kernel | 328 | 2425 | 8115 | 20251 | 25803 | 28687 | 325 | 2246 | 6553 | 12149 | 13700 | 14382 | 312 | 1856 | 3896 | 5268 | **280** | 1056 | 1465 |
+| vLLM 0.35, bf16, buffered | 305 | 2325 | 8177 | 20143 | 24665 | 27548 | 301 | 2163 | 6504 | 12578 | 14161 | 14634 | 292 | 1800 | 3975 | 5435 | 261 | 1060 | 1505 |
+| LeapQuant | 302 | 2286 | 8115 | 22211 | 29340 | 32995 | 297 | 2127 | 6470 | 12698 | 14428 | 15181 | 287 | 1768 | 3911 | 5297 | 258 | 1044 | 1446 |
+| ours, average 16, bf16, `-w8` | 311 | 2358 | 8523 | 23702 | 31392 | 35203 | 307 | 2190 | 6770 | 13196 | 14924 | 15748 | 296 | 1818 | 4043 | 5413 | 265 | 1060 | 1464 |
+| **ours, average 16, int8, `-w8-r16`** | **330** | **2505** | **9193** | 26190 | 35713 | 40749 | **325** | **2317** | **7192** | 13910 | 15884 | 16857 | **314** | **1904** | 4141 | 5564 | 279 | 1074 | 1490 |
+| SGLang, bf16, FlashInfer kernel + attention | | | | | | | | | | | | | 307 | 1844 | 4125 | 5973 | 274 | 1108 | 1653 |
+| LeapQuant + attention | 299 | 2271 | 8074 | 22762 | 30793 | 34324 | 295 | 2123 | 6489 | 13622 | 15979 | 17187 | 286 | 1773 | 4118 | 6049 | 256 | 1081 | 1631 |
+| **ours, bf16, `-w8-r16` + attention** | 321 | 2450 | 8936 | 26368 | 36087 | 41388 | 317 | 2280 | 7083 | 14841 | 17554 | 18895 | 306 | 1888 | 4320 | 6287 | 273 | **1121** | 1656 |
+| **ours, int8, `-w8-r16` + attention** | 320 | 2452 | 9002 | **26888** | **37073** | **42672** | 317 | 2280 | 7127 | **15008** | **17772** | **19128** | 306 | 1887 | **4349** | **6315** | 272 | 1118 | **1664** |
+
+- **From 32 requests on ours is the fastest at every prompt length**, by 20% over LeapQuant at 256 x 128, 24% at 512 x 128, 11% at 256 x 4k
+  and 4% at 128 x 16k, all with FlashInfer's attention kernel. At 32 x 64k the lead over dense bf16 is 1%, a tie.
+- **The advantage shrinks with the prompt**, because the attention layers read 32 KiB per prompt token at every step and
+  no state format changes that.
+- **With 1 or 8 requests ours is level with or 1 to 3% ahead of** dense bf16 with SGLang's FlashInfer kernel. The Triton kernels were 2 to 6% behind.
+- **int8 is at most 3% faster than bf16.** Its gain is the memory: 5 MiB per request instead of 9.
+- **From 128 requests or 16k tokens on, change the attention kernel** (`--decode-attention-backend flashinfer`): up to 1.15x
+  for dense and ours. With 1 to 32 requests and short prompts it is 1 to 3% slower.
+- **Decode steps have to be recorded as CUDA graphs, for as many requests as you serve at once.** SGLang records up to 256 on
+  its own; `lowrank_qwen.serve` asks for 512 (`--cuda-graph-max-bs-decode`), unless your options choose. That costs 1 to 3
+  seconds at the start and 0.4% of the room for chats, and changes the speed at 32 and 256 requests by at most 1.2%, mostly
+  upwards. Tokens per second through `lowrank_qwen.serve`, 128-token prompts, jobs 25808, 25809 and 25813 to 25816:
+
+  | recorded up to | model | 32 requests | 256 | 512 | start of the server | room for tokens / states |
+  |---|---|---:|---:|---:|---:|---:|
+  | 256 | 4B | 9054, 9035 | 36046, 36151 | **10716, 10831** | 79.5 s, 78.1 s | 1,907,332 / 8785 |
+  | 512 | 4B | 9046, 9038 | 36275, 36145 | **41257, 41040** | 80.2 s, 80.7 s | 1,900,584 / 8753 |
+  | 256 | 9B | 6049 | 24517 | **10617** | 82.3 s | 1,697,409 / 7818 |
+  | 512 | 9B | 6045 | 24807 | **28167** | 84.3 s | 1,690,811 / 7787 |
+- **Reading prompts is slower**: 31,400 prompt tokens per second at 256 x 128, 5% less than without rank 16.
+- GSM8K, 200 problems: every row solves 182 to 190, which is within chance. LeapQuant's answers begin like the dense ones in
+  89 to 100% of the cases from 32 requests on, ours in 67 to 81%.
+- Slower at every batch size tried: TensorRT-LLM 1.3.0 (22329 at 256 requests), LMDeploy 0.18.0 (6376 at 32), and
+  Modular MAX 26.8.0 from 32 requests on (4934 at 32, 17096 at 256; level with SGLang at one request).
+
+**What to compare the speed with from now on:** `dense-flashinfer-bf16` everywhere (SGLang's and vLLM's other bf16 setups are at most 4%
+faster anywhere), with the FlashInfer attention kernel on both sides from 16k prompt tokens on; and LeapQuant from 128 requests on.
+
+**For equal accuracy, compare with float32 states**, since dense bf16 loses 15 points on [HMMT](#the-default-setup-on-hmmt): "SGLang as shipped"
+up to 32 requests, and from 128 on SGLang with its buffer (`--enable-linear-replayssm`), which is 1.10x to 1.15x as fast as shipped there
+([first table](#sglang-10), one run each; HMMT was not run with it).
+
+```bash
+scripts/setup_engines.sh                                             # once, for the vLLM rows
+scripts/experiments.sh speed                                         # the table, about 10 minutes per row
+LOWRANK_QWEN_CUDA=decode,fold scripts/experiments.sh speed adaptive-u16-rebasis-int8-w8-r16    # one row
+ATTENTION=flashinfer scripts/experiments.sh speed dense-flashinfer-bf16 adaptive-u16-rebasis-bf16-w8
+```
+
+### The published kernels, one by one
+
+The table above mixes a kernel with the server around it. Here every kernel runs alone: milliseconds per token for the
+24 linear-attention layers of Qwen3.5-4B on one H200, same inputs, as a recorded CUDA graph, writing back included
+(`scripts/kernel_race.py`). 45 variants of published kernels ran; these are the fastest of each kind. All numbers, links, licences, and what
+could not run: [published_kernels.md](published_kernels.md).
+
+| requests at once | MiB per request | 1 | 8 | 32 | 128 | 256 | 512 | error |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| *a full state, written every token* | | | | | | | | |
+| SGLang as shipped, fp32 | 48.0 | 0.122 | 0.267 | 0.943 | 3.52 | 6.93 | 13.76 | 0.2% |
+| SGLang, bf16 | 24.0 | 0.081 | 0.171 | 0.543 | 1.96 | 3.81 | 7.42 | 0.8% |
+| best contest entry (kachua), fp32 | 48.0 | 0.069 | 0.244 | 0.817 | 3.12 | 6.30 | 12.63 | 0.5% |
+| FlashInfer, bf16 | 24.0 | 0.056 | 0.163 | 0.501 | 1.82 | 3.54 | 6.97 | 0.7% |
+| vLLM main branch, compiled, bf16 (also does the norm and gate) | 24.0 | 0.124 | 0.197 | 0.516 | 1.80 | 3.48 | 6.91 | 0.9% |
+| SGLang int8, #54894 | 12.4 | 0.081 | 0.199 | 0.559 | 1.98 | 3.95 | 7.86 | 2.8% |
+| *a full state, written every 16 tokens* | | | | | | | | |
+| SGLang buffered, bf16 | 28.5 | 0.130 | 0.207 | 0.496 | 1.57 | 2.99 | 5.85 | 0.5% |
+| vLLM ReplaySSM, bf16 | 28.5 | 0.157 | 0.230 | 0.518 | 1.60 | 3.03 | 5.90 | 0.5% |
+| hybrid-llm-serving, bf16 | 28.5 | 0.170 | 0.303 | 0.641 | 1.61 | 2.85 | 5.62 | 0.5% |
+| zz774ever, fp8 | 16.6 | 0.215 | 0.355 | 0.615 | 1.65 | 3.09 | 6.05 | 2.9% |
+| LeapQuant, int8 | 20.3 | 0.183 | 0.246 | 0.455 | 1.17 | 2.09 | 3.99 | 0.5% |
+| ReplaySSM authors, fp8, **reading only** | 44.0 | 0.113 | 0.142 | 0.251 | 0.732 | 1.34 | 2.71 | 2.0% |
+| *low rank, written every 8 tokens* | | | | | | | | |
+| **ours, average 16, bf16** | 9.0 | 0.069 | 0.090 | 0.163 | 0.442 | 0.777 | 1.44 | 0.5% |
+| **ours, average 16, int8** | 5.0 | 0.073 | 0.085 | 0.132 | 0.323 | 0.545 | 0.990 | 1.8% |
+
+(Ours without rank 16. With it, int8 takes 0.588 ms at 256 requests and bf16 0.805: [table](#kernels-in-cuda-int8-and-rank-16).)
+
+- **Error**: distance of the output from the same recurrence in float64, after 64 to 96 tokens. The inputs have few
+  directions, so that our cut loses nothing and only rounding is left. On fully random inputs a low rank cannot work: ours is
+  then 60% off, while the others stay within 0.3 points of the column. Real text is in between: see the accuracy tests above.
+- **From 8 requests on nothing is faster than ours.** The nearest complete kernel is LeapQuant, 2.7x slower at 256
+  requests. Reading the authors' fp8 states takes 1.7x as long as our whole step, and their kernel that writes them
+  needs a Blackwell GPU.
+- **With one request FlashInfer is faster**, 0.056 against 0.069 ms. That is time to start a kernel, not to move states, and
+  0.4% of a step of about 3 ms.
+- **Every kernel that writes a full state each token is limited by main memory**: at 256 requests that takes at least
+  6.0 ms in fp32 and 3.0 ms in bf16 at the 4.27 TB/s we measured. The best are at 6.30 and 3.48 ms. Reading
+  alone takes half of that, still twice our time. So no better kernel can reach ours with a full bf16 state.
+- **Smaller numbers alone do not help much**: SGLang's int8 kernel is no faster than bf16, 2.5 times above what memory
+  allows. STEPQuant (6 bits) and int8 storage in vLLM are slower than fp32.
+
+**Kernels explain the servers.** Milliseconds per step (server) or per token (kernel) relative to SGLang with bf16 states,
+128 prompt tokens. The servers of the table above still ran our Triton kernels, so those are timed here too:
+
+| requests at once | 1 | 8 | 32 | 128 | 256 | 512 |
+|---|---:|---:|---:|---:|---:|---:|
+| SGLang fp32: server / kernel | +0.02 / +0.04 | +0.14 / +0.10 | +0.41 / +0.40 | +1.56 / +1.56 | +3.04 / +3.12 | +6.02 / +6.34 |
+| FlashInfer bf16 | -0.06 / -0.03 | -0.05 / -0.01 | -0.08 / -0.04 | -0.14 / -0.14 | -0.25 / -0.27 | -0.63 / -0.45 |
+| LeapQuant | +0.21 / +0.10 | +0.15 / +0.07 | -0.08 / -0.09 | -0.70 / -0.79 | -1.45 / -1.72 | -2.96 / -3.43 |
+| ours, Triton kernels | +0.11 / +0.07 | +0.04 / +0.07 | -0.27 / -0.19 | -1.06 / -1.06 | -2.02 / -2.18 | -3.93 / -4.35 |
+| **SGLang buffered** | **+0.64 / +0.05** | **+0.58 / +0.04** | **+0.38 / -0.05** | **+0.08 / -0.39** | **-0.29 / -0.82** | **-0.80 / -1.57** |
+
+Only SGLang's buffered states lose time around the kernel, 0.4 to 0.8 ms per step: the GPU stands idle there (1.57 ms in
+the table of "What limits the kernels"). So they fall behind FlashInfer at 128 requests although their kernel is faster.
+From this table we expected 319, 2470, 8990, 25900, 35000 and 39700 tokens per second with our CUDA kernels in int8, without rank 16.
+The server then gave 324, 2470, 9065, 26349, 36241 and 41230, so the kernel times carry over within 4%.
+
+**Ideas in the other kernels**, none worth taking over now: moving the query back through the buffer, so that the
+state is multiplied only once (zz774ever, MIT), saves arithmetic, which is not our limit; prefetching and writing past the
+cache (vLLM's main branch, Apache-2.0) gains it 4%, and our reads already do the like. Writing past the cache in our
+write-back is untested.
+
+```bash
+scripts/fetch_kernels.sh ../kernels; export KERNELS=$PWD/../kernels LOWRANK_QWEN_CUDA=decode,fold
+sbatch -p background --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --only "ours, average 16"  # our rows
+sbatch -p background --time=00:10:00 slurm/python.sbatch scripts/kernel_race.py                            # all
+VENV=.venv-vllm sbatch -p background --time=00:05:00 slurm/python.sbatch scripts/kernel_race.py --environment vllm
+VENV=.venv-leapquant sbatch -p background --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --environment leapquant
+PYTHONPATH=src:scripts python scripts/kernel_race.py --table results/kernels/*.jsonl
+```
 
 ## How to run
 
@@ -800,9 +1082,20 @@ Since then `lowrank_qwen.calibrate` takes the geometric mean over the texts. KL 
 
   The new ranks are 3.2 ± 3.2 points above the shipped ones in these runs, and 2.2 ± 2.7 when the earlier runs of the
   shipped ranks are counted too. So a gain is possible but not certain. In
-  int8 with states written back every 8 tokens and rank 16 allowed (kernels that are not in this release), it was
+  int8 with states written back every 8 tokens and rank 16 allowed (the release's default), it was
   +0.9 ± 4.1 on the problems of 2026. They were not tested on LiveCodeBench.
 - **The shipped ranks are still the first ones**: the other scores in this file were measured with them.
+
+**Ranks for another model.** `python -m lowrank_qwen.calibrate --model-path X --out ranks.pt`, then `lowrank_qwen.serve --ranks ranks.pt`.
+
+- It takes 6 minutes on the 4B and 12 on the 27B, and brings its own texts. `scripts/calibrate_ranks.py` does the same in parts
+  (`--part K/N`), for several GPUs, and is the one to use for Qwen4-35B-A3B.
+- Without `--out` the result is `artifacts/ranks/<model>.pt`, below the folder you are in. `lowrank_qwen.serve` takes that file first when it
+  is started there, **also for the 4B and 9B**, whose tested ranks come with the package and are never overwritten. Delete the file to go back.
+- New ranks are untested ranks: run a benchmark with long answers before you rely on them. The 27B and Qwen4 scores in this
+  file belong to ranks from the ordinary mean.
+- Keep all 24 texts. A single one says little: with six random seeds, the cost that one chat predicts for rank 16 ran from 0.009 to
+  0.068 (4B, job 25822).
 
 | drift from dense (KL), float32 | 4B, chats | 4B, HMMT answers | 9B, chats | 9B, HMMT answers |
 |---|---:|---:|---:|---:|
@@ -857,6 +1150,14 @@ uneven ranks answered each problem twice, the others once; "/" separates the two
 | uneven, average 16, `rebasis`, bf16 | 6 MiB | 64.9% | +0.0 ± 4.8 | 31 / 31 | 31 / 30 | 24 / 23 | 14 / 17 |
 | uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 64.9% | +0.0 ± 5.1 | 31 / 30 | 31 / 26 | 24 / 28 | 14 / 20 |
 
+Later, on SGLang 1.0 with the CUDA kernels, cutting back every 8 tokens. Dense got two more runs (four in all: 84, 86, 82, 90 of 131):
+
+| | per request | solved of 131 | against dense | cut off |
+|---|---:|---:|---:|---:|
+| **average 16, int8, with rank 16** | 5.0 MiB | 88, 83 | 0.0 ± 3.7 | 19, 18 |
+| average 16, int8, without | 5.0 MiB | 86, 88 | +1.1 ± 3.8 | 21, 18 |
+| average 12, int8, with rank 16 | 4.2 MiB | 83, 79 | -3.4 ± 4.2 | 18, 19 |
+
 - **No sign of a loss on code**, although no code was put into the calibration text on purpose. Dense and both
   uneven formats each solved 170 of 262. This can only rule out a loss of more than about 5 points.
 - Our dense score agrees with the 65.1% of the paper. Its own format, rank 15 in float32, loses 4.4 points there
@@ -866,12 +1167,149 @@ uneven ranks answered each problem twice, the others once; "/" separates the two
 - The answers are graded by the official runner inside a sandbox (`src/lowrank_qwen/livecodebench.py`, which also says how
   to fetch the files). Grading all 346 programs a second time gave the same verdicts.
 
+### The CUDA kernels on Qwen3.5-27B
+
+The 27B has 48 linear-attention layers with 48 heads, three times as many states as the 4B and 9B (24 x 32).
+`adaptive-u16-rebasis-int8-w8` (uneven ranks 4, 8 or dense, average 16, written back every 8 tokens) with the kernels
+in CUDA runs there without a change to the kernels. **Its successor is `adaptive-u16-rebasis-int8-w8-r16`,** which may
+also give a state rank 16: without that it loses points on HMMT on the 4B and 9B, which GSM8K is too easy to show. The
+successor is as fast (second table). On HMMT 2026 it solves 109 of 132 problems, dense 112, with 11 against 7 unfinished answers: one run
+each, so -2.3 ± 7.1 points ([table](#the-default-setup-on-hmmt)).
+
+Tokens per second on one H200, median of 2 runs, `src/` as of commit `f7e3033`. The last three rows use
+`--decode-attention-backend flashinfer`:
+
+| prompt tokens | 128 | 128 | 128 | 128 | 128 | 4k | 4k | 4k | 4k | 16k | 16k | 16k | state per request |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **requests at once** | **1** | **8** | **32** | **128** | **256** | **1** | **8** | **32** | **128** | **1** | **8** | **32** | |
+| SGLang as shipped | 69.4 | 511 | 1770 | 4400 | 5466 | 68.9 | 494 | 1594 | 3408 | 67.8 | 452 | 1202 | 144 MiB |
+| SGLang, bf16 | 69.7 | 530 | 1905 | 5206 | 6741 | 69.2 | 512 | 1703 | 3844 | 68.2 | 467 | 1267 | 72 MiB |
+| SGLang, bf16, FlashInfer kernel | **70.4** | 529 | 1920 | 5351 | 6938 | **69.9** | 512 | 1714 | 3885 | **68.8** | 467 | 1272 | 72 MiB |
+| LeapQuant | 68.0 | 520 | 1947 | 5736 | 7593 | 67.6 | 506 | 1740 | 4124 | 66.6 | 461 | 1296 | 144 MiB reserved |
+| ours, bf16 | 70.1 | 540 | 2062 | 6299 | 8515 | 69.6 | 522 | 1821 | 4373 | 68.6 | 475 | 1330 | 27 MiB |
+| ours, int8 | 70.2 | **543** | **2074** | **6471** | **8818** | 69.8 | **525** | **1836** | **4459** | 68.7 | **477** | **1341** | 15 MiB |
+| *ours, int8, against the best baseline* | 1.00x | 1.03x | 1.07x | 1.13x | 1.16x | 1.00x | 1.03x | 1.06x | 1.08x | 1.00x | 1.02x | 1.03x | |
+| SGLang, bf16, FlashInfer kernel | **70.0** | 528 | 1916 | 5380 | 6839 | **69.7** | 511 | 1722 | 4094 | **68.7** | 468 | 1302 | |
+| LeapQuant | 67.3 | 518 | 1942 | 5796 | 7723 | 67.0 | 502 | 1747 | 4363 | 66.0 | 460 | 1332 | |
+| ours, int8 | 69.8 | **541** | **2067** | **6491** | **8781** | 69.5 | **524** | **1844** | **4748** | 68.5 | **478** | **1374** | |
+
+Runs in one server differ by at most 2.4%, except ours with FlashInfer attention at 256 requests (8607 and 8955).
+Each server was started once. Larger batches with long prompts, and 64k prompts, were left out.
+
+With rank 16 (`-r16`), tokens per second with 128-token prompts, median of 3 runs, commit `d524133`:
+
+| requests at once | 32 | 128 | 256 | state per request |
+|---|---:|---:|---:|---:|
+| average 16, without rank 16 | 2074 | 6471 | 8843 | 15 MiB |
+| average 16, with rank 16 | 2072 | 6460 | 8803 | 15 MiB |
+| average 20, with rank 16 | 2068 | 6409 | 8757 | 17 MiB |
+
+Another server with the second setup gave 2072, 6316 and 8783. It solves 195 of 200 GSM8K problems, dense 194.
+
+Milliseconds per decode step at 256 chats, without rank 16:
+
+| | state, every token | state, writing back | attention | rest | GPU idle | step |
+|---|---:|---:|---:|---:|---:|---:|
+| dense, bf16 | 12.50 | | 2.47 | 23.27 | 0.29 | 38.53 |
+| ours, int8 | 1.46 | 0.38 | 2.59 | 24.07 | 0.31 | 28.82 |
+
+States that cost nothing would make our step only 7% faster: the rest of the model takes 84% of it.
+
+GSM8K, 1000 problems, paired by problem: dense 96.6%, ours int8 97.0% (+0.4 ± 0.6), LeapQuant 96.5% (-0.1 ± 0.2).
+
+Estimated change of the output (KL divergence per token, `scripts/calibrate_ranks.py`) and the ranks chosen for it:
+
+| | average | 4B | 9B | 27B | 27B: states at rank 4 / 8 / 16 / dense |
+|---|---:|---:|---:|---:|---:|
+| ranks 4, 8, dense (used above) | 16 | 0.0074 | 0.0055 | 0.0146 | 1216 / 672 / - / 416 |
+| ranks 4, 8, 16, dense | 16 | 0.0037 | 0.0029 | 0.0080 | 1054 / 489 / 416 / 345 |
+| ranks 4, 8, dense | 12 | 0.0124 | 0.0090 | 0.0356 | 1532 / 498 / - / 274 |
+| ranks 4, 8, 16, dense | 12 | 0.0070 | 0.0054 | 0.0203 | 1374 / 417 / 292 / 221 |
+
+- **Rank 16 nearly halves the estimated error**, on the 27B as on the smaller models.
+- The 27B's mean is about twice the 4B's because of one of the 24 texts (0.17 at average 16 without rank 16). Its median
+  text is better: 0.0032 against 0.0058.
+
+To repeat it: `scripts/experiments.sh 27b ranks`, `speed`, `profile` and `code CONFIG...` (LiveCodeBench, with answers cut
+at 49,152 tokens to fit into jobs of 30 minutes; dense solves 96 of 131, with 21 answers cut off) and `hmmt CONFIG...`.
+
+### Qwen4-35B-A3B
+
+Qwen4 keeps the Gated DeltaNet layers of Qwen3.5: 30 of its 40 layers, with 32 states of 128 x 128 each, so 960 states per
+request. New are sparse attention in the other 10 layers (an indexer picks at most 2048 earlier tokens), four residual streams
+and a table of n-grams (41 of the 114 GB of weights), which SGLang keeps in the host's memory; reading it takes 0.1 ms per
+step. The plug-in needed one change: it sets the state layout on the class that both models inherit from.
+
+**The gain hardly shrinks with long prompts,** unlike on Qwen3.5, because attention hardly grows: with 64k tokens per prompt
+instead of 128, 16 requests decode only 2% slower (1757 and 1786 tokens per second). But the states are a smaller part of a
+step: the experts take half of it.
+
+Tokens per second on one H200, median of 3 runs (2 for 4k prompts and longer), dense in bf16 with the FlashInfer kernel, all
+with `--qsa-indexer-dtype fp8_e4m3`:
+
+| requests x prompt tokens | 1 x 128 | 32 x 128 | 128 x 128 | 256 x 128 | 512 x 128 | 128 x 4k | 32 x 16k | 16 x 64k | state per request |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| dense, bf16 | 185 | 2755 | 7099 | 10296 | 14823 | 6936 | 2779 | 1708 | 30 MiB |
+| ours, bf16 |  | 2877 | 7825 | 11933 |  | 7678 | 2907 |  | 11.3 MiB |
+| ours, int8 | 196 | 2864 | 7874 | 12025 | 18619 | 7715 | 2915 | 1757 | 6.2 MiB |
+| *ours, int8, against dense* | 1.06x | 1.04x | 1.11x | 1.17x | 1.26x | 1.11x | 1.05x | 1.03x | |
+
+Each server was started once, dense at 32 to 256 requests twice (within 1%). **Reading the prompts is slower with ours:** 1.28 s
+instead of 0.87 s for 256 short ones, 14.9 s instead of 12.9 s for 32 of 16k tokens, but level for 16 of 64k. Dense uses
+SGLang's recorded graphs and FlashInfer's kernel for prompts, which the plug-in switches off; which of the two matters more
+is not measured.
+
+Milliseconds per decode step (kernels on two GPU streams overlap, so the parts add up to more than the step):
+
+| | states | experts | attention, with choosing tokens | step |
+|---|---:|---:|---:|---:|
+| 32 requests, prompts of 128 tokens: dense | 0.54 | 8.0 | 0.38 | 12.1 |
+| 32 requests, prompts of 16k tokens: dense | 0.54 | 7.6 | 0.76 | 12.0 |
+| 32 requests, prompts of 16k tokens: ours, int8 | 0.17 | 7.5 | 0.75 | 11.5 |
+| 256 requests, prompts of 128 tokens: dense | 4.38 | 14.0 | 0.96 | 24.7 |
+| 256 requests, prompts of 128 tokens: ours, bf16 | 0.95 | 13.9 | 0.96 | 21.3 |
+| 256 requests, prompts of 128 tokens: ours, int8 | 0.69 | 13.9 | 0.97 | 21.0 |
+| 512 requests, prompts of 128 tokens: dense | 8.56 | 15.7 | 1.66 | 34.7 |
+| 512 requests, prompts of 128 tokens: ours, int8 | 1.27 | 15.6 | 1.66 | 27.5 |
+
+Every dense run of Qwen4 here has bf16 states; float32 was not run. GSM8K, 1000 problems, paired by problem: dense 96.8%, int8 96.6% (-0.2 ± 0.8), bf16 96.7% (-0.1 ± 0.9). GSM8K is too
+easy to show the losses we found with long answers on Qwen3.5. **On HMMT 2026**, two runs each, int8 solves 109 and 110 of 132, dense 111 and 105:
++1.1 ± 6.8 points ([table](#the-default-setup-on-hmmt)). LiveCodeBench was not run.
+
+Against the PyTorch reference (12 prompts, 96 tokens each): share of the server's tokens that it would also pick, and mean
+difference of their log-probabilities:
+
+| server | reference in the same format | dense reference |
+|---|---:|---:|
+| dense | | 97.9%, 0.031 |
+| every state stored dense (`adaptive-u64-rebasis-bf16-w8`) | 97.9%, 0.033 | 97.8%, 0.031 |
+| bf16, average 16 | 97.6%, 0.040 | 98.0%, 0.039 |
+| int8, average 16 (reference in bf16) | 97.7%, 0.038 | 97.7%, 0.038 |
+| bf16, every state at rank 4 | **97.4%, 0.041** | 96.0%, 0.072 |
+
+At average 16 the compression changes less than the noise between server and reference, so only the last row shows that the
+plug-in computes what it should. On Qwen3.5-4B the noise is at most 0.008; why it is larger here we do not know. (SGLang keeps
+Qwen4's keys and values in bf16 on the H200, not in 4 bits, as an earlier version of this text said.)
+
+The ranks come from `scripts/calibrate_ranks.py` as on the other models (10 seconds per text). Qwen4's states are a little harder to
+compress: 2.2% of their energy lies outside 16 directions, 0.9 to 1.3% on Qwen3.5. Two of the 24 texts cause most of the estimated
+error, so more texts could give better ranks.
+
+    export MODEL=/path/to/Qwen4-35B-A3B MEM_FRACTION=0.85 LOWRANK_QWEN_CUDA=decode,fold SGLANG_ARGS="--qsa-indexer-dtype fp8_e4m3"
+    sbatch -p background --time=00:10:00 slurm/python.sbatch scripts/calibrate_ranks.py --model $MODEL --part 0/1  # then --merge
+    GSM8K=1000 sbatch -p background --time=00:15:00 slurm/throughput.sbatch adaptive-u16-rebasis-int8-w8-r16
+
+`$MODEL` is a folder with the weights and `tokenizer-compat/`; nothing in it is run as code. Images are switched off, and guessing
+ahead (MTP) is not supported.
+
 ### Limits
 
 - `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is much better. That uneven
-  ranks lose nothing on HMMT holds to about 2 points at average 16 and 4 points at average 12: 63 problems and 3
-  runs per model cannot show less.
-- Uneven ranks are calibrated per model, on the 4B and the 9B so far, and only built for `rebasis`.
+  ranks lose nothing on HMMT holds to about 2 points at average 16 and 4 points at average 12 when states are cut
+  at every token: 63 problems and 3 runs per model cannot show less. For the default, cut every 8 tokens, it holds to about 3
+  points on the 9B and 4 on the 4B, where about 4 points more answers also stay unfinished.
+- The 27B was tested on HMMT only once per setup, and Kimi Linear only on short math.
+- Uneven ranks are calibrated per model, on the 4B, 9B, 27B and Qwen4-35B-A3B so far, and only built for `rebasis`.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
   the price of the extra prompt work.
@@ -882,8 +1320,15 @@ uneven ranks answered each problem twice, the others once; "/" separates the two
   many prompts run together, fewer layers are held at once, to keep this under 768 MiB for up
   to 384 prompts (`PromptStates`).
 - Not supported: SGLang's prefix cache for recurrent states (the server runs with
-  `--disable-radix-cache`) and speculative decoding. The fused kernels need a power-of-two
+  `--disable-radix-cache`). The fused kernels need a power-of-two
   rank. The `svd` rule cannot be recorded into a CUDA graph.
+- Guessing ahead (speculative decoding, several tokens per step) works with the model's extra head (MTP). With int8
+  states, a buffer of 8 rows and short prompts it is 1.1x (32 requests) to 1.2x (128 and more) as fast as dense with MTP. **It is off by
+  default and experimental.** It does not cost accuracy by itself, but ours needs a buffer of 12 rows with it, which is slower and was
+  run on HMMT with the 4B only. See its own page: [spec-dec.md](spec-dec.md).
+- **Copying text word for word is a weak spot in chats.** Where a chat repeats earlier text (a chorus, for instance) and dense is over 90%
+  sure of the next token, average 16 with rank 16 prefers another one 11 (4B) to 18 (9B) times in 1,000. This rests on 16 chats, and two or
+  three of them hold most of the cases. HMMT and LiveCodeBench do not show it, and there is no benchmark for it yet.
 - Tested on math problems and code lookups: up to 14,000 tokens of context, and up to 81,920 on HMMT.
   Programming was tested on the 9B only. Long documents and other languages are untested.
 - The compressed model is close to dense but not the same: see the KL divergence above, and
@@ -946,7 +1391,8 @@ answers cut off by the token limit).
 - **In bf16, rank 16 is 3 to 10% faster than LeapQuant and rank 8 is 8 to 20% faster**, with 3 to 7
   times less state. In float32 rank 16 ties with it. LeapQuant has the more cautious format: it
   keeps every direction.
-- **Dense bf16 is the baseline to beat.** It is one server flag and already gives 1.13x to 1.22x.
+- **Dense bf16 is the baseline to beat in speed.** It is one server flag and already gives 1.13x to 1.22x. But it loses 15 points on
+  [HMMT](#the-default-setup-on-hmmt), which the tests here are too short to show.
   Next to it, rank 16 bf16 gives 1.26x / 1.18x / 1.11x on 4B / 27B / 35B-A3B and rank 8 bf16 1.37x /
   1.27x / 1.16x.
 - **Larger models gain less**, although their states are larger: the rest of the model grows
@@ -1088,12 +1534,17 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/serve.py` | starts SGLang with per-request states |
 | `src/lowrank_qwen/calibrate.py`, `calibration/` | measures the costs that uneven ranks are chosen by, for any dense Qwen3.5-type model; its math texts |
 | `src/lowrank_qwen/uneven.py`, `ranks/` | uneven ranks: choosing them from the calibrated costs, and where each state goes in the pool; the costs of the 4B and the 9B |
-| `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode), `kernels.py` (fused Triton kernels) and `delayed.py` (the same with a buffer) |
+| `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode), `kernels.py` (fused Triton kernels), `delayed.py` (the same with a buffer), `guessing.py` (several tokens per step) and `cuda/` (the kernels of both in plain CUDA) |
 | `src/lowrank_qwen/sglang_states.py` | what all per-request plug-ins share: the hooks into SGLang and the `StateStore` interface of a state format |
+| `src/lowrank_qwen/kda.py`, `sglang_kda/` | per-request factors for the KDA states of Kimi Linear: reference in PyTorch, store, SGLang plug-in |
 | `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |
 | `src/lowrank_qwen/spectra.py`, `formats.py` | recorded singular values, the ranks that follow; size and memory traffic of every format |
 | `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |
-| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `buffer_speed`, `kernel_profile` and `ncu_report` (Nsight Compute), `server_profile`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (`lowrank_qwen.calibrate` in parts), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
+| `scripts/` | `calibrate`, `make_basis`, `bench`, `chat`, `throughput`, `step_speed`, `format_speed`, `roofline`, `delay_speed`, `buffer_speed`, `kernel_race` with `race_kernels` and `fetch_kernels.sh` (published kernels, one by one), `kernel_profile` and `ncu_report` (Nsight Compute), `server_profile`, `record_spectra`, `check_against_reference`, `fidelity`, `calibrate_ranks` (costs for uneven ranks), `sampling_check` (were saved answers drawn as they should be), `direction_drift` and `direction_drift_heads` (100,000-token study), reports, `experiments.sh` |
+| `docs/published_kernels.md` | links, licences and speeds of the published kernels |
+| `docs/hmmt-analysis.md` | why the score on HMMT dropped, and the weighted cut |
+| `docs/spec-dec.md` | guessing ahead (MTP) on low-rank states |
+| `docs/kimi-linear.md` | low-rank states for Kimi Linear: how, checks, speed |
 | `slurm/` | batch scripts; `env.sh` starts the server and verifies the low-rank state is active |
 
 `artifacts/` (statistics and bases, 1.3 GB) and `results/` (raw model outputs) are not tracked.

@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 
 import pytest
 import torch
@@ -76,6 +77,36 @@ def test_costs_of_another_model_are_refused(tmp_path):
         uneven.load_columns(tmp_path / "costs.pt", 8, layers=3, heads=8)
 
 
+def test_merging_leaves_the_shipped_ranks_alone(tmp_path, monkeypatch, capsys):
+    monkeypatch.syspath_prepend("scripts")
+    from calibrate_ranks import merge
+
+    shipped = (uneven.SHIPPED / "Qwen3.5-4B.pt").read_bytes()
+    monkeypatch.chdir(tmp_path)
+    path = uneven.calibrated_file("Qwen/Qwen3.5-4B")
+    path.with_suffix("").mkdir(parents=True)
+    text = {k: decaying_costs(4) for k in ("energy", "readout", "output")} | {"size": torch.ones(4), "count": 2}
+    torch.save(text, path.with_suffix("") / "text-00.pt")
+    merge(path)
+    assert uneven.cost_file("Qwen/Qwen3.5-4B") == path and "Delete it to go back" in capsys.readouterr().out
+    assert (uneven.SHIPPED / "Qwen3.5-4B.pt").read_bytes() == shipped
+
+
+@pytest.mark.parametrize(
+    "model, average, sizes",
+    [
+        ("Qwen3.5-4B", 16, {4: 238, 8: 177, 16: 264, 64: 89}),
+        ("Qwen3.5-4B", 20, {4: 204, 8: 138, 16: 288, 64: 138}),
+        ("Qwen3.5-9B", 16, {4: 244, 8: 156, 16: 281, 64: 87}),
+        ("Qwen3.5-9B", 20, {4: 202, 8: 135, 16: 294, 64: 137}),
+    ],
+)
+def test_ranks_of_the_served_formats(model, average, sizes):
+    """The benchmarks in docs/results.md were run with these. Other ranks need new benchmarks."""
+    columns = uneven.load_columns(uneven.SHIPPED / f"{model}.pt", average, layers=24, heads=32, period=8, rank_16=True)
+    assert {size: int((columns == size).sum()) for size in columns.unique().tolist()} == sizes
+
+
 @pytest.mark.parametrize("model", ["Qwen/Qwen3.5-4B", "/models/Qwen3.5-9B/"])
 @pytest.mark.parametrize("period", [1, 8])
 def test_shipped_costs(model, period, tmp_path, monkeypatch):
@@ -88,6 +119,7 @@ def test_shipped_costs(model, period, tmp_path, monkeypatch):
     assert uneven.cost_file("Qwen/Qwen3.5-4B").resolve() == own
     with pytest.raises(FileNotFoundError, match="lowrank_qwen.calibrate"):
         uneven.cost_file("Qwen/Qwen3.5-27B")
+    assert uneven.calibrated_file("Qwen/Qwen3.5-27B").resolve() == own.with_name("Qwen3.5-27B.pt")
 
 
 def test_costs_of_a_text(tiny_model):
@@ -116,6 +148,23 @@ def test_configuration_names():
     assert AdaptiveState.parse("adaptive-u12-rebasis").columns == 12  # an average need not be a power of two
     with pytest.raises(ValueError, match="only built for"):
         AdaptiveState.parse("adaptive-u16-rotate")
+
+
+def test_rank_16_every_8_tokens_has_to_be_asked_for(tmp_path):
+    plain, larger = (AdaptiveState.parse(f"adaptive-u12-rebasis-int8-w8{end}") for end in ("", "-r16"))
+    assert not plain.rank_16 and larger == dataclasses.replace(plain, rank_16=True)
+    assert plain.name == "adaptive-u12-rebasis-int8-w8" and larger.name == "adaptive-u12-rebasis-int8-w8-r16"
+    assert plain.state_bytes(24, 32, 128, 128) == larger.state_bytes(24, 32, 128, 128)
+    torch.save({"costs": {"output": decaying_costs(96)}}, tmp_path / "costs.pt")
+
+    def sizes(config):
+        columns = uneven.load_columns(tmp_path / "costs.pt", config.rank, 3, 32, config.period, config.rank_16)
+        return set(columns.flatten().tolist())
+
+    assert sizes(plain) == {4, 8, uneven.DENSE} and sizes(larger) == {4, 8, 16, uneven.DENSE}
+    for name in ("adaptive-u12-rebasis-bf16-r16", "adaptive-u12-rebasis-bf16-w16-r16", "adaptive-r16-rebasis-w8-r16"):
+        with pytest.raises(ValueError, match="-r16 is for uneven ranks"):
+            AdaptiveState.parse(name)
 
 
 def test_dense_step_is_the_model_rule():

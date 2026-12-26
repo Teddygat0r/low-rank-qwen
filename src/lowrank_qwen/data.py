@@ -140,6 +140,9 @@ class Benchmark:
         return extracted, extracted is not None and self.same(extracted, answer)
 
 
+END_OF_REASONING = "</think>"
+
+
 def visible_reply(response: str, thinking: bool) -> str:
     """The part of a raw completion after the reasoning block.
 
@@ -148,7 +151,7 @@ def visible_reply(response: str, thinking: bool) -> str:
     """
     if not thinking:
         return response
-    _, closed, reply = response.rpartition("</think>")
+    _, closed, reply = response.rpartition(END_OF_REASONING)
     return reply if closed else ""
 
 

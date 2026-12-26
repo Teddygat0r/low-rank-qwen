@@ -57,6 +57,10 @@ class AdaptiveState:
     ranks that take the memory of rank 16 everywhere (`uneven.py`); `rank` is then their average.
     `adaptive-u12-rebasis-bf16-w8` cuts the states back every 8 tokens only and keeps the tokens in
     between in a buffer. `adaptive-u12-fastrebase-bf16-w8` does so with the update of FastRebase.
+    `adaptive-u16-rebasis-int8-w8` keeps states and buffer in int8, with a scale per 32 numbers, except for
+    the strongest direction of each state (`sglang_adaptive/delayed.py`).
+    `adaptive-u12-rebasis-int8-w8-r16` may also give a state rank 16, which without `-r16` only other periods do.
+    `-w12` is meant for guessing (`sglang_adaptive/guessing.py`): three checks of 4 tokens, about 9 of them right.
     """
 
     rank: int
@@ -64,6 +68,7 @@ class AdaptiveState:
     dtype: torch.dtype = torch.float32
     uneven: bool = False
     period: int = 1
+    rank_16: bool = False
 
     def __post_init__(self):
         if self.rule not in [*RULES, "fastrebase"]:
@@ -74,23 +79,30 @@ class AdaptiveState:
             raise ValueError("nothing repairs the basis of the svd rule, which bfloat16 rounding would wear out")
         if self.uneven and self.rule not in ("rebasis", "fastrebase"):
             raise ValueError("uneven ranks are only built for the rebasis and fastrebase rules")
-        if self.period not in (1, 4, 8, 16) or (self.period > 1 and self.rule not in ("rebasis", "fastrebase")):
-            raise ValueError("states can be cut back every 4, 8 or 16 tokens, by the rebasis or fastrebase rule")
+        if self.period not in (1, 4, 8, 12, 16) or (self.period > 1 and self.rule not in ("rebasis", "fastrebase")):
+            raise ValueError("states can be cut back every 4, 8, 12 or 16 tokens, by the rebasis or fastrebase rule")
+        if self.dtype == torch.int8 and not (self.uneven and self.rule == "rebasis" and self.period in (4, 8, 12)):
+            raise ValueError("int8 is only built for uneven ranks and the rebasis rule, cut back every 4 to 12 tokens")
+        if self.rank_16 and not (self.uneven and self.period in (4, 8, 12)):
+            raise ValueError("-r16 is for uneven ranks cut back every 4 to 12 tokens; the others have rank 16 anyway")
 
     @classmethod
     def parse(cls, name: str) -> AdaptiveState | None:
         """The configuration called `name`, or None if `name` is not an adaptive configuration."""
-        match = re.fullmatch(r"adaptive-([ru])(\d+)-(\w+)(-bf16)?(?:-w(\d+))?", name)
+        match = re.fullmatch(r"adaptive-([ru])(\d+)-(\w+)(?:-(bf16|int8))?(?:-w(\d+))?(-r16)?", name)
         if not match:
             return None
-        dtype = torch.bfloat16 if match[4] else torch.float32
-        return cls(int(match[2]), match[3], dtype, uneven=match[1] == "u", period=int(match[5] or 1))
+        dtype = {"bf16": torch.bfloat16, "int8": torch.int8, None: torch.float32}[match[4]]
+        period, rank_16 = int(match[5] or 1), match[6] is not None
+        return cls(int(match[2]), match[3], dtype, uneven=match[1] == "u", period=period, rank_16=rank_16)
 
     @property
     def name(self) -> str:
         kind = "u" if self.uneven else "r"
-        name = f"adaptive-{kind}{self.rank}-{self.rule}" + ("-bf16" if self.dtype == torch.bfloat16 else "")
-        return name + (f"-w{self.period}" if self.period > 1 else "")
+        name = f"adaptive-{kind}{self.rank}-{self.rule}" + {torch.bfloat16: "-bf16", torch.int8: "-int8"}.get(
+            self.dtype, ""
+        )
+        return name + (f"-w{self.period}" if self.period > 1 else "") + ("-r16" if self.rank_16 else "")
 
     @property
     def columns(self) -> int:
@@ -99,10 +111,10 @@ class AdaptiveState:
         Ranks 15 and 7 are those of the ReBasis paper. It stores the column that the new direction
         goes into along with the state, so its rank 15 takes the memory of our rank 16. We leave
         the last column empty for them. With uneven ranks this is the average over all states. A
-        buffered token takes as much as a column.
+        buffered token takes as much as a column. In int8 there is one more, for the strongest direction.
         """
         columns = self.rank if self.uneven else 1 << (self.rank - 1).bit_length()
-        return columns + (self.period if self.period > 1 else 0)
+        return columns + (self.period if self.period > 1 else 0) + (self.dtype == torch.int8)
 
     @property
     def repairs_in_turn(self) -> bool:
@@ -115,7 +127,8 @@ class AdaptiveState:
 
     def state_bytes(self, layers: int, heads: int, value_dim: int, key_dim: int) -> int:
         """Bytes of recurrent state per request: both factors of every head."""
-        return layers * heads * (value_dim + key_dim) * self.columns * self.dtype.itemsize
+        scales = 2 * (value_dim + key_dim) // 32 if self.dtype == torch.int8 else 0
+        return layers * heads * ((value_dim + key_dim) * self.dtype.itemsize + scales) * self.columns
 
 
 def empty(batch_shape: tuple[int, ...], value_dim: int, key_dim: int, rank: int, device=None):
