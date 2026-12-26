@@ -72,6 +72,21 @@ def test_buffered_state_at_full_rank_is_the_dense_one(dtype, period, tolerance):
     assert relative_error(state.expand().double(), expected_state) < tolerance
 
 
+def test_run_has_the_right_derivative():
+    """With channels that forget everything at once in between, which must not turn the gradient into NaN."""
+    inputs = random_tokens(64, 2)
+    inputs[3][..., :4] = -20  # just above the bound; real ones go down to -470
+    inputs[3] = kda.bounded(inputs[3], 16)
+    pull = torch.randn(2, 64, VALUE, generator=torch.Generator().manual_seed(0)).double()
+    gradients = []
+    for compute in (lambda *x: kda.run(*x)[0], lambda *x: one_by_one(x, torch.zeros(2, VALUE, KEY).double())[0]):
+        leaves = [x.clone().requires_grad_() for x in inputs]
+        (compute(*leaves) * pull).sum().backward()
+        gradients.append([x.grad for x in leaves])
+    for ours, expected in zip(*gradients, strict=True):
+        assert relative_error(ours, expected) < 1e-9
+
+
 def test_the_bound_does_not_matter():
     """What a bounded gate fails to forget is smaller than what bfloat16 can resolve."""
     inputs = random_tokens(200, 4)

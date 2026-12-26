@@ -30,8 +30,8 @@ from collections.abc import Callable
 
 import torch
 
-LARGEST_LOG = {torch.float32: 80.0, torch.float64: 700.0}
-"""`exp` of plus or minus this is an ordinary number (bfloat16 has the range of float32)."""
+LARGEST_LOG = {torch.float32: 80.0, torch.float64: 350.0}
+"""`exp` of plus or minus this is an ordinary number (bfloat16 has the range of float32). In float64 its square is one, too, for `run`."""
 
 
 def bounded(log_decay: torch.Tensor, tokens: int) -> torch.Tensor:
@@ -99,7 +99,7 @@ def fold(state: Buffered, rank: int) -> Buffered:
     return Buffered.of(left, (basis @ directions.mT)[..., :rank])
 
 
-def run(query, key, value, log_decay, beta, state=None, chunk: int = 32, after_chunk: Callable | None = None):
+def run(query, key, value, log_decay, beta, state=None, chunk: int = 16, after_chunk: Callable | None = None):
     """A whole text on dense states: the outputs `[..., tokens, value_dim]` and the last states.
 
     `query`, `key`, `log_decay` `[..., tokens, key_dim]`, `value` `[..., tokens, value_dim]`, `beta` `[..., tokens]`.
@@ -114,8 +114,10 @@ def run(query, key, value, log_decay, beta, state=None, chunk: int = 32, after_c
     outputs, state, tokens = [], state.double(), query.shape[-2]
     for start in range(0, tokens, chunk):
         now = slice(start, min(start + chunk, tokens))
-        decay = bounded(log_decay[..., now, :], chunk).cumsum(-2).exp()
-        k, stored_key = key[..., now, :] * decay, key[..., now, :] / decay
+        total = bounded(log_decay[..., now, :], chunk).cumsum(-2)
+        # Not `key / decay`: the derivative of that divides by the square of `decay`.
+        decay, stored_key = total.exp(), key[..., now, :] * (-total).exp()
+        k = key[..., now, :] * decay
         q, b = query[..., now, :] * decay, beta[..., now, None]
         # (1 + beta * overlap) write = beta (value - old state * key)
         overlap = b * (k @ stored_key.mT).tril(-1)
