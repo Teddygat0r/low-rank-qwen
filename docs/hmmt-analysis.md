@@ -8,13 +8,14 @@ columns. All states average 16 columns, unless it says otherwise.
 The setups that cut every 8 tokens ran on SGLang 1.0.1, for which we got dense runs only later: 84 and 84, 93 and 91. Against those, the
 setups without size 16 lose 5.7 ± 3.3 points on the 4B and 2.5 ± 3.4 on the 9B, 4.1 on average; the ones with size 16 are at -1.9 ± 3.7 and
 +1.1 ± 3.6, -0.4 on average. So the loss without size 16 stands, but on the 9B it is about half of what this text says. The gaps below still
-use the older runs. The drift does not depend on them. [results.md](results.md#the-default-setup-on-hmmt) has the new numbers, also for
+use the older runs. The drift does not depend on them. All these dense runs have float32 states. [results.md](results.md#the-default-setup-on-hmmt) has the new numbers, also for
 HMMT 2025, average 20 and the 27B.
 
 ## Short answer
 
-- **The low-rank cut is the cause.** With full-size states, the same kernels change almost nothing. Rounding to bf16 and
-  waiting 8 tokens between cuts are not the problem.
+- **The low-rank cut is the cause.** With full-size states, the same kernels change almost nothing. Rounding our states to
+  bf16 and waiting 8 tokens between cuts are not the problem. (SGLang's *uncompressed* bf16 states are another matter: they lose about 15
+  points on both models, [results.md](results.md#the-default-setup-on-hmmt). This page does not study them.)
 - **What it does:** a small, steady noise on every token, not rare accidents. It hardly touches sure tokens (numbers,
   copies). It moves the choice where several next words are plausible: fewer "Wait", more "So".
 - **How that costs points:** the model makes the mistakes that dense also makes, more often, and finds the right answer
@@ -264,7 +265,7 @@ noise explains. Use drift to choose what to run, not instead of running it.
 
 ## Ruled out
 
-- Rounding to bf16 (KL 0.0003). int8 adds 0.002 to 0.003.
+- Rounding to bf16 in our kernels (KL 0.0003). int8 adds 0.002 to 0.003.
 - Cutting every 8 tokens instead of every token: that helps.
 - Errors that build up over the text.
 - On HMMT: failed copies, failed arithmetic, a few broken tokens, or a new kind of mistake. Not ruled out for chats.

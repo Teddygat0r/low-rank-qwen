@@ -5,18 +5,43 @@ agrees with. Qwen3.5 ships a small extra head for guessing (MTP). With 3 guesses
 keeps about 3.5 of them. This page says how our low-rank states work with it: first what runs in the server and how fast
 it is, then the design behind it.
 
-**Off by default, and experimental.** On HMMT, where answers run to 81,920 tokens, more answers of the 4B stay unfinished with guessing,
-most of all those of the *dense* model ([numbers](#hmmt-and-livecodebench)). We are looking for the cause. To try it anyway:
+**Off by default, and experimental**: with the setup below, HMMT was run on the 4B only. To turn it on:
 
     uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000 --speculative-algorithm NEXTN \
-        --speculative-eagle-topk 1 --speculative-num-steps 3 --speculative-num-draft-tokens 4
+        --speculative-eagle-topk 1 --speculative-num-steps 3 --speculative-num-draft-tokens 4 \
+        --max-running-requests 256 --mem-fraction-static 0.65
 
-**Short answer.** It runs with int8 states, average rank 16 and kernels in plain CUDA, which our scripts call
-`adaptive-u16-rebasis-int8-w8-r16-mtp3` with `LOWRANK_QWEN_CUDA=decode,fold`. The head guesses as well as with dense
-states, and GSM8K shows no loss. Against dense bf16 with MTP in its fastest setting it is 1.10x as fast at 32 requests
-with short prompts, 1.20x to 1.23x from 128 on, 1.09x to 1.14x with 4k prompts and 1.04x with 16k prompts. At one
-request it is level and at 8 it is 1.03x, since the states are a small part of the work there. Against ours without
-guessing it is 2x to 2.5x as fast up to 32 requests, 1.3x at 128 with short prompts, and no faster at 512.
+The last line is for many chats at once. Without it SGLang runs at most 48 at a time with guessing and lets the others wait. With 1,000
+GSM8K problems waiting that gave only 3,194 and 5,428 tokens per second (job 25847), against 10,499 with it (job 25850).
+
+**Short answer.**
+
+- **Guessing does not hurt accuracy by itself.** With float32 states the dense 4B solves as many HMMT problems with it as without.
+- **Our states need a buffer of 12 rows with it**, not 8 ([why](#8-or-12-rows)). `serve` picks that format,
+  `adaptive-u16-rebasis-int8-w12-r16`, by itself when guessing is on, unless you give a `--state`. It takes 5.8 MiB per request.
+- **Speed with 12 rows**, against ours without guessing: about 2x as fast up to 32 requests, 1.15x at 128, and 7% slower at 256 (short
+  prompts). It is level with dense bf16 with MTP up to 32 requests and about 5% faster from 128 on. Dense bf16 loses points on HMMT, though.
+  Against dense float32 with MTP it is 1.3x at 32 and about 1.6x from 128 on. (The other setups ran in earlier jobs with other server
+  limits, so take a few percent either way as a tie.)
+- **8 rows are faster, by 10% to 17% from 32 requests on**, but more HMMT answers stay unfinished. The tables under "Speed" are for 8 rows,
+  `adaptive-u16-rebasis-int8-w8-r16-mtp3` in our scripts.
+
+## 8 or 12 rows
+
+New tokens wait in a buffer until they are written back into the compressed state. One check needs room for 4 tokens but keeps only about 3
+of them on HMMT. A buffer of 8 rows therefore has to be written back after every second check, which is about every 6 tokens. Every write-back
+cuts the state and loses a little, so 6 tokens instead of 8 mean more loss. With 12 rows it happens after every third check, about every 9
+tokens. The result on the 4B, in points on HMMT 2026, 12 rows against 8, four runs each: +2.5 ± 3.4 solved and **-5.5 ± 4.0 unfinished**.
+
+Tokens per second, started with `lowrank_qwen.serve` and the flags above, AIME problems of 128 tokens as prompts, median of three:
+
+| requests | 1 | 8 | 32 | 128 | 256 | job |
+|---|---:|---:|---:|---:|---:|---|
+| **12 rows (default)** | 743 | 5292 | 16010 | 27805 | 29721 | 25848 |
+| 12 rows, a second server | 738 | 5218 | 16057 | 27861 | 29738 | 25850 |
+| 8 rows | 734 | 5416 | 17597 | 32050 | 34697 | 25849 |
+
+12 rows are slower because their write-back has no CUDA kernel yet and runs on Triton. Reading the state does use CUDA.
 
 ## In the server
 
@@ -26,7 +51,7 @@ kernels.
 
 ### Speed
 
-Tokens per second, AIME problems as prompts, at least 900 tokens per request timed, median of two runs. Dense is bf16
+This section is about 8 rows; for 12 see [above](#8-or-12-rows). Tokens per second, AIME problems as prompts, at least 900 tokens per request timed, median of two runs. Dense is bf16
 with MTP and `--enable-linear-replayssm-spec`, SGLang's own buffer. Attention runs on FlashAttention-3, SGLang's choice
 on this GPU:
 
@@ -132,8 +157,8 @@ Milliseconds per check, 128-token prompts, recorded over 32 checks (ours: job 25
 
 Dense is from the first version's jobs (25340 to 25347).
 
-**GSM8K, 1000 problems, two runs each:** 924 and 929 solved with guessing, 926 and 924 without. Paired by problem,
-guessing changes the result by +0.2 ± 0.7 points.
+**GSM8K, 1000 problems, two runs each, 8 rows:** 924 and 929 solved with guessing, 926 and 924 without. Paired by problem,
+guessing changes the result by +0.2 ± 0.7 points. Through `serve`, 12 rows solve 924, 929 and 923 (jobs 25847, 25850) and 8 rows 923 (25849).
 
 #### HMMT and LiveCodeBench
 
@@ -141,18 +166,22 @@ HMMT 2026, 132 answers per run of up to 81,920 tokens. The commas separate runs:
 
 | | 4B: solved | unfinished | 9B: solved | unfinished |
 |---|---:|---:|---:|---:|
-| dense fp32, no guessing | 84, 84 | 18, 28 | 93, 91 | 20, 20 |
-| **dense bf16, guessing** | **75, 69** | **50, 50** | not run | |
-| ours, no guessing | 84, 78 | 27, 27 | 94, 92 | 17, 21 |
-| ours, guessing | 80, 83, 85, 74 | 29, 39, 30, 41 | 96, 93 | 18, 20 |
+| dense fp32 | 84, 84 | 18, 28 | 93, 91 | 20, 20 |
+| dense fp32, guessing | 85, 84 | 18, 24 | not run | |
+| dense bf16 | 65, 64 | 65, 62 | 73, 72 | 55, 56 |
+| dense bf16, guessing | 75, 69 | 50, 50 | not run | |
+| ours | 84, 78 | 27, 27 | 94, 92 | 17, 21 |
+| ours, guessing, 8 rows | 80, 83, 85, 74 | 29, 39, 30, 41 | 96, 93 | 18, 20 |
+| **ours, guessing, 12 rows** (default) | 83, 86, 85, 81 | 26, 26, 28, 30 | not run | |
 
-- **On the 4B, answers stay unfinished more often with guessing**: +20.5 ± 8.1 points for dense and +8.9 ± 5.1 for ours, both against dense
-  without guessing. Dense also solves 9.1 ± 6.0 points less; for ours the difference is -2.7 ± 3.5.
-- **So our states are not the only cause.** Guessing itself should not change what the model answers. Why it does is under investigation. The
-  dense runs with guessing also have bf16 states instead of fp32, so they differ in two things.
-- The 9B with our states shows nothing of the kind.
+- **Guessing alone changes nothing we can measure**: dense fp32 solves +0.4 ± 3.8 points with it, and -1.5 ± 4.3 stay unfinished.
+- **Dense bf16 loses with and without guessing**, and less with it: 9.3 ± 5.6 points against fp32 instead of 15. An earlier version of this page
+  had only the bf16 runs with guessing and took their loss for an effect of guessing.
+- **Ours with 12 rows** solves as many as dense fp32 (-0.4 ± 3.1 points against its four runs), and 4.2 ± 3.8 points more stay unfinished. That is
+  no more than ours without guessing ([results.md](results.md#the-default-setup-on-hmmt)).
+- The 9B shows no loss with 8 rows. The [token test](results.md#are-the-tokens-drawn-as-they-should-be) agrees with all this on the 4B.
 
-LiveCodeBench, 9B, ours: 86 and 81 of 131 with guessing, 88 and 83 without.
+LiveCodeBench, 9B, ours with 8 rows: 86 and 81 of 131 with guessing, 88 and 83 without.
 
 **Guessing changes our answers no more than running the server a second time does.** Greedy answers go apart at some
 point, since the rounding draws other random numbers and one other token changes the rest:
@@ -226,7 +255,8 @@ write-backs stops the server with an error. No run hit it.
 
 ### What is missing
 
-- The reason for the unfinished answers on HMMT, and dense runs with guessing on the 9B.
+- HMMT with 12 rows on the 9B, and dense runs with guessing there.
+- A write-back in CUDA for 12 rows.
 - The 27B in the server. Its kernels are tested, with 48 heads.
 - bf16 with the CUDA kernels in the server. They are tested, and timed on their own.
 - Other numbers of guesses. The CUDA kernel can check 1 or 3.
@@ -245,8 +275,8 @@ without. Jobs 25340 to 25366.
 - One new kernel reads each state once for all 4 tokens and appends 4 rows to the buffer.
 - Each request gets its own fill level (`position` here, `filled` in the code). Accepting `n` tokens moves it on by `n`.
   That is the whole undo.
-- All buffers are written back together after every second check. Two checks add at most 8 rows, so the present buffer
-  of 8 rows is always enough.
+- All buffers are written back together after every second check. Two checks add at most 8 rows, so a buffer
+  of 8 rows is always enough. (The default is now 12 rows and every third check, [see above](#8-or-12-rows).)
 - Always use 3 guesses to begin with. Fewer hardly pay up to 256 requests. From about 512 requests with short prompts,
   guessing gains nothing.
 

@@ -6,14 +6,18 @@ Three quarters of Qwen3.5's layers are Gated DeltaNet layers, a kind of linear a
 memory, the *recurrent state*, instead of a growing key-value cache: 48 MiB per chat on Qwen3.5-4B and 9B, all of it
 read and written for every token. This repository stores each state as two thin matrices (a *low-rank* form) that follow
 the chat as it is decoded. The states get almost 10 times smaller. With 256 chats at once, decoding is 1.8 times as fast as
-in SGLang as shipped, and 1.4 times as fast as in SGLang with 16-bit states and its fastest kernel.
+in SGLang as shipped, and our tests on long competition problems (HMMT) find no fewer right answers.
 
-| Qwen3.5-4B on one H200 | state per chat | tokens/s, 1 chat | 32 chats | 256 chats |
-|---|---:|---:|---:|---:|
-| SGLang as shipped (32-bit states) | 48 MiB | 320 | 7,204 | 19,373 |
-| SGLang, 16-bit states, FlashInfer kernel | 24 MiB | 328 | 8,115 | 25,803 |
-| LeapQuant (8-bit states) | 20 MiB | 302 | 8,115 | 29,340 |
-| **ours, the default** | **5.0 MiB** | **330** | **9,193** | **35,713** |
+| Qwen3.5-4B on one H200 | state per chat | HMMT: right of 132, two runs | tokens/s, 1 chat | 32 chats | 256 chats |
+|---|---:|---:|---:|---:|---:|
+| SGLang as shipped (32-bit states) | 48 MiB | 84 / 84 | 320 | 7,204 | 19,373 |
+| SGLang, 16-bit states, FlashInfer kernel | 24 MiB | **63 / 67** | 328 | 8,115 | 25,803 |
+| LeapQuant (8-bit states) | 20 MiB | not measured | 302 | 8,115 | 29,340 |
+| **ours, the default** | **5.0 MiB** | 84 / 78 | **330** | **9,193** | **35,713** |
+
+**Watch out for uncompressed 16-bit states**: they are faster, and short tests such as GSM8K look fine, but on HMMT they lose about 15
+points on the 4B and on the 9B ([below](#what-was-tested)). With 32-bit states SGLang's own buffer (`--enable-linear-replayssm`) gives 1.15
+times the speed of the first row at 256 chats, and less than the first row at 32.
 
 Tokens per second of all chats together, prompts of 128 tokens, SGLang 1.0.1, median of 2 to 4 runs. **The lead shrinks with
 long prompts**, because the attention layers then take most of the time: with 16,000 prompt tokens ours is 1.06 times as fast
@@ -52,7 +56,8 @@ says `Kernels in plain CUDA: decode, fold` and `Gated DeltaNet state format acti
 | `--state` | what it does | state per chat (4B, 9B) | models | GPU |
 |---|---|---:|---|---|
 | `adaptive-u16-rebasis-int8-w8-r16` | **default**: rank 16 on average, 8-bit numbers, written back every 8 tokens | 5.0 MiB | 4B, 9B | H100, H200 |
-| `adaptive-u20-rebasis-int8-w8-r16` | the same with rank 20 on average: closer to the uncompressed model | 5.8 MiB | 4B, 9B | H100, H200 |
+| `adaptive-u20-rebasis-int8-w8-r16` | the same with rank 20 on average: not measurably better on HMMT | 5.8 MiB | 4B, 9B | H100, H200 |
+| `adaptive-u16-rebasis-int8-w12-r16` | the default if you turn on [MTP](#limits): written back about every 9 tokens | 5.8 MiB | 4B, 9B | H100, H200 |
 | `adaptive-u16-rebasis-bf16` | rank 16 on average, 16-bit numbers, written back at every token: slower (28,116 tokens/s at 256 chats) | 6 MiB | 4B, 9B | any, tested on H200 |
 | `adaptive-r16-rebasis-bf16` | rank 16 for every state, needs no measured ranks; 2.4 ± 3.5 points below uncompressed on HMMT | 6 MiB | any Qwen3.5 with Gated DeltaNet layers | any, tested on H200 |
 
@@ -70,21 +75,22 @@ uncompressed. The ranks for the 4B and the 9B come with the package.
 ## What was tested
 
 **HMMT**, competition problems with answers of up to 81,920 tokens. How many answers were right, and how many were
-unfinished at the limit. "/" separates two runs:
+unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's own kernel:
 
-| | answers | uncompressed | rank 16 on average (default) | rank 20 on average |
-|---|---:|---:|---:|---:|
-| 9B, HMMT 2026: right | 132 | 93 / 91 | 94 / 92 | 95 / 96 |
-| unfinished | | 20 / 20 | 17 / 21 | 21 / 21 |
-| 9B, HMMT 2025: right | 120 | 96 / 95 | 95 / 97 | 95 / 98 |
-| unfinished | | 11 / 15 | 16 / 18 | 17 / 16 |
-| 4B, HMMT 2026: right | 132 | 84 / 84 | 84 / 78 | not run |
-| unfinished | | 18 / 28 | 27 / 27 | |
+| | answers | uncompressed, 32-bit | uncompressed, 16-bit | rank 16 on average (default) | rank 20 on average |
+|---|---:|---:|---:|---:|---:|
+| 9B, HMMT 2026: right | 132 | 93 / 91 | 73 / 72 | 94 / 92 | 95 / 96 |
+| unfinished | | 20 / 20 | 55 / 56 | 17 / 21 | 21 / 21 |
+| 9B, HMMT 2025: right | 120 | 96 / 95 | not run | 95 / 97 | 95 / 98 |
+| unfinished | | 11 / 15 | | 16 / 18 | 17 / 16 |
+| 4B, HMMT 2026: right | 132 | 84 / 84 | 65 / 64 | 84 / 78 | 86 / 83 / 88 / 86 |
+| unfinished | | 18 / 28 | 65 / 62 | 27 / 27 | 28 / 35 / 26 / 30 |
 
-On the 9B, over both years, the default is 0.6 ± 3.7 points above uncompressed and rank 20 is 1.8 ± 3.1 above (95%
-intervals). On the 4B the default is 2.3 ± 6.1 points below. So we see no certain loss, but **these tests cannot rule out a loss of
-a few points**.
-
+- **Right answers: level with uncompressed 32-bit states.** The difference is +0.6 ± 3.7 points on the 9B (both years) and -1.2 ± 2.9
+  on the 4B (95% intervals; on the 4B over three versions of ours). **A loss of a few points cannot be ruled out.**
+- **Unfinished answers: about 4 points more on the 4B** (4.0 ± 3.4), and rank 20 does not change that. On the 9B we measure no
+  difference.
+- **Uncompressed 16-bit states lose 14.9 ± 8.8 points** over both models. We have not tested this on other models or servers.
 - **Code** (LiveCodeBench, 131 problems, 9B): the default solves 88 and 83, uncompressed 82 to 90 in four runs.
 - **Short math** (GSM8K, 1,000 problems): 919 to 933 on the 4B in eight runs, uncompressed 919 to 922 in three; 946 on the 9B,
   uncompressed 952, one run each. The differences are within chance, and this test only shows big problems.
@@ -105,9 +111,9 @@ a few points**.
 
 ## Limits
 
-- **Guessing ahead (MTP, speculative decoding) is off by default and experimental.** It doubles the speed of the 4B at up to
-  32 chats, but more HMMT answers stay unfinished with it. That also happens to the uncompressed model, so it is not our
-  states alone, and we are still looking for the cause. [docs/spec-dec.md](docs/spec-dec.md) has the numbers and the flags.
+- **Guessing ahead (MTP, speculative decoding) is off by default and experimental.** It makes the 4B about twice as fast at up to
+  32 chats, but slower at 256. With it the 4B solves as many HMMT problems as without (83 / 86 / 85 / 81 of 132). We ran HMMT with this
+  setup on the 4B only. [docs/spec-dec.md](docs/spec-dec.md) has the numbers and the flags.
 - No reuse of prompts that share a beginning (the launcher passes `--disable-radix-cache`).
 - Every chat still has an uncompressed state while its prompt is processed.
 - The 27B was tested only once per setup, and Kimi Linear only on short math. Kimi Linear does not run with
