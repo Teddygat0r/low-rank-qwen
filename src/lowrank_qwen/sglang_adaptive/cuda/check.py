@@ -5,11 +5,12 @@ import torch
 from lowrank_qwen.sglang_adaptive.cuda import decode
 from lowrank_qwen.sglang_adaptive.cuda.launch import function, launch
 
-TOKENS = (2, 4)
+TOKENS, PERIODS = (2, 4), (4, 8, 12)
 
 
 def can_read(store) -> bool:
-    return decode.can_read(store) and store.tokens in TOKENS
+    readable = store.pool.dtype == torch.bfloat16 and store.key_dim == 128
+    return readable and store.period in PERIODS and store.period - store.tokens <= 8 and store.tokens in TOKENS
 
 
 def check(store, layer, *inputs) -> list:

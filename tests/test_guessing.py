@@ -10,7 +10,7 @@ pytest.importorskip("lowrank_qwen.sglang_states")
 
 KEY_HEADS, HEADS, DIM, LAYERS, SLOTS, TOKENS, PERIOD = 16, 32, 128, 2, 40, 4, 8
 ALL_LAYERS = slice(0, LAYERS)
-CUDA = {"bf16 cuda", "bf16 cuda 27B", "int8 cuda", "int8 cuda 27B"}
+CUDA = {"bf16 cuda", "bf16 cuda 27B", "int8 cuda", "int8 cuda 27B", "bf16 cuda w12", "int8 cuda w12"}
 
 
 @pytest.fixture(params=["fp32", "bf16", *sorted(CUDA)])
@@ -25,6 +25,7 @@ def use(kind, monkeypatch):
 
     monkeypatch.setattr(cuda, "ENABLED", frozenset(["decode", "fold"] if kind in CUDA else []))
     monkeypatch.setitem(globals(), "HEADS", 48 if "27B" in kind else 32)
+    monkeypatch.setitem(globals(), "PERIOD", 12 if "w12" in kind else 8)
 
 
 def normalised(x):  # to one per value head, as the model does it
@@ -231,16 +232,16 @@ def test_guessing_is_one_token_at_a_time(kind, directions):
 
 
 def test_a_full_buffer_is_left_alone(kind):
-    """Without `before_check` the third check has no room: nothing is written, and a later write-back raises."""
+    """Without `before_check` the last check has no room: nothing is written, and a later write-back raises."""
     torch.manual_seed(0)
     text, (store, *_) = Text(None, torch.bfloat16 if kind in CUDA else torch.float32), make_stores(kind)
     store.pool.normal_()
     slots = torch.tensor([3, 5], dtype=torch.int32, device="cuda")
     store.compress(ALL_LAYERS, slots, text.prompt(2))
-    for last in ([3, 3], [0, 3]):
+    for last in [[3, 3]] * (PERIOD // TOKENS - 1) + [[0, 3]]:
         text.check(store, 0, text.tokens(0, 2 * TOKENS), slots)
         store.accept(slots, torch.tensor(last, device="cuda"))
-    assert store.filled[slots.long()].tolist() == [5, 8] and store.counts[0].item() == 0
+    assert store.filled[slots.long()].tolist() == [PERIOD - 3, PERIOD] and store.counts[0].item() == 0
     pool, totals = store.pool.clone(), store.totals.clone()
     out = text.check(store, 0, text.tokens(0, 2 * TOKENS), slots)
     assert store.counts[0].item() > 0 and (out == 0).all()
