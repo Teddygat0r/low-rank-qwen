@@ -186,7 +186,7 @@ The 9B has the same state size, and on it the original solves 93 / 91 of 132 and
 
 Over all our HMMT runs of this design, the difference from the original is -1.2 ± 2.9 points on the 4B (including runs in 16 bits, and runs where the model guesses several tokens ahead) and +0.6 ± 3.7 on the 9B. State work now takes about 0.6 ms of a 7 ms step, so most of what remains is the rest of the model.
 
-Be careful with the second row. Storing the *uncompressed* states in 16 bits takes one server flag, and on GSM8K it looks free: 92.0% against 92.2%. On HMMT it loses 14.9 ± 8.8 points across the 4B and 9B, with about three times as many unfinished answers. We suspect the repeated rounding of the whole state at every token, though we have not proved it. If you serve one of these models with 16-bit states, test it on long answers.
+Be careful with the second row. Storing the *uncompressed* states in 16 bits takes one server flag, and on GSM8K it looks free: 92.0% against 92.2%. On HMMT it loses 14.9 ± 8.8 points across the 4B and 9B, with about three times as many unfinished answers. The 27B, run once this way, loses 9.5 ± 8.1. We suspect the repeated rounding of the whole state at every token, though we have not proved it. If you serve one of these models with 16-bit states, test it on long answers.
 
 ## What did not work
 
@@ -202,8 +202,8 @@ Be careful with the second row. Storing the *uncompressed* states in 16 bits tak
 - On the 4B, about 4 points more answers hit the token limit than with the original. We see no such difference on the 9B.
 - The compressed model is worse at repeating long passages word for word. Where a chat repeats earlier text and the original is over 90% sure of the next token, ours prefers a different one 11 times in 1,000 on the 4B and 18 on the 9B.
 - The speedup shrinks with long prompts, because the attention layers take over. With 16,000-token prompts we are 1.06 times as fast as SGLang with 16-bit states.
-- Larger models gain less, since the states are a smaller part of their work. We ran HMMT on the 27B once per setup: 109 correct of 132, against 112 for the original.
-- A model needs its own measured ranks. We ship them for the 4B and 9B, and measuring a new model takes minutes on one GPU.
+- Larger models gain less, since the states are a smaller part of their work. On the 27B, two HMMT runs gave 109 / 108 correct of 132, against 112 / 111 for the original. Over the 4B, 9B, 27B and Qwen4-35B-A3B together, ours is 1.7 ± 2.9 points lower, so a small loss is possible.
+- A model needs its own measured ranks. We ship them for the 4B and 9B. For other Qwen3.5-type models without mixture-of-experts layers, `python -m lowrank_qwen.calibrate` measures them in 4 to 12 minutes on one H200, for sizes from 0.8B to 27B.
 - The kernels are written for the H100 and H200. We have only tested them on an H200.
 
 The code is at [Teddygat0r/low-rank-qwen](https://github.com/Teddygat0r/low-rank-qwen). In it, `docs/results.md` has the full set of experiments, and `docs/hmmt-analysis.md` has the longer story of the points we lost and found.
