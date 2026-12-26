@@ -80,16 +80,18 @@ def costs_of(model, tokens: torch.Tensor, every: int) -> dict[str, torch.Tensor]
 
     for i, layer in layers.items():
         layer.chunk_gated_delta_rule = recording(i)
+    # The weights need no gradient, so it has to start behind them.
+    start = model.model.embed_tokens.register_forward_hook(lambda module, args, output: output.requires_grad_())
     try:
-        embedded = model.model.embed_tokens(tokens[None]).detach().requires_grad_()
-        logits = model(inputs_embeds=embedded, use_cache=False).logits[0].float()
+        logits = model(tokens[None], use_cache=False).logits[0].float()
         log_p = logits.log_softmax(-1)
         drawn = torch.multinomial(log_p.detach().exp(), 1)
         log_p.gather(-1, drawn).sum().backward()
     finally:
+        start.remove()
         for i, layer in layers.items():
             layer.chunk_gated_delta_rule = originals[i]
-    del logits, log_p, embedded
+    del logits, log_p
 
     with torch.no_grad():
         # All layers side by side: [tokens, layers, heads, ...].
