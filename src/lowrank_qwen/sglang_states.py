@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 from collections.abc import Callable
 
 import torch
@@ -136,17 +137,38 @@ class PromptStates:
 
     MAX_GROUP_BYTES = 768 * 2**20  # all 24 layers for up to 16 prompts of Qwen3.5-4B
 
-    def __init__(self, store: StateStore, slots: torch.Tensor, state_bytes: int):
-        """`state_bytes`: size of one layer's dense state for one request."""
-        self.store, self.slots, self.layers = store, slots.long(), len(store.pool)
+    def __init__(self, store: StateStore, slots: torch.Tensor, shape: tuple[int, int, int], tokens_before: list[int] | None):
+        """`shape`: `(heads, value_dim, key_dim)` of one layer's state of one request.
+
+        `tokens_before`: how much of each prompt the server has read in earlier passes. New prompts start from zero
+        without a look at the store. None if unknown.
+        """
+        self.store, self.slots, self.shape, self.layers = store, slots.long(), shape, len(store.pool)
+        state_bytes = 4 * math.prod(shape)
         self.group_size = max(1, min(self.layers, self.MAX_GROUP_BYTES // (len(slots) * state_bytes)))
         self.group, self.dense = slice(0, 0), None
+        self.all_continue = tokens_before is None or all(tokens_before)
+        self.continuing = None  # which prompts have a state already, if some but not all do
+        if not self.all_continue and any(tokens_before):
+            assert len(tokens_before) == len(slots), (tokens_before, len(slots))
+            places = torch.tensor([i for i, tokens in enumerate(tokens_before) if tokens]).pin_memory()
+            self.continuing = places.to(slots.device, non_blocking=True)
+
+    def _before(self) -> torch.Tensor:
+        """The dense states `[layers, requests, heads, value_dim, key_dim]` of the group before this pass."""
+        if self.all_continue:
+            return self.store.expand(self.group, self.slots).contiguous()
+        layers = self.group.stop - self.group.start
+        dense = torch.zeros(layers, len(self.slots), *self.shape, device=self.slots.device)
+        if self.continuing is not None:
+            dense[:, self.continuing] = self.store.expand(self.group, self.slots[self.continuing])
+        return dense
 
     def layer(self, index: int) -> torch.Tensor:
         """The dense states `[requests, heads, value_dim, key_dim]` of a layer, to be updated in place."""
         if self.dense is None:
             self.group = slice(index, min(index + self.group_size, self.layers))
-            self.dense = self.store.expand(self.group, self.slots).contiguous()
+            self.dense = self._before()
         return self.dense[index - self.group.start]
 
     def finish_layer(self, index: int) -> None:
@@ -271,8 +293,9 @@ def install(
         kernel = self.kernel_dispatcher.extend_kernel  # also checks the guesses
         kernel.layer_index = self.req_to_token_pool.mamba_map[layer.layer_id]
         if kernel.layer_index == 0 and not forward_batch.forward_mode.is_target_verify():
-            state_bytes = layer.num_v_heads * layer.head_v_dim * layer.head_k_dim * 4
-            kernel.prompt_states = PromptStates(kernel.store, self.forward_metadata.mamba_cache_indices, state_bytes)
+            shape = layer.num_v_heads, layer.head_v_dim, layer.head_k_dim
+            slots, tokens_before = self.forward_metadata.mamba_cache_indices, forward_batch.extend_prefix_lens_cpu
+            kernel.prompt_states = PromptStates(kernel.store, slots, shape, tokens_before)
         return extend_layer(self, layer, forward_batch, *args, **kwargs)
 
     @functools.wraps(forward)

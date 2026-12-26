@@ -80,7 +80,7 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule,
 
     # --- SGLang: one batched prefill call, then batched decode steps.
     g, beta = fused_gdn_gating(A_log, a[prefill], b[prefill], dt_bias)
-    kernel.prompt_states = sglang_states.PromptStates(kernel.store, slots, HEADS * VALUE_DIM * KEY_DIM * 4)
+    kernel.prompt_states = sglang_states.PromptStates(kernel.store, slots, (HEADS, VALUE_DIM, KEY_DIM), [0, 0])
     prefill_out, _, _ = kernel.extend(
         q[None, prefill],
         k[None, prefill],
@@ -153,8 +153,9 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule,
     assert pool[untouched].abs().max() == 0
 
 
+@pytest.mark.parametrize("tokens_before", [None, [7, 7], [7, 0], [0, 7], [0, 0]])
 @pytest.mark.parametrize("group_size", [1, 2, 5])
-def test_layers_compressed_in_groups_match_layers_compressed_alone(plugin, group_size, monkeypatch):
+def test_layers_compressed_in_groups_match_layers_compressed_alone(plugin, group_size, tokens_before, monkeypatch):
     layers, heads, value_dim, key_dim = 5, 4, 32, 32
     state_bytes = heads * value_dim * key_dim * 4
     monkeypatch.setattr(sglang_states.PromptStates, "MAX_GROUP_BYTES", group_size * len(SLOTS) * state_bytes)
@@ -165,17 +166,18 @@ def test_layers_compressed_in_groups_match_layers_compressed_alone(plugin, group
     pool = old.clone()
     store = plugin.AdaptiveStore(pool, key_heads=heads, value_dim=value_dim, rule="rotate")
     slots = torch.tensor(SLOTS, device="cuda", dtype=torch.int32)
-    prompt_states = sglang_states.PromptStates(store, slots, state_bytes)
+    prompt_states = sglang_states.PromptStates(store, slots, (heads, value_dim, key_dim), tokens_before)
+    # A new prompt starts from zero, whatever its slot holds.
+    has_state = torch.tensor([True, True] if tokens_before is None else [n > 0 for n in tokens_before]).cuda()
+    before = adaptive.expand(*plugin.split(old[:, list(SLOTS)], value_dim)) * has_state[:, None, None, None]
     assert prompt_states.group_size == group_size
     for index in range(layers):
         states = prompt_states.layer(index)
-        assert relative_error(states, adaptive.expand(*plugin.split(old[index, list(SLOTS)], value_dim))) < 1e-5
+        assert (states - before[index]).norm() <= 1e-5 * before[index].norm()
         states += written[index]  # stands in for the prompt
         prompt_states.finish_layer(index)
 
-        left, right = adaptive.factor(
-            adaptive.expand(*plugin.split(old[index, list(SLOTS)], value_dim)) + written[index], rank=8
-        )
+        left, right = adaptive.factor(before[index] + written[index], rank=8)
         if index % group_size == group_size - 1 or index == layers - 1:
             stored = adaptive.expand(*plugin.split(pool[index, list(SLOTS)], value_dim))
             assert relative_error(stored, adaptive.expand(left, right)) < 1e-2

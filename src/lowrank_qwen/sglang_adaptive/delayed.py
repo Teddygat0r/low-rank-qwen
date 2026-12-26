@@ -580,6 +580,7 @@ class DelayedStore(StateStore):
         self.strongest_rows = self.buffer_rows[:, :1] - heads + torch.arange(heads, device=device)
         self.states = torch.arange(layers, device=device)[:, None] * slots * heads + torch.arange(heads, device=device)
         self.totals = torch.full((layers, slots, heads, period), EMPTY, device=device)
+        self.members = {}  # see `_members`
         self.steps = 0
         self.position = torch.zeros(1, dtype=torch.int32, device=device)  # also read inside CUDA graphs
 
@@ -685,10 +686,14 @@ class DelayedStore(StateStore):
         rows = first_rows[:, None] + slots.long() * self.slot_rows
         return rows[..., None] + torch.arange(count, device=rows.device)
 
-    def _members(self, layers: slice):
+    def _members(self, layers: slice) -> list[tuple[int, torch.Tensor, torch.Tensor]]:
         """For every size of state in `layers`: the size, and which layers (from the start of `layers`) and heads have it."""
-        for size in self.columns[layers].unique().tolist():
-            yield size, *(x.to(self.pool.device) for x in (self.columns[layers] == size).nonzero(as_tuple=True))
+        key = layers.start, layers.stop
+        if key not in self.members:  # copying them to the GPU waits for all its work, so only once
+            columns = self.columns[layers]
+            places = {size: (columns == size).nonzero(as_tuple=True) for size in columns.unique().tolist()}
+            self.members[key] = [(size, *(x.to(self.pool.device) for x in where)) for size, where in places.items()]
+        return self.members[key]
 
     def _read(self, index: torch.Tensor) -> torch.Tensor:
         """The rows `index`, `[*index.shape, value_dim + key_dim]`."""
@@ -696,27 +701,27 @@ class DelayedStore(StateStore):
         return unpack_int8(rows) if self.int8 else rows.float()
 
     def expand(self, layers, slots):
-        shape = (*self.columns[layers].shape, len(slots), self.value_dim, self.key_dim)
-        dense = torch.empty(shape, device=self.pool.device)  # [layers, heads, requests, ...]
+        totals = self.totals[layers][:, slots.long()]  # [layers, requests, heads, period]
+        last = totals.amin(-1, keepdim=True).clamp_max(0)
+        dense = torch.empty(*totals.shape[:3], self.value_dim, self.key_dim, device=self.pool.device)
         for size, layer, head in self._members(layers):
             index = self._rows(self.first_rows[layers][layer, head], size, slots)
             stored = self._read(index)
             if size == uneven.DENSE:
-                dense[layer, head] = stored.reshape(*stored.shape[:2], self.value_dim, self.key_dim)
+                states = stored.reshape(*stored.shape[:2], self.value_dim, self.key_dim)
             else:
                 if self.int8:
                     strongest = self._rows(self.strongest_rows[layers][layer, head], 1, slots)[..., 0]
                     halves = [self.pool.view(-1, self.row)[i][..., : self.key_dim] for i in (index[..., 0], strongest)]
                     stored[..., 0, :] = torch.cat(halves, dim=-1).float()
-                dense[layer, head] = stored[..., : self.value_dim].mT @ stored[..., self.value_dim :]
-        totals = self.totals[layers][:, slots.long()].transpose(1, 2)  # [layers, heads, requests, period]
-        last = totals.amin(-1, keepdim=True).clamp_max(0)
-        for i, buffer_rows in enumerate(self.buffer_rows[layers]):
-            weights = (last[i] - totals[i]).exp()[..., None]
-            tokens = self._read(self._rows(buffer_rows, self.period, slots)).where(weights > 0, 0.0)
-            dense[i] *= last[i].exp()[..., None]
-            dense[i] += (tokens[..., : self.value_dim] * weights).mT @ tokens[..., self.value_dim :]
-        return dense.transpose(1, 2)
+                states = stored[..., : self.value_dim].mT @ stored[..., self.value_dim :]
+            dense[layer, :, head] = states * last[layer, :, head].exp()[..., None]
+        buffers = self._rows(self.buffer_rows[layers].flatten(), self.period, slots)  # [layers * heads, requests, period]
+        weights = (last - totals).exp()[..., None]
+        tokens = self._read(buffers.unflatten(0, (-1, self.heads)).transpose(1, 2)).where(weights > 0, 0.0)
+        left, right = (tokens[..., : self.value_dim] * weights).flatten(0, 2), tokens[..., self.value_dim :].flatten(0, 2)
+        dense.flatten(0, 2).baddbmm_(left.mT, right)
+        return dense
 
     def compress(self, layers, slots, dense):
         rows, dense = self.pool.view(-1, self.row), dense.transpose(1, 2)
