@@ -1330,10 +1330,20 @@ with `--qsa-indexer-dtype fp8_e4m3`:
 | ours, int8 | 196 | 2864 | 7874 | 12025 | 18619 | 7715 | 2915 | 1757 | 6.2 MiB |
 | *ours, int8, against dense* | 1.06x | 1.04x | 1.11x | 1.17x | 1.26x | 1.11x | 1.05x | 1.03x | |
 
-Each server was started once, dense at 32 to 256 requests twice (within 1%). **Reading the prompts is slower with ours:** 1.28 s
-instead of 0.87 s for 256 short ones, 14.9 s instead of 12.9 s for 32 of 16k tokens, but level for 16 of 64k. Dense uses
-SGLang's recorded graphs and FlashInfer's kernel for prompts, which the plug-in switches off; which of the two matters more
-is not measured.
+Each server was started once, dense at 32 to 256 requests twice (within 1%).
+
+**Reading the prompts is as fast as in SGLang** since the changes [described for the 4B](#other-engines-small-batches-and-long-prompts).
+Seconds until all are read, median of 5 runs (3 to 7 for long ones and the old code):
+
+| requests x prompt tokens | 1 x 128 | 32 x 128 | 256 x 128 | 32 x 4k | 32 x 16k | jobs |
+|---|---:|---:|---:|---:|---:|---|
+| SGLang as shipped (float32) | 0.068 | 0.181 | 0.844 | 3.10 | 12.9 | 26053, long prompts 25956 |
+| SGLang, bf16 | 0.068 | 0.180 | 0.850 | 3.23 | 13.6 | 25956 |
+| ours before | 0.134 | 0.326 | 1.39 | 3.82 | 15.8 | 25978 |
+| **ours, int8** | **0.062** | **0.170** | **0.820** | **3.07** | **12.9** | 26053, long prompts 25978 |
+
+Compare short prompts only within a job: they depend on how busy the CPU is. In job 25978 our new code took 0.090, 0.201 and
+0.872 s for them, and in the first measurements the old one 1.28 s for 256 short prompts and 14.9 s for 32 of 16k tokens.
 
 Milliseconds per decode step (kernels on two GPU streams overlap, so the parts add up to more than the step):
 
