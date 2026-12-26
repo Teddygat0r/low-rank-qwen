@@ -1,12 +1,18 @@
 """Measure how much each recurrent state loses at every rank, to give states uneven ranks. (needs one GPU)
 
+    python scripts/calibrate_ranks.py --model Qwen/Qwen3.5-27B  # all texts on one GPU
+    python scripts/calibrate_ranks.py --model Qwen/Qwen3.5-27B --merge  # needs no GPU
+
+Half of the texts are answers of the uncompressed Qwen3.5-4B, for every model. If they are missing, the script stops and
+says how to make them. With several GPUs, on Slurm:
+
     for part in 0 1 2 3; do  # side by side, a few minutes each; the 27B takes 12 seconds per text
         sbatch -p background --time=00:12:00 slurm/python.sbatch scripts/calibrate_ranks.py --part $part/4
     done
     python scripts/calibrate_ranks.py --merge  # when all have ended; needs no GPU
 
 Writes `artifacts/ranks/<model>.pt` with three costs `[states, 129]`, by state and rank, averaged over
-positions of texts that no benchmark uses:
+positions of the texts (`uneven.cost_file` takes this file before the one that the package ships):
 
 * `energy`: the share of the state's energy outside its strongest `rank` directions.
 * `readout`: the error that this makes in the head's output, relative to that output.
@@ -31,13 +37,31 @@ from lowrank_qwen import uneven
 from lowrank_qwen.data import text_sequences
 from lowrank_qwen.hf_reference import l2norm, linear_attention_layers, load_model
 
+ANSWERS = Path("results/gsm8k-think/dense.json")
 
-def reasoning_texts(tokenizer, count: int, length: int) -> list[torch.Tensor]:
-    """Worked GSM8K answers in reasoning mode, by the dense 4B, joined to texts of `length` tokens."""
+HOW_TO_ANSWER = f"""{ANSWERS} is missing: 1,000 GSM8K answers of the uncompressed Qwen3.5-4B, in reasoning mode.
+Half of the calibration texts are made of them, whichever model is calibrated. To make them, start this server:
+
+    uv run python -m sglang.launch_server --model-path Qwen/Qwen3.5-4B --disable-radix-cache --port 30000
+
+When it is ready, run this in another shell, in this folder. It takes about 5 minutes on an H200. Then stop the server.
+
+    uv run python scripts/bench.py --port 30000 --label dense gsm8k-think:1000
+"""
+
+
+def worked_answers() -> list[dict]:
+    """The dense 4B's answers to GSM8K in reasoning mode, as `scripts/bench.py` saved them."""
+    if not ANSWERS.is_file():
+        raise SystemExit(HOW_TO_ANSWER)
+    return json.loads(ANSWERS.read_text())["problems"]
+
+
+def reasoning_texts(tokenizer, answers: list[dict], count: int, length: int) -> list[torch.Tensor]:
+    """Worked GSM8K answers joined to texts of `length` tokens."""
     from lowrank_qwen.data import BENCHMARKS
 
     prompts = {p.id: p.prompt for p in BENCHMARKS["gsm8k-think"](1000).problems}
-    answers = json.loads(Path("results/gsm8k-think/dense.json").read_text())["problems"]
     random.Random(0).shuffle(answers)
     texts, ids = [], []
     for answer in answers:
@@ -137,12 +161,13 @@ def main() -> None:
     if args.merge:
         merge(path)
         return
+    answers = worked_answers()  # before the model, which takes long to load
     torch.manual_seed(0)
     model, tokenizer = load_model(args.model)
     model.requires_grad_(False)
     save_memory(model)
     texts = list(text_sequences(tokenizer, "longchat", args.texts, args.length, seed=0, split="train"))
-    texts += reasoning_texts(tokenizer, args.texts, args.length)
+    texts += reasoning_texts(tokenizer, answers, args.texts, args.length)
     part, parts = map(int, args.part.split("/"))
     path.with_suffix("").mkdir(parents=True, exist_ok=True)
     for n in range(part, len(texts), parts):
@@ -167,6 +192,8 @@ def merge(path: Path) -> None:
     }
     torch.save({"costs": costs, "per_text": total}, path)
     print(f"wrote {path}: {len(texts)} texts, {count} positions")
+    if (uneven.SHIPPED / path.name).is_file():
+        print("In this folder, lowrank_qwen.serve now takes it instead of the package's tested ranks. Delete it to go back.")
 
 
 if __name__ == "__main__":

@@ -979,8 +979,20 @@ in ranks above that, and the fused kernel is slow above 16.
 **How the ranks are chosen.** `scripts/calibrate_ranks.py` runs the dense model over 24 texts of 4,096 tokens (long
 chats and worked GSM8K answers, no HMMT) and measures for every state what each rank would cost. The cost is
 the change of the model's next-token distribution (KL divergence, to second order), from one backward pass per
-text. `uneven.allocate` then finds the ranks with the smallest total cost in the given memory. It takes about
-10 minutes on four GPUs, once per model.
+text. `uneven.allocate` then finds the ranks with the smallest total cost in the given memory.
+
+**Ranks for another model** (any Qwen3.5 with Gated DeltaNet layers, and Qwen4-35B-A3B), on one GPU:
+
+    uv run python scripts/calibrate_ranks.py --model Qwen/Qwen3.5-27B
+    uv run python scripts/calibrate_ranks.py --model Qwen/Qwen3.5-27B --merge
+
+- **Half of the texts are answers of the uncompressed 4B**, which are not in this repository. If `results/gsm8k-think/dense.json`
+  is missing, the script stops at once and prints the two commands that make it, in about 5 minutes on an H200.
+- All 24 texts take a few minutes on the 4B, and about 5 on the 27B. `--part K/N` shares them between N GPUs.
+- The result is `artifacts/ranks/<model>.pt`, below the folder you are in. `lowrank_qwen.serve` takes that file first when it is started
+  there, **also for the 4B and 9B**, whose tested ranks come with the package and are never overwritten. Delete the file to go back.
+- New ranks are untested ranks: run a benchmark with long answers before you rely on them.
+- The GSM8K problems are the same 1,000 as in our GSM8K benchmark, so that one is not independent of the ranks. HMMT and LiveCodeBench are.
 
 | drift from dense (KL), float32 | 4B, chats | 4B, HMMT answers | 9B, chats | 9B, HMMT answers |
 |---|---:|---:|---:|---:|

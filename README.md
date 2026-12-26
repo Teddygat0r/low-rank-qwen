@@ -92,8 +92,8 @@ a few points**.
   is over 90% sure of the next token, ours prefers another one 11 (4B) to 18 (9B) times in 1,000.
 - **Lower ranks lose**: an average of 8 loses 10 points on HMMT, and so does a cheaper rule for dropping directions.
 
-**Other models** need ranks of their own, which the package does not bring. We measured them with the scripts in this
-repository:
+**Other models** need ranks of their own, which the package does not bring. `scripts/calibrate_ranks.py` measures them on one GPU
+([how](docs/results.md#uneven-ranks)), as we did here:
 
 | | state per chat | uncompressed | right answers, against uncompressed |
 |---|---:|---:|---|

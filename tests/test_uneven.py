@@ -76,6 +76,32 @@ def test_costs_of_another_model_are_refused(tmp_path):
         uneven.load_columns(tmp_path / "costs.pt", 8, layers=3, heads=8)
 
 
+def test_calibration_says_how_to_make_the_answers_it_needs(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend("scripts")
+    import calibrate_ranks
+
+    monkeypatch.chdir(tmp_path)  # as in a clean checkout
+    monkeypatch.setattr("sys.argv", ["calibrate_ranks.py"])
+    monkeypatch.setattr(calibrate_ranks, "load_model", None)  # it stops before it needs the model
+    with pytest.raises(SystemExit, match="bench.py --port 30000 --label dense gsm8k-think:1000"):
+        calibrate_ranks.main()
+
+
+def test_merging_leaves_the_shipped_ranks_alone(tmp_path, monkeypatch, capsys):
+    monkeypatch.syspath_prepend("scripts")
+    from calibrate_ranks import merge
+
+    shipped = (uneven.SHIPPED / "Qwen3.5-4B.pt").read_bytes()
+    monkeypatch.chdir(tmp_path)
+    path = uneven.calibrated_file("Qwen/Qwen3.5-4B")
+    path.with_suffix("").mkdir(parents=True)
+    text = {k: decaying_costs(4) for k in ("energy", "readout", "output")} | {"size": torch.ones(4), "count": 2}
+    torch.save(text, path.with_suffix("") / "text-00.pt")
+    merge(path)
+    assert uneven.cost_file("Qwen/Qwen3.5-4B") == path and "Delete it to go back" in capsys.readouterr().out
+    assert (uneven.SHIPPED / "Qwen3.5-4B.pt").read_bytes() == shipped
+
+
 def test_costs_of_a_text(tiny_model, monkeypatch):
     """They are 0 at full rank, fall with the rank, and stay the same if layers are computed twice to save memory."""
     monkeypatch.syspath_prepend("scripts")
