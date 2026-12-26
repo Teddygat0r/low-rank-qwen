@@ -3,6 +3,10 @@
 //
 // Compiled with -DINT8=0/1 -DPERIOD=4/8 -DHEADS -DKEY_HEADS -DBIAS_BF16=0/1, with -DRANK_16=1 for layers with states of
 // rank 16, so that the others do not pay for them, and with -DTOKENS for several tokens per request.
+//
+// With -DKDA=1 for the states of `sglang_kda.store`, in bfloat16 and for one token. Their gates have one number per key
+// coordinate, which moves from the rows to the query and the key (`gate_channels` in `decode.cu`); after that all rows
+// count the same.
 #pragma once
 #include <cuda/ptx>
 #include <cstdint>
@@ -12,6 +16,10 @@ namespace ptx = cuda::ptx;
 #ifndef TOKENS
 #define TOKENS 1
 #endif
+#ifndef KDA
+#define KDA 0
+#endif
+static_assert(!(KDA && (INT8 || TOKENS > 1)));
 
 constexpr int T = TOKENS;                    // per request in one launch
 constexpr int DIM = 128;                     // of keys and values
@@ -36,6 +44,9 @@ struct Layer {
     int full, low;                                 // how many heads have full-size and low-rank states, in this order in
                                                    // `members`
     uint32_t full_inverse, low_inverse;            // 2^31 / full and 2^31 / low, rounded up
+#if KDA
+    int64_t next_copy;  // from one copy of the products of gates to the other, in numbers
+#endif
 #if RANK_16
     int middle;  // the same for states of rank 16, which stand between the two others in `members`
     uint32_t middle_inverse;
@@ -260,6 +271,10 @@ struct Inputs {
                                                             // per slot
     int requests;
     float query_scale;
+#if KDA
+    const uint32_t* __restrict__ marks;  // per slot: a bit per token in the buffer; bit 16: the current copy
+    float gate_bound, least_log_gate;    // 0 stands for no bound
+#endif
 };
 
 // Decay and write strength. Also stores the token's entry of `totals`, given the total `before` it.
@@ -294,7 +309,10 @@ struct Place {
     uint16_t* results;
     const char *state, *strongest;
     char* tokens;  // the buffer in the pool
-    float* totals;
+    float* totals;  // of the tokens in the buffer; KDA: the products of the gates, one per key coordinate
+#if KDA
+    int64_t next_copy;
+#endif
 
     // State number `job` of a batch, counted by the `count` members of the layer from `first` on and then by request:
     // the states of a request share its query, key and slot, which are then in the cache. `inverse`: see `Layer`.
@@ -311,7 +329,11 @@ struct Place {
         state = pool.rows + (member.first_row + shift) * ROW;
         strongest = pool.rows + (layer.strongest_row + shift + head) * ROW;
         tokens = pool.rows + (layer.buffer_row + shift + head * PERIOD) * ROW;
+#if KDA
+        totals = pool.totals + (int64_t(slot) * HEADS + head) * DIM, next_copy = layer.next_copy;
+#else
         totals = pool.totals + (slot * HEADS + head) * PERIOD;
+#endif
     }
 };
 

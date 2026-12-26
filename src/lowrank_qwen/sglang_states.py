@@ -224,13 +224,18 @@ class StoreGDNKernel(TritonGDNKernel):
         return out
 
 
-def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], StateStore]) -> None:
+def install(
+    name: str,
+    make_store: Callable[[torch.Tensor, PretrainedConfig], StateStore],
+    backend: type = GDNAttnBackend,
+    kernel_type: type = StoreGDNKernel,
+) -> None:
     """Keep all Gated DeltaNet states of the model SGLang is about to load in `make_store(pool, config)`.
 
-    `config` is the text model's configuration (`linear_num_key_heads` and so on).
+    `config` is the text model's configuration (`linear_num_key_heads` and so on). Other kinds of linear attention
+    name their `backend` in SGLang and a `kernel_type` with the attributes of `StoreGDNKernel` (`sglang_kda.plugin`).
     """
 
-    backend = GDNAttnBackend
     init, decode_layer, extend_layer = backend.__init__, backend.forward_decode, backend.forward_extend
     forward, clear_slots = ModelRunner._forward_raw, MambaPool.clear_slots
     stores = []  # the one that this server makes
@@ -246,7 +251,7 @@ def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], St
         self.state_pool.state_store = model_runner.state_store = store
         assert not stores, "two models with recurrent states"
         stores.append(store)
-        kernels, kernel = self.kernel_dispatcher, StoreGDNKernel()
+        kernels, kernel = self.kernel_dispatcher, kernel_type()
         kernels.decode_kernel = kernels.extend_kernel = kernels.verify_kernel = kernels.tree_verify_kernel = kernel
         kernels.supports_packed_decode, kernel.store = True, store
         # SGLang only warns when an external model package fails to import and then serves the

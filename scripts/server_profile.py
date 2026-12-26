@@ -33,7 +33,7 @@ GROUPS = [  # the first match counts
     ),
     ("state: undo wrong guesses", r"^accept$|_recon_kernel|_fused_mamba_state_scatter|_fused_conv_window_scatter|spec_fold|compact_commit|exact_fold"),
     ("state: check guesses", r"fused_sigmoid_gating|^check$|spec_circular|_check_kernel"),
-    ("state: read and append", r"^decode$|_append|gated_delta|gdn|step_kernel|rebasis|kstep|replayssm|uneven|_low_rank"),
+    ("state: read and append", r"^decode$|_append|gated_delta|gdn|kda|step_kernel|rebasis|kstep|replayssm|uneven|_low_rank"),
     # In Qwen4's sparse attention (QSA) an indexer first scores all earlier tokens (`mqa`) and picks some (top-k). The
     # experts and the choice of guesses have top-k kernels of their own.
     ("attention: choosing tokens", r"qsa|mqa|indexer|^(?!.*(moe|draft)).*top_?k"),
