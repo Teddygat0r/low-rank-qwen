@@ -36,13 +36,13 @@ uv run pytest      # optional: 1 minute, or 15 with a GPU, where it also checks 
 uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
 ```
 
-This is a normal SGLang server, also for `Qwen/Qwen3.5-9B`. Options it does not know go to `sglang.launch_server`. It is ready
-after about 2 minutes; the first start also compiles our kernels, which takes a few seconds of that. The log then says `Kernels in plain CUDA: decode, fold` and
-`Gated DeltaNet state format active: adaptive-u16-rebasis-int8-w8-r16`.
+This is a normal SGLang server, also for `Qwen/Qwen3.5-9B`. Options it does not know go to `sglang.launch_server`. It is
+ready after about 2 minutes; the first start also compiles our kernels, which takes a few seconds of that. The log then
+says `Kernels in plain CUDA: decode, fold` and `Gated DeltaNet state format active: adaptive-u16-rebasis-int8-w8-r16`.
 
-- **For more than 256 chats at once, add `--cuda-graph-max-bs-decode 512`** (or your number). SGLang records its decoding steps
-  in advance only up to 256 chats, and beyond that ours gets slow: at 512 chats, 10,716 tokens/s without this option and
-  41,257 with it (4B, one H200, 128-token prompts).
+- **For more than 512 chats at once, add `--cuda-graph-max-bs-decode` with your number.** SGLang records its decoding steps in
+  advance, and with more chats than recorded ours falls to less than half of its speed. The launcher has it record up to 512
+  chats, unless your options say otherwise; with a `--config` file, set the number there.
 - For 128 chats or more, or for long prompts, add `--decode-attention-backend flashinfer`. It made decoding up to 1.15x faster.
 
 ### State formats
@@ -86,8 +86,8 @@ intervals). On the 4B the default is 2.3 ± 6.1 points below. So we see no certa
 a few points**.
 
 - **Code** (LiveCodeBench, 131 problems, 9B): the default solves 88 and 83, uncompressed 82 to 90 in four runs.
-- **Short math** (GSM8K, 1,000 problems): 919 on the 4B, uncompressed 919 to 922 in three runs; 946 on the 9B, uncompressed 952
-  (one run each, within chance). This test only shows big problems.
+- **Short math** (GSM8K, 1,000 problems): 919 to 933 on the 4B in eight runs, uncompressed 919 to 922 in three; 946 on the 9B,
+  uncompressed 952, one run each. The differences are within chance, and this test only shows big problems.
 - **Copying long text word for word is a known weak spot.** Where a chat repeats earlier text and the uncompressed model
   is over 90% sure of the next token, ours prefers another one 11 (4B) to 18 (9B) times in 1,000.
 - **Lower ranks lose**: an average of 8 loses 10 points on HMMT, and so does a cheaper rule for dropping directions.

@@ -32,7 +32,7 @@ almost exactly, as ReBasis does; our own cheaper rule fails there. Giving every 
 **The setup to use on the 4B and 9B, which `python -m lowrank_qwen.serve` starts: `adaptive-u16-rebasis-int8-w8-r16` with our
 CUDA kernels** (uneven ranks, average 16, int8, cut back every 8 tokens). It takes 5.0 MiB per request instead of 48. We see no loss
 against dense that is larger than chance on HMMT (9B, two years: +0.6 ± 3.7 points; 4B, one year: -2.3 ± 6.1), LiveCodeBench (9B:
-0.0 ± 3.7) and GSM8K (4B: 91.9% to 92.6% in several runs, dense 91.9% to 92.2%; 9B: 94.6% against 95.2%). These tests cannot rule out a
+0.0 ± 3.7) and GSM8K (4B: 91.9% to 93.3% in several runs, dense 91.9% to 92.2%; 9B: 94.6% against 95.2%). These tests cannot rule out a
 loss of a few points. With 128 prompt tokens and 256 requests it serves 1.84x the tokens of SGLang as shipped, 1.38x of SGLang with bf16
 states and FlashInfer's kernel, and 1.20x of LeapQuant with the same attention kernel. The lead shrinks with long prompts:
 [accuracy](#the-default-setup-on-hmmt), [speed](#other-engines-small-batches-and-long-prompts).
@@ -277,8 +277,9 @@ Memory of the recurrent states per request, in MiB:
 | Qwen4-35B-A3B | 60 | 30 | 6.2 (int8) |
 | Kimi Linear 48B | 40 | 20 | 8.1 (bf16) |
 
-GSM8K, 1,000 problems, greedy: the 4B solves 919 with the default of `lowrank_qwen.serve`, and 921 to 926 in earlier runs of the same setup
-(dense: 919, 922 and 922). The 9B solves 946, dense 952, one run each (-0.6 ± 0.8 points, paired by problem). Qwen4 solves 966 (dense 968) and Kimi Linear in bf16 920 (dense 916). GSM8K only shows big problems.
+GSM8K, 1,000 problems, greedy: the 4B solves 919 to 933 in eight runs with the default of `lowrank_qwen.serve`, 924 on average, and 921 to 926
+in earlier runs of the same setup (dense: 919, 922 and 922). Recording decode steps up to 256 or 512 requests makes no difference: 919,
+919, 924 and 929 against 920, 924, 927 and 933 (jobs 25801, 25827; 25819, 25826). The 9B solves 946, dense 952, one run each (-0.6 ± 0.8 points, paired by problem). Qwen4 solves 966 (dense 968) and Kimi Linear in bf16 920 (dense 916). GSM8K only shows big problems.
 
 ### The other methods with a better kernel
 
@@ -373,9 +374,17 @@ The rows with `-r16` use our CUDA kernels, the row `-w8` still the Triton ones. 
 - **int8 is at most 3% faster than bf16.** Its gain is the memory: 5 MiB per request instead of 9.
 - **From 128 requests or 16k tokens on, change the attention kernel** (`--decode-attention-backend flashinfer`): up to 1.15x
   for dense and ours. With 1 to 32 requests and short prompts it is 1 to 3% slower.
-- **More than 256 requests need `--cuda-graph-max-bs-decode`.** SGLang records decode steps as CUDA graphs up to 256 requests only, unless
-  told otherwise. Without a graph ours falls to 10,716 tokens per second at 512 x 128; with `--cuda-graph-max-bs-decode 512` it makes 41,257
-  (both through `lowrank_qwen.serve`, which also gives 324 at 1, 9054 at 32 and 36,046 at 256 requests).
+- **Decode steps have to be recorded as CUDA graphs, for as many requests as you serve at once.** SGLang records up to 256 on
+  its own; `lowrank_qwen.serve` asks for 512 (`--cuda-graph-max-bs-decode`), unless your options choose. That costs 1 to 3
+  seconds at the start and 0.4% of the room for chats, and changes the speed at 32 and 256 requests by at most 1.2%, mostly
+  upwards. Tokens per second through `lowrank_qwen.serve`, 128-token prompts, jobs 25808, 25809 and 25813 to 25816:
+
+  | recorded up to | model | 32 requests | 256 | 512 | start of the server | room for tokens / states |
+  |---|---|---:|---:|---:|---:|---:|
+  | 256 | 4B | 9054, 9035 | 36046, 36151 | **10716, 10831** | 79.5 s, 78.1 s | 1,907,332 / 8785 |
+  | 512 | 4B | 9046, 9038 | 36275, 36145 | **41257, 41040** | 80.2 s, 80.7 s | 1,900,584 / 8753 |
+  | 256 | 9B | 6049 | 24517 | **10617** | 82.3 s | 1,697,409 / 7818 |
+  | 512 | 9B | 6045 | 24807 | **28167** | 84.3 s | 1,690,811 / 7787 |
 - **Reading prompts is slower**: 31,400 prompt tokens per second at 256 x 128, 5% less than without rank 16.
 - GSM8K, 200 problems: every row solves 182 to 190, which is within chance. LeapQuant's answers begin like the dense ones in
   89 to 100% of the cases from 32 requests on, ours in 67 to 81%.
@@ -992,6 +1001,8 @@ text. `uneven.allocate` then finds the ranks with the smallest total cost in the
 - The result is `artifacts/ranks/<model>.pt`, below the folder you are in. `lowrank_qwen.serve` takes that file first when it is started
   there, **also for the 4B and 9B**, whose tested ranks come with the package and are never overwritten. Delete the file to go back.
 - New ranks are untested ranks: run a benchmark with long answers before you rely on them.
+- Keep all 24 texts. A single one says little: with six random seeds, the cost that one chat predicts for rank 16 ran from 0.009 to
+  0.068 (4B, job 25822).
 - The GSM8K problems are the same 1,000 as in our GSM8K benchmark, so that one is not independent of the ranks. HMMT and LiveCodeBench are.
 
 | drift from dense (KL), float32 | 4B, chats | 4B, HMMT answers | 9B, chats | 9B, HMMT answers |
