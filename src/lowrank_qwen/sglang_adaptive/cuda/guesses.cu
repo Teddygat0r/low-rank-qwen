@@ -17,9 +17,10 @@ extern "C" __global__ void close(float* __restrict__ totals, const int* __restri
     if (threadIdx.x == 0) filled[slot] = 0;
 }
 
-// After a check: tokens 0 to `last` of it count.
+// After a check: tokens 0 to `last` of it count. `answers` counts the launches.
 extern "C" __global__ void accept(const int* __restrict__ slots, const int64_t* __restrict__ last,
-                                  int* __restrict__ filled, int requests) {
+                                  int* __restrict__ filled, int* __restrict__ answers, int requests) {
     const int i = blockIdx.x * 32 + threadIdx.x;
     if (i < requests && slots[i] >= 0) filled[slots[i]] += int(last[i]) + 1;
+    if (i == 0) ++*answers;
 }

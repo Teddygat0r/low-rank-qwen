@@ -78,9 +78,7 @@ def speed(kind: str, ranks: tuple[int, ...], batch: int, period: int, tokens: in
         fill()
         guessing.fold(slots)
 
-    guessing.overflows.zero_()
-    torch.cuda.synchronize()
-    guessing.overflows_seen.zero_()
+    guessing.counts.zero_()
     fold = milliseconds(fill_and_fold) - milliseconds(fill)
 
     def one():

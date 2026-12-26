@@ -11,7 +11,8 @@ agrees with. So a check has to give the output of `tokens` tokens per request, a
 
 How many tokens were accepted is only known on the GPU, and waiting for it would cost time. So `before_check` counts on
 the CPU the most rows that each request can have, and a request it does not know may have a full buffer. If a buffer had
-no room in spite of that, `check` would leave it alone and count the case, and a later write-back raises an error.
+no room in spite of that, `check` would leave it alone and count the case. `accept` counts its calls on the GPU, as SGLang
+can record it in a CUDA graph. A write-back sends both counts to the CPU, and a later one raises an error if they are wrong.
 
 The kernel below takes float32 and bfloat16 and any rank. With `LOWRANK_QWEN_CUDA=decode,fold` the kernels in `cuda/`
 take bfloat16 and int8; int8 needs them. See docs/spec-dec.md.
@@ -181,10 +182,11 @@ class GuessingStore(DelayedStore):
         assert self.cuda or not self.int8, "guessing on int8 states needs LOWRANK_QWEN_CUDA=decode"
         slots, device = self.pool.shape[1], self.pool.device
         self.filled = torch.zeros(slots, dtype=torch.int32, device=device)  # also read inside CUDA graphs
-        self.overflows = torch.zeros(1, dtype=torch.int32, device=device)
-        self.overflows_seen = torch.zeros(1, dtype=torch.int32, pin_memory=True)  # as of the last write-back
+        self.counts = torch.zeros(2, dtype=torch.int32, device=device)  # checks without room (of a state), answers
+        self.counts_seen = torch.zeros(2, dtype=torch.int32, pin_memory=True)
+        self.seen, self.checks_then = torch.cuda.Event(), 0  # when `counts_seen` is complete; the checks up to then
+        self.checks = 0
         self.most_rows: dict[str, int] = {}  # by request: `filled` is at most this
-        self.awaits_accept = False
 
     def reset(self, slots):
         super().reset(slots)
@@ -198,14 +200,12 @@ class GuessingStore(DelayedStore):
         self.most_rows.update(dict.fromkeys(requests, 0))
 
     def before_check(self, requests, slots):
-        if self.awaits_accept:  # SGLang has changed, or records this step in a CUDA graph
-            raise RuntimeError("nobody said how many tokens of the last check are accepted")
-        self.awaits_accept = True
-        if any(self.most_rows.get(request, self.period) + self.tokens > self.period for request in requests):
-            self.fold(slots)
-            self.most_rows.update(dict.fromkeys(requests, 0))
-        for request in requests:
-            self.most_rows[request] += self.tokens
+        rows = [self.most_rows.get(request, self.period) for request in requests]
+        if max(rows) + self.tokens > self.period:
+            self.fold(slots())
+            rows = [0] * len(rows)
+        self.most_rows.update(zip(requests, (row + self.tokens for row in rows)))
+        self.checks += 1
         if len(self.most_rows) > 4 * len(self.filled):  # most of them have ended; one that has not is then unknown
             self.most_rows = {request: self.most_rows[request] for request in requests}
 
@@ -221,7 +221,7 @@ class GuessingStore(DelayedStore):
         for dense, members, first_rows, ranks in groups:
             rows = DENSE_ROWS if dense else value_dim
             _check_kernel[(requests * len(members) * (value_dim // rows),)](
-                *(mixed, a, b, A_log, dt_bias, out, self.pool, self.totals[layer], slots, self.filled, self.overflows),
+                *(mixed, a, b, A_log, dt_bias, out, self.pool, self.totals[layer], slots, self.filled, self.counts),
                 *(members, first_rows, ranks, self.key_dim**-0.5, self.slot_rows, self.layer_buffers[layer]),
                 MEMBERS=len(members),
                 KEY_HEADS=self.key_heads,
@@ -241,7 +241,7 @@ class GuessingStore(DelayedStore):
             self.cuda.accept(self, slots, last)
         else:
             self.filled.index_add_(0, slots.long(), last.int() + 1)
-        self.awaits_accept = False
+            self.counts[1] += 1
 
     def decode(self, *args):
         raise NotImplementedError("with guessing, every step of the server is a check")
@@ -257,9 +257,15 @@ class GuessingStore(DelayedStore):
         return super().expand(layers, slots)
 
     def fold(self, slots):
-        if self.overflows_seen.item():
-            raise RuntimeError("a buffer had no room for the guessed tokens")
-        self.overflows_seen.copy_(self.overflows, non_blocking=True)
+        if self.seen.query():  # otherwise the CPU is far ahead of the GPU, and looks next time
+            no_room, answers = self.counts_seen.tolist()
+            if no_room:
+                raise RuntimeError("a buffer had no room for the guessed tokens")
+            if answers != self.checks_then:  # SGLang has changed
+                raise RuntimeError(f"{self.checks_then} checks, but only {answers} times the accepted tokens")
+            self.counts_seen.copy_(self.counts, non_blocking=True)
+            self.seen.record()
+            self.checks_then = self.checks
         self.write_back(slots)
 
     def write_back(self, slots):

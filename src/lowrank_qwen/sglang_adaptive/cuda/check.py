@@ -14,7 +14,7 @@ def can_read(store) -> bool:
 
 def check(store, layer, *inputs) -> list:
     """`GuessingStore.check` for the states that the kernel can read. Returns `append_groups` of the others."""
-    more = (store.filled, store.overflows)
+    more = (store.filled, store.counts[:1])
     return decode.run("check.cu", "check", store, layer, *inputs, *more, tokens=store.tokens)
 
 
@@ -34,4 +34,4 @@ def accept(store, slots, last) -> None:
     """`GuessingStore.accept`."""
     slots, last = slots.int().contiguous(), last.long().contiguous()
     assert len(slots) == len(last)
-    _small("accept", store, -(-len(slots) // 32), slots, last, store.filled, len(slots))
+    _small("accept", store, -(-len(slots) // 32), slots, last, store.filled, store.counts[1:], len(slots))

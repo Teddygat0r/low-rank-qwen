@@ -103,7 +103,7 @@ def test_check_is_token_by_token(shape, int8, tokens, period, bias_dtype, monkey
     print(", ".join(f"size {size}: {ours:.5f}, one by one {theirs:.5f}" for size, (ours, theirs) in worst.items()), end="; ")
     # The same limit as for one token (`test_cuda_decode.py`), where it is mostly the output's own rounding to bfloat16.
     assert max(ours for ours, _ in worst.values()) < 3e-3, worst
-    assert store.overflows.item() == int((~room).sum()) * heads * layers
+    assert store.counts[0].item() == int((~room).sum()) * heads * layers
 
     # The new entries of `totals`; see `test_cuda_decode.py` for the limit, here once per token.
     new = torch.zeros_like(beyond)
@@ -130,6 +130,7 @@ def test_check_is_token_by_token(shape, int8, tokens, period, bias_dtype, monkey
     # Some tokens are accepted, and then the buffers are closed for the write-back.
     before, last = store.filled.clone(), torch.randint(0, tokens, (len(batch),), generator=generator, device="cuda")
     store.accept(batch, last)
+    assert store.counts[1].item() == 1
     before[batch[here].long()] += last[here].int() + 1
     assert torch.equal(store.filled, before)
     totals = store.totals.clone()
@@ -161,4 +162,4 @@ def test_layers_of_one_size(monkeypatch):
     # The states are all zero before the check, so it must not matter how they are stored.
     for out in outputs[1:]:
         assert (out - outputs[0]).abs().max() <= 0.01 * outputs[0].abs().max()
-    assert store.overflows.item() == 0
+    assert store.counts[0].item() == 0
