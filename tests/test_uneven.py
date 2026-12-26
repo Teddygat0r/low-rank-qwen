@@ -95,6 +95,21 @@ def test_costs_of_a_text(tiny_model, monkeypatch):
     assert (results[0]["energy"].diff(dim=-1) <= 1e-12).all()
 
 
+@pytest.mark.parametrize(
+    "model, average, sizes",
+    [
+        ("Qwen3.5-4B", 16, {4: 238, 8: 177, 16: 264, 64: 89}),
+        ("Qwen3.5-4B", 20, {4: 204, 8: 138, 16: 288, 64: 138}),
+        ("Qwen3.5-9B", 16, {4: 244, 8: 156, 16: 281, 64: 87}),
+        ("Qwen3.5-9B", 20, {4: 202, 8: 135, 16: 294, 64: 137}),
+    ],
+)
+def test_ranks_of_the_served_formats(model, average, sizes):
+    """The benchmarks in docs/results.md were run with these. Other ranks need new benchmarks."""
+    columns = uneven.load_columns(uneven.SHIPPED / f"{model}.pt", average, layers=24, heads=32, period=8, rank_16=True)
+    assert {size: int((columns == size).sum()) for size in columns.unique().tolist()} == sizes
+
+
 @pytest.mark.parametrize("model", ["Qwen/Qwen3.5-4B", "/models/Qwen3.5-9B/"])
 @pytest.mark.parametrize("period", [1, 8])
 def test_shipped_costs(model, period, tmp_path, monkeypatch):

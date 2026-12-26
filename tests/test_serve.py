@@ -1,15 +1,44 @@
 import pytest
+import torch
 
-from lowrank_qwen.serve import DEFAULT_STATE, server_command
+from lowrank_qwen.serve import DEFAULT_STATE, WITHOUT_CUDA, server_command
+from lowrank_qwen.sglang_adaptive.cuda import launch
 
 
 def test_default_state_needs_no_files_of_the_user(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     environment, command = server_command(DEFAULT_STATE, "Qwen/Qwen3.5-4B", ["--port", "1234"])
-    assert environment["LOWRANK_QWEN_ADAPTIVE"] == DEFAULT_STATE
+    assert environment["LOWRANK_QWEN_ADAPTIVE"] == DEFAULT_STATE == "adaptive-u16-rebasis-int8-w8-r16"
     assert environment["LOWRANK_QWEN_RANKS"].endswith("lowrank_qwen/ranks/Qwen3.5-4B.pt")
+    assert environment["LOWRANK_QWEN_CUDA"] == "decode,fold"
     assert "--disable-radix-cache" in command and command[-2:] == ["--port", "1234"]
     assert command[command.index("--mamba-ssm-dtype") + 1] == "bfloat16"
+    assert not any("speculative" in word for word in command)  # guessing ahead (MTP) is for the user to turn on
+
+
+def test_only_formats_with_cuda_kernels_ask_for_them(monkeypatch):
+    monkeypatch.setenv("LOWRANK_QWEN_CUDA", "decode,fold")  # left over in the user's shell
+    for state, kernels in {
+        WITHOUT_CUDA: "",
+        "adaptive-r16-rebasis-bf16": "",
+        "adaptive-u12-rebasis-w8": "",
+        "adaptive-u12-rebasis-bf16-w16": "",
+        "adaptive-u12-fastrebase-bf16-w8": "",
+        "adaptive-u16-rebasis-bf16-w8-r16": "decode,fold",
+        "adaptive-u20-rebasis-int8-w8-r16": "decode,fold",
+    }.items():
+        assert server_command(state, "Qwen/Qwen3.5-9B", [])[0]["LOWRANK_QWEN_CUDA"] == kernels, state
+
+
+def test_cuda_kernels_are_refused_where_they_cannot_run(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA A100")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0))
+    with pytest.raises(RuntimeError, match="H100 and H200 GPUs, not for NVIDIA A100"):
+        launch.check_machine()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(launch, "NVCC", launch.Path("/nowhere/nvcc"))
+    with pytest.raises(RuntimeError, match="not at /nowhere/nvcc"):
+        launch.check_machine()
 
 
 def test_equal_ranks_work_for_every_model():

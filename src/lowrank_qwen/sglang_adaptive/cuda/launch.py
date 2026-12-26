@@ -7,16 +7,31 @@ import ctypes
 import functools
 import hashlib
 import os
+import shutil
 import subprocess
+import sysconfig
 import tempfile
 from pathlib import Path
 
 import torch
 
 HERE = Path(__file__).parent
-NVCC = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda")) / "bin/nvcc"
-CACHE = Path(os.environ.get("XDG_CACHE_HOME", tempfile.gettempdir())) / "lowrank_qwen_cuda"
+# The compiler that PyTorch's packages bring along, whose version `uv.lock` fixes, before one of the system.
+_CUDA_FOLDERS = (Path(sysconfig.get_path("purelib")) / "nvidia/cu13", os.environ.get("CUDA_HOME"), "/usr/local/cuda")
+_COMPILERS = [Path(folder) / "bin/nvcc" for folder in _CUDA_FOLDERS if folder]
+NVCC = next((path for path in _COMPILERS if path.exists()), _COMPILERS[-1])
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "lowrank_qwen_cuda"
 FLAGS = ("-O3", "-std=c++20", "-arch=sm_90a")
+
+
+def check_machine() -> None:
+    """Raise a RuntimeError if the kernels cannot be compiled or run here."""
+    if torch.cuda.get_device_capability() != (9, 0):
+        raise RuntimeError(f"the CUDA kernels are built for H100 and H200 GPUs, not for {torch.cuda.get_device_name()}")
+    if not NVCC.exists():
+        raise RuntimeError(f"the CUDA kernels need the compiler nvcc, which is not at {NVCC}")
+    if shutil.which("gcc") is None:
+        raise RuntimeError("nvcc, which compiles the CUDA kernels, needs gcc")
 
 
 def compiled(source: str, defines: tuple[str, ...] = ()) -> bytes:
