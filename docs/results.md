@@ -255,10 +255,10 @@ each answered 4 times per run, with up to 81,920 tokens per answer. All runs, de
 | unfinished | | 11, 15 | | 16, 18 | 17, 16 |
 | 4B, HMMT 2026: solved | 132 | 84, 84 | **65, 64** | 84, 78 | 86, 83, 88, 86 |
 | unfinished | | 18, 28 | **65, 62** | 27, 27 | 28, 35, 26, 30 |
-| 27B, HMMT 2026: solved | 132 | 112 | not run | 109 | not run |
-| unfinished | | 7 | | 11 | |
-| Qwen4-35B-A3B, HMMT 2026: solved | 132 | not run | 111, 105 (FlashInfer) | 109, 110 | not run |
-| unfinished | | | 13, 15 | 14, 13 | |
+| 27B, HMMT 2026: solved | 132 | 112, 111 | **99** | 109, 108 | not run |
+| unfinished | | 7, 8 | **30** | 11, 11 | |
+| Qwen4-35B-A3B, HMMT 2026: solved | 132 | 118, 109 | 111, 105 (FlashInfer) | 109, 110 | not run |
+| unfinished | | 9, 12 | 13, 15 | 14, 13 | |
 
 Dense bf16 is SGLang's own Triton kernel; with FlashInfer's kernel the 4B solves 63 and 67, with 63 and 60 unfinished. With MTP the dense
 float32 4B solves 85 and 84, with 18 and 24 unfinished ([spec-dec.md](spec-dec.md#hmmt-and-livecodebench)). These two runs also count as dense
@@ -274,28 +274,34 @@ Points against dense float32, paired by problem, with a 95% interval:
 | **dense bf16**, 4B | 33 | **-15.0 ± 8.0** | **+31.4 ± 10.2** |
 | **dense bf16**, 9B | 33 | **-14.8 ± 10.2** | **+26.9 ± 12.3** |
 | **dense bf16**, both models | 33 | **-14.9 ± 8.8** | **+29.2 ± 11.0** |
+| **dense bf16**, 27B (one run) | 33 | **-9.5 ± 8.1** | **+17.0 ± 10.6** |
+| dense bf16, Qwen4-35B-A3B | 33 | -4.2 ± 5.8 | +2.7 ± 4.3 |
 | LeapQuant, 4B | 33 | -0.9 ± 2.9 | +0.4 ± 2.9 |
 | LeapQuant, 9B | 33 | +0.4 ± 3.2 | -0.4 ± 3.4 |
 | LeapQuant, both models | 33 | -0.3 ± 2.5 | +0.0 ± 1.7 |
 | average 16, 4B: int8, bf16, and int8 with MTP and 12 rows | 33 | -1.2 ± 2.9 | +4.0 ± 3.4 |
 | average 16, 9B, both years | 63 | +0.6 ± 3.7 | +1.2 ± 4.4 |
-| average 16, 27B | 33 | -2.3 ± 7.1 | +3.0 ± 4.3 |
-| average 16, Qwen4-35B-A3B, **against dense bf16** | 33 | +1.1 ± 6.8 | -0.4 ± 5.0 |
+| average 16, 27B | 33 | -2.3 ± 5.3 | +2.7 ± 4.0 |
+| average 16, Qwen4-35B-A3B | 33 | -3.0 ± 4.4 | +2.3 ± 2.6 |
+| **average 16 (int8), all four models** | 33 | **-1.7 ± 2.9** | **+1.8 ± 2.7** |
 | average 20, 4B | 33 | +1.1 ± 2.8 | +5.9 ± 3.8 |
 | average 20, 9B, both years | 63 | +1.8 ± 3.1 | +1.8 ± 3.2 |
 | *average 20 against average 16 (int8), both models* | 33 | +2.7 ± 3.5 | +1.8 ± 4.0 |
 
-"Both models" is HMMT 2026. The differences of the two models are averaged for every problem first, since both answer the same 33.
+"Both models" and "all four models" are HMMT 2026. The differences of the models are averaged for every problem first, since all answer the
+same 33. All four models: two int8 runs without MTP and two dense float32 runs each.
 
 - **Ours solves as many problems as dense float32**, as far as these tests can tell. They cannot rule out a loss of a few points: about 3 on the
-  9B, 4 on the 4B, and more on the 27B, which ran once.
+  9B, 4 on the 4B and 7 on the 27B and Qwen4. Over all four models it solves 784 of 1,056 against 802, which is within chance, but a loss of
+  1 or 2 points would look just like this.
 - **On the 4B about 4 points more answers stay unfinished.** That is small, but more than chance. Average 20 does not remove it. On the 9B we
   measure no difference.
 - **Average 20 is not measurably better** (`--state adaptive-u20-rebasis-int8-w8-r16`, 5.8 MiB per request). It only drifts less from
   dense: 0.0026 instead of 0.0047 on the 4B in bf16 ([hmmt-analysis.md](hmmt-analysis.md), section 5).
-- **Dense bf16 loses about 15 points on both models, and GSM8K does not show it** (92.0% against 92.2% on the 4B). The likely reason is that the
+- **Dense bf16 loses about 15 points on the 4B and 9B and about 10 on the 27B, and GSM8K does not show it** (92.0% against 92.2% on the 4B). The likely reason is that the
   whole state is rounded at every token, over tens of thousands of tokens; with MTP it is rounded less often, about every 3.5 tokens, and loses
-  less (4B: 75 and 69 solved). We have not proved this, and have not tested other models or other servers.
+  less (4B: 75 and 69 solved). We have not proved this. On Qwen4 no loss is
+  certain; its answers are less than half as long (21,000 tokens against 47,000 on the 4B). Other servers were not tested.
 
 Memory of the recurrent states per request, in MiB:
 
@@ -1272,9 +1278,9 @@ Milliseconds per decode step (kernels on two GPU streams overlap, so the parts a
 | 512 requests, prompts of 128 tokens: dense | 8.56 | 15.7 | 1.66 | 34.7 |
 | 512 requests, prompts of 128 tokens: ours, int8 | 1.27 | 15.6 | 1.66 | 27.5 |
 
-Every dense run of Qwen4 here has bf16 states; float32 was not run. GSM8K, 1000 problems, paired by problem: dense 96.8%, int8 96.6% (-0.2 ± 0.8), bf16 96.7% (-0.1 ± 0.9). GSM8K is too
-easy to show the losses we found with long answers on Qwen3.5. **On HMMT 2026**, two runs each, int8 solves 109 and 110 of 132, dense 111 and 105:
-+1.1 ± 6.8 points ([table](#the-default-setup-on-hmmt)). LiveCodeBench was not run.
+Dense runs of Qwen4 here have bf16 states, except for two float32 runs of HMMT. GSM8K, 1000 problems, paired by problem: dense 96.8%, int8 96.6% (-0.2 ± 0.8), bf16 96.7% (-0.1 ± 0.9). GSM8K is too
+easy to show the losses we found with long answers on Qwen3.5. **On HMMT 2026**, two runs each, int8 solves 109 and 110 of 132, dense float32 118 and 109
+(ours -3.0 ± 4.4 points) and dense bf16 111 and 105 ([table](#the-default-setup-on-hmmt)). LiveCodeBench was not run.
 
 Against the PyTorch reference (12 prompts, 96 tokens each): share of the server's tokens that it would also pick, and mean
 difference of their log-probabilities:
@@ -1308,7 +1314,7 @@ ahead (MTP) is not supported.
   ranks lose nothing on HMMT holds to about 2 points at average 16 and 4 points at average 12 when states are cut
   at every token: 63 problems and 3 runs per model cannot show less. For the default, cut every 8 tokens, it holds to about 3
   points on the 9B and 4 on the 4B, where about 4 points more answers also stay unfinished.
-- The 27B was tested on HMMT only once per setup, and Kimi Linear only on short math.
+- Kimi Linear was tested only on short math.
 - Uneven ranks are calibrated per model, on the 4B, 9B, 27B and Qwen4-35B-A3B so far, and only built for `rebasis`.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
