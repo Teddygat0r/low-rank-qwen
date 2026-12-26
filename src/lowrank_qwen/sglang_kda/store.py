@@ -1,0 +1,467 @@
+"""KDA states as per-request low-rank factors that are cut back every few tokens: `lowrank_qwen.kda` in the server.
+
+The layout of the pool is that of `sglang_adaptive.delayed`: a few rows `left | right` for what is stored, and one row
+per token since the last fold. Three things differ, all because KDA's gates have one number per head and key coordinate:
+
+* `decays` `[layers, 2, slots, heads, key_dim]` takes the place of `totals`: the product `D` of all gates since the
+  last fold. A token's row is `write | key / D`, and queries and keys are multiplied by `D` before they read
+  anything. All programs of a state read `D` and one of them stores the next, so there are two copies, used in turn.
+* `marks` `[layers, slots]` has one bit per row of the buffer that says whether it is in use, as there is no weight that
+  could mark it as empty, and in bit `COPY` which of the two copies of `D` is current.
+* `D` changes the lengths of the rows and the angles between them, so a fold does not start from a basis. It
+  measures all overlaps anyway; the rows are brought to unit length first, or rows that are nearly forgotten would drown in
+  the ridge of the Cholesky factorisation.
+
+A cut keeps the directions with the most energy, or with `weights` those that matter most later on: a factor per
+value and per key coordinate of every state (`scripts/state_costs.py`). They only take part in measuring the overlaps. What
+is stored are sums of the old rows as they are, so nothing changes for the tokens that read them.
+
+The gate is KDA's own, or with a lower bound that of Kimi K3 (`gate_bound`). Not built: int8. Under one scale
+per 32 numbers, `key / D` would lose the channels that remember next to those that forget. It needs the plain key and `D_j`
+in the buffer, 1.5 times the space.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from lowrank_qwen import adaptive, kda, uneven
+from lowrank_qwen.sglang_adaptive import cuda
+from lowrank_qwen.sglang_adaptive.delayed import APPEND_WARPS, CHUNK, DelayedStore, _drop_weakest, _store_rows
+from lowrank_qwen.sglang_adaptive.kernels import DENSE_ROWS, _round_randomly, gram_schmidt
+from lowrank_qwen.sglang_baselines.kernels import _matmul
+
+COPY = 16  # the bit after those of the longest buffer
+COPY_BIT = tl.constexpr(COPY)  # for kernels
+NEGLIGIBLE_LENGTH = 1e-12  # of a row's `right`, which had length 1 when it was written
+
+
+@triton.jit
+def _load_token(
+    mixed,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    scale,
+    gate_bound,
+    least,
+    i_request,
+    i_head,
+    rows,
+    KEY_HEADS: tl.constexpr,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BOUNDED_GATE: tl.constexpr,
+):
+    """`sglang_adaptive.kernels._load_token` with KDA's gates: `decay` is `[K]` (see `kda.bounded` for `least`)."""
+    i_key_head, o_k = i_head // (HEADS // KEY_HEADS), tl.arange(0, K)
+    row = mixed + i_request * (2 * KEY_HEADS * K + HEADS * V)
+    query = tl.load(row + i_key_head * K + o_k).to(tl.float32)
+    key = tl.load(row + (KEY_HEADS + i_key_head) * K + o_k).to(tl.float32)
+    value = tl.load(row + 2 * KEY_HEADS * K + i_head * V + rows).to(tl.float32)
+    query = query / tl.sqrt(tl.sum(query * query) + 1e-6) * scale
+    key = key / tl.sqrt(tl.sum(key * key) + 1e-6)
+
+    x = tl.load(a + (i_request * HEADS + i_head) * K + o_k).to(tl.float32)
+    x += tl.load(dt_bias + i_head * K + o_k).to(tl.float32)
+    rate = tl.exp(tl.load(A_log + i_head).to(tl.float32))
+    if BOUNDED_GATE:
+        log_decay = gate_bound / (1.0 + tl.exp(-rate * x))
+    else:
+        log_decay = -rate * tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+    decay = tl.exp(tl.maximum(log_decay, least))
+    beta = 1.0 / (1.0 + tl.exp(-tl.load(b + i_request * HEADS + i_head).to(tl.float32)))
+    return query, key, value, decay, beta
+
+
+@triton.jit
+def _append_kernel(
+    mixed,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    out,
+    pool,
+    decays,
+    marks,
+    slots,
+    position,
+    heads,
+    first_rows,
+    ranks,
+    scale,
+    gate_bound,
+    least,
+    n_slots,
+    slot_rows,
+    buffer_row,
+    MEMBERS: tl.constexpr,
+    KEY_HEADS: tl.constexpr,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    PERIOD: tl.constexpr,
+    DENSE: tl.constexpr,
+    ROWS: tl.constexpr,
+    CHUNK: tl.constexpr,
+    BOUNDED_GATE: tl.constexpr,
+):
+    """One token: read the state, append `write | key / D`. For `ROWS` of the `V` value rows of a state per program."""
+    i_state, i_rows = tl.program_id(0) // (V // ROWS), tl.program_id(0) % (V // ROWS)
+    i_request, i_member = i_state // MEMBERS, i_state % MEMBERS
+    i_head = tl.load(heads + i_member)
+    o_k, o_v, o_c = tl.arange(0, K), i_rows * ROWS + tl.arange(0, ROWS), tl.arange(0, CHUNK)
+    p_out = out + (i_request * HEADS + i_head) * V + o_v
+    slot = tl.load(slots + i_request).to(tl.int64)
+    if slot >= 0:
+        query, key, value, decay, beta = _load_token(
+            mixed, a, b, A_log, dt_bias, scale, gate_bound, least, i_request, i_head, o_v,
+            KEY_HEADS, HEADS, K, V, BOUNDED_GATE,
+        )  # fmt: skip
+        mark = tl.load(marks + slot)
+        current = ((mark >> COPY_BIT) & 1).to(tl.int64)
+        p_decay = decays + (slot * HEADS + i_head) * K + o_k
+        decay *= tl.load(p_decay + current * n_slots * HEADS * K)
+        # From here on `D` is part of what reads, and the stored rows count as they are.
+        reader, at = query * decay, key * decay
+
+        first_row = tl.load(first_rows + i_member) + slot * slot_rows
+        if DENSE:
+            stored = tl.load(pool + first_row * (V + K) + o_v[:, None] * K + o_k[None, :]).to(tl.float32)
+            at_query, at_key = tl.sum(stored * reader[None, :], axis=1), tl.sum(stored * at[None, :], axis=1)
+        else:
+            at_query, at_key = tl.zeros([ROWS], dtype=tl.float32), tl.zeros([ROWS], dtype=tl.float32)
+            for start in range(0, tl.load(ranks + i_member), CHUNK):
+                p_rows = pool + (first_row + start + o_c)[:, None] * (V + K)
+                right = tl.load(p_rows + V + o_k[None, :]).to(tl.float32)
+                left = tl.load(p_rows + o_v[None, :]).to(tl.float32)
+                at_query += tl.sum(left * tl.sum(right * reader[None, :], axis=1)[:, None], axis=0)
+                at_key += tl.sum(left * tl.sum(right * at[None, :], axis=1)[:, None], axis=0)
+
+        first_token, filled = buffer_row + slot * slot_rows + i_head * PERIOD, tl.load(position)
+        for start in range(0, filled, CHUNK):
+            present = (((mark >> (start + o_c)) & 1) == 1)[:, None]
+            p_rows = pool + (first_token + start + o_c)[:, None] * (V + K)
+            right = tl.load(p_rows + V + o_k[None, :], mask=present, other=0.0).to(tl.float32)
+            left = tl.load(p_rows + o_v[None, :], mask=present, other=0.0).to(tl.float32)
+            at_query += tl.sum(left * tl.sum(right * reader[None, :], axis=1)[:, None], axis=0)
+            at_key += tl.sum(left * tl.sum(right * at[None, :], axis=1)[:, None], axis=0)
+
+        write = beta * (value - at_key)
+        output = at_query + write * tl.sum(key * query)
+        tl.store(p_out, output.to(out.dtype.element_ty))
+        p_row = pool + (first_token + filled) * (V + K)
+        tl.store(p_row + o_v, write.to(pool.dtype.element_ty))
+        if i_rows == 0:
+            tl.store(p_row + V + o_k, (key / decay).to(pool.dtype.element_ty))
+            tl.store(p_decay + (1 - current) * n_slots * HEADS * K, decay)
+    else:
+        tl.store(p_out, tl.zeros([ROWS], dtype=out.dtype.element_ty))
+
+
+@triton.jit
+def _find(decays, marks, layer, slot, head, pool_slots, HEADS: tl.constexpr, K: tl.constexpr):
+    """Where the current `D` of a state is, and the bits of its buffer."""
+    mark = tl.load(marks + layer * pool_slots + slot)
+    copy = ((mark >> COPY_BIT) & 1).to(tl.int64)
+    return decays + (((layer * 2 + copy) * pool_slots + slot) * HEADS + head) * K, mark
+
+
+@triton.jit
+def _fold_kernel(
+    pool,
+    decays,
+    marks,
+    slots,
+    layers,
+    heads,
+    first_rows,
+    buffer_rows,
+    n_slots,
+    slot_rows,
+    pool_slots,
+    value_weights,
+    key_weights,
+    negligible,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    R: tl.constexpr,
+    PERIOD: tl.constexpr,
+    N: tl.constexpr,
+    KEPT: tl.constexpr,
+    STRIP: tl.constexpr,
+    OUT: tl.constexpr,
+    BF16: tl.constexpr,
+):
+    """Cut `R + PERIOD` rows back to `R`, as `delayed._fold_kernel` does, with every `right` multiplied by `D` first."""
+    i_member, i_slot = tl.program_id(0) // n_slots, tl.program_id(0) % n_slots
+    slot, layer, head = tl.load(slots + i_slot).to(tl.int64), tl.load(layers + i_member), tl.load(heads + i_member)
+    p_decay, tokens = _find(decays, marks, layer, slot, head, pool_slots, HEADS, K)
+    p_value_weights, p_key_weights = value_weights + (layer * HEADS + head) * V, key_weights + (layer * HEADS + head) * K
+    o_n = tl.arange(0, N)
+    is_stored, used = o_n < R, o_n < R + PERIOD
+    is_new = used & ~is_stored & (((tokens >> tl.maximum(o_n - R, 0)) & 1) == 1)
+    first_row = tl.load(first_rows + i_member) + slot * slot_rows
+    buffer_row = tl.load(buffer_rows + i_member) + slot * slot_rows
+    rows, present = tl.where(is_stored, first_row + o_n, buffer_row + (o_n - R)), (is_stored | is_new)[:, None]
+    p_rows = pool + rows[:, None] * (V + K)
+
+    left_gram, right_gram = tl.zeros([N, N], dtype=tl.float32), tl.zeros([N, N], dtype=tl.float32)
+    o_strip = tl.arange(0, STRIP)
+    for start in range(0, V, STRIP):
+        strip = tl.load(p_rows + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
+        strip *= tl.load(p_value_weights + start + o_strip)[None, :]
+        left_gram += _matmul(strip, tl.trans(strip))
+    for start in range(0, K, STRIP):
+        strip = tl.load(p_rows + V + start + o_strip[None, :], mask=present, other=0.0).to(tl.float32)
+        strip *= (tl.load(p_decay + start + o_strip) * tl.load(p_key_weights + start + o_strip))[None, :]
+        right_gram += _matmul(strip, tl.trans(strip))
+    # The lengths go to the left side. Rows that have become negligible count as empty.
+    length = tl.sqrt(tl.sum(tl.where(o_n[:, None] == o_n[None, :], right_gram, 0.0), axis=1))
+    alive = length > negligible
+    left_weight = tl.where(alive, length, 0.0)
+    right_weight = tl.where(alive, 1.0 / tl.where(alive, length, 1.0), 0.0)
+    left_gram *= left_weight[:, None] * left_weight[None, :]
+    right_gram *= right_weight[:, None] * right_weight[None, :]
+
+    to_left, to_right = _drop_weakest(left_gram, right_gram, used, R, PERIOD, N, KEPT)
+    to_left, to_right = to_left * left_weight[None, :], to_right * right_weight[None, :]
+
+    o_r = tl.arange(0, KEPT)
+    is_kept = o_r < R
+    seed = tl.sum(length, axis=0).to(tl.int32, bitcast=True)
+    o_out = tl.arange(0, OUT)
+    p_new = pool + (first_row + o_r)[:, None] * (V + K) + o_out[None, :]
+    for start in range(0, V, OUT):
+        old = tl.load(p_rows + start + o_out[None, :], mask=present, other=0.0).to(tl.float32)
+        new = _matmul(to_left, old)
+        tl.debug_barrier()  # some of the rows just read are overwritten here
+        _store_rows(p_new + start, new, seed, is_kept, BF16)
+    for start in range(0, K, OUT):
+        old = tl.load(p_rows + V + start + o_out[None, :], mask=present, other=0.0).to(tl.float32)
+        new = _matmul(to_right, old * tl.load(p_decay + start + o_out)[None, :])
+        tl.debug_barrier()
+        _store_rows(p_new + V + start, new, seed, is_kept, BF16)
+
+
+@triton.jit
+def _fold_dense_kernel(
+    pool,
+    decays,
+    marks,
+    slots,
+    layers,
+    heads,
+    first_rows,
+    buffer_rows,
+    n_slots,
+    slot_rows,
+    pool_slots,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    PERIOD: tl.constexpr,
+    N: tl.constexpr,
+    ROWS: tl.constexpr,
+    BF16: tl.constexpr,
+):
+    i_state, i_rows = tl.program_id(0) // (V // ROWS), tl.program_id(0) % (V // ROWS)
+    i_member, i_slot = i_state // n_slots, i_state % n_slots
+    slot, layer = tl.load(slots + i_slot).to(tl.int64), tl.load(layers + i_member)
+    p_decay, tokens = _find(decays, marks, layer, slot, tl.load(heads + i_member), pool_slots, HEADS, K)
+    o_n, o_k, o_v = tl.arange(0, N), tl.arange(0, K), i_rows * ROWS + tl.arange(0, ROWS)
+    decay = tl.load(p_decay + o_k)
+    present = (o_n < PERIOD) & (((tokens >> o_n) & 1) == 1)
+    p_rows = pool + (tl.load(buffer_rows + i_member) + slot * slot_rows + o_n)[:, None] * (V + K)
+    left = tl.load(p_rows + o_v[None, :], mask=present[:, None], other=0.0).to(tl.float32)
+    right = tl.load(p_rows + V + o_k[None, :], mask=present[:, None], other=0.0).to(tl.float32)
+    p_stored = pool + (tl.load(first_rows + i_member) + slot * slot_rows) * (V + K) + o_v[:, None] * K + o_k[None, :]
+    stored = tl.load(p_stored).to(tl.float32) * decay[None, :] + _matmul(tl.trans(left), right * decay[None, :])
+    if BF16:
+        tl.store(p_stored, _round_randomly(stored, tl.sum(decay, axis=0).to(tl.int32, bitcast=True)))
+    else:
+        tl.store(p_stored, stored)
+
+
+def layout(config: adaptive.AdaptiveState, path: str, weighted: bool, layers: int, heads: int):
+    """The columns `[layers, heads]` and the weights (or None) of `config`, from what `scripts/state_costs.py --save` wrote."""
+    saved = torch.load(path, weights_only=True) if weighted or config.uneven else None
+    weights = [saved["weights"][side].sqrt() for side in ("values", "keys")] if weighted else None
+    if not config.uneven:
+        return torch.full((layers, heads), config.rank), weights
+    cost = saved["costs"]["weighted" if weighted else "output"]
+    assert len(cost) == layers * heads, f"{path} holds {len(cost)} states, the model has {layers * heads}"
+    return uneven.allocate(cost, config.rank, uneven.ranks_for(config.period, config.rank_16)).view(layers, heads), weights
+
+
+class KdaStore(DelayedStore):
+    """`DelayedStore` for KDA. `decode` takes the raw gates `a` `[requests, heads * key_dim]` and `dt_bias` `[heads * key_dim]`.
+
+    A state may also have `key_dim` columns. Nothing is cut off then, so the result has to be that of dense states:
+    a slow configuration for tests of everything else.
+
+    `weights`: factors for the value coordinates `[layers, heads, value_dim]` and the key coordinates, or None for 1.
+    """
+
+    def __init__(self, pool, key_heads, value_dim, key_dim, columns, period, gate_bound: float | None = None, weights=None):
+        super().__init__(pool, key_heads, value_dim, key_dim, columns, period)
+        # Over 16 tokens `kda.bounded` allows no gate below exp(-5), and 0.7% of an old state is too much to keep.
+        assert period <= 8 or (gate_bound or -torch.inf) >= -5, "16 tokens need gates with a lower bound"
+        del self.totals
+        layers, slots, device = *pool.shape[:2], pool.device
+        self.gate_bound, self.least_log_gate = gate_bound, -kda.LARGEST_LOG[torch.float32] / period
+        self.decays = torch.ones(layers, 2, slots, self.heads, key_dim, device=device)
+        self.marks = torch.zeros(layers, slots, dtype=torch.int32, device=device)
+        if weights is None:
+            weights = (torch.ones(layers, self.heads, dim) for dim in (value_dim, key_dim))
+        # Only their ratios matter; as long as none is above 1, rows do not get longer than `NEGLIGIBLE_LENGTH` assumes.
+        self.weights = [(x / x.amax(-1, keepdim=True)).to(device, torch.float32).contiguous() for x in weights]
+        self.weighted = any((x != 1).any().item() for x in self.weights)
+        # Layer and head of the states in each of `fold_groups`.
+        self.fold_members = {
+            size: [x.to(device) for x in (self.columns == size).nonzero(as_tuple=True)] for size, *_ in self.fold_groups
+        }
+        # For the CUDA kernels: where a state's decays are in slot 0 of the first copy, and the marks of its layer.
+        self.layer_marks = {size: layer * slots for size, (layer, _) in self.fold_members.items()}
+        self.fold_groups = [
+            (size, self.layer_marks[size] * 2 * self.heads + self.fold_members[size][1], *rows)
+            for size, _, *rows in self.fold_groups
+        ]
+
+    def reset(self, slots):
+        slots = slots.long()
+        self.decays[:, :, slots] = 1
+        self.marks[:, slots] = 0
+
+    def after_decode(self, slots):
+        slots = slots.long()
+        self.marks[:, slots] = (self.marks[:, slots] ^ (1 << COPY)) | (1 << (self.steps % self.period))
+        super().after_decode(slots)
+
+    def decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out):
+        if "decode" in cuda.ENABLED:
+            from lowrank_qwen.sglang_adaptive.cuda.decode import decode
+
+            return decode(self, layer, mixed, a, b, A_log, dt_bias, slots, out)
+        self.append(layer, self.append_groups[layer], mixed, a, b, A_log, dt_bias, slots, out)
+
+    def append(self, layer, groups, mixed, a, b, A_log, dt_bias, slots, out):
+        requests, heads, value_dim = out.shape
+        assert a.shape == (requests, heads * self.key_dim) and dt_bias.shape == (heads * self.key_dim,)
+        assert b.shape == (requests, heads) and mixed.is_contiguous() and a.is_contiguous() and b.is_contiguous()
+        for dense, members, first_rows, ranks in groups:
+            rows = DENSE_ROWS if dense else value_dim
+            _append_kernel[(requests * len(members) * (value_dim // rows),)](
+                *(mixed, a, b, A_log, dt_bias, out, self.pool, self.decays[layer], self.marks[layer]),
+                *(slots, self.position, members, first_rows, ranks, self.key_dim**-0.5, self.gate_bound or 0.0),
+                *(self.least_log_gate, self.pool.shape[1], self.slot_rows),
+                self.layer_buffers[layer],
+                MEMBERS=len(members),
+                KEY_HEADS=self.key_heads,
+                HEADS=heads,
+                K=self.key_dim,
+                V=value_dim,
+                PERIOD=self.period,
+                DENSE=dense,
+                ROWS=rows,
+                CHUNK=CHUNK,
+                BOUNDED_GATE=self.gate_bound is not None,
+                num_warps=APPEND_WARPS,
+            )
+
+    def fold(self, slots):
+        if "fold" in cuda.ENABLED:
+            from lowrank_qwen.sglang_adaptive.cuda.fold import fold
+
+            fold(self, slots)
+        else:
+            for group in self.fold_groups:
+                self.fold_group(group, slots)
+        self.reset(slots)
+
+    def fold_group(self, group, slots):
+        size, _, first_rows, buffer_rows, _ = group
+        if size == self.key_dim:
+            self._fold_exactly(first_rows, buffer_rows, slots)
+            return
+        inputs = (self.pool, self.decays, self.marks, slots)
+        inputs += (*self.fold_members[size], first_rows, buffer_rows, len(slots), self.slot_rows, self.pool.shape[1])
+        sizes = dict(HEADS=self.heads, K=self.key_dim, V=self.value_dim, PERIOD=self.period)
+        sizes |= dict(BF16=self.pool.dtype == torch.bfloat16)
+        programs = len(first_rows) * len(slots)
+        if size == uneven.DENSE:
+            programs *= self.value_dim // DENSE_ROWS
+            _fold_dense_kernel[(programs,)](*inputs, **sizes, N=max(self.period, 8), ROWS=DENSE_ROWS, num_warps=1)
+        else:
+            rows, kept = (1 << (n - 1).bit_length() for n in (size + self.period, max(size, 4)))
+            sizes |= dict(R=size, N=rows, KEPT=kept, STRIP=8, OUT=32 if rows <= 16 else 16)
+            _fold_kernel[(programs,)](*inputs, *self.weights, NEGLIGIBLE_LENGTH, **sizes, num_warps=1)
+
+    def _fold_exactly(self, first_rows, buffer_rows, slots):
+        """Fold states of `key_dim` columns: one per key coordinate."""
+        layer, head = self.fold_members[self.key_dim]
+        decay = self._decays(slice(None), slots).transpose(1, 2)[layer, head]
+        index = self._rows(first_rows, self.key_dim, slots)
+        states = self._product(self._read(index), decay)
+        states += self._buffered(buffer_rows, slots, decay, self.marks[layer])
+        self._write_rows(index, *self._by_coordinate(states))
+
+    def _by_coordinate(self, states):
+        return states, torch.eye(self.key_dim, device=states.device).expand(*states.shape[:-2], -1, -1)
+
+    def _write_rows(self, index, left, right):
+        stored = adaptive.round_factors(torch.cat([left, right], dim=-2).mT.float(), self.pool.dtype)
+        self.pool.view(-1, self.row)[index] = stored.to(self.pool.dtype)
+
+    def _decays(self, layers: slice, slots: torch.Tensor) -> torch.Tensor:
+        """The current `D` `[layers, requests, heads, key_dim]`."""
+        decays, slots = self.decays[layers], slots.long()
+        layer = torch.arange(len(decays), device=slots.device)[:, None]
+        return decays[layer, (self.marks[layers][:, slots].long() >> COPY) & 1, slots]
+
+    def _product(self, rows, decay):
+        """The states `[..., value_dim, key_dim]` that `rows` `[..., rows, value_dim + key_dim]` add up to."""
+        return rows[..., : self.value_dim].mT @ (rows[..., self.value_dim :] * decay[..., None, :])
+
+    def _buffered(self, buffer_rows, slots, decay, marks):
+        """What the buffers add to the states, whose `marks` are `[states, slots]`."""
+        present = (marks[:, slots.long(), None] >> torch.arange(self.period, device=slots.device)) & 1 == 1
+        rows = self._read(self._rows(buffer_rows, self.period, slots))  # [states, requests, period, ...]
+        return self._product(rows.where(present[..., None], 0.0), decay)
+
+    def expand(self, layers, slots):
+        decays = self._decays(layers, slots).transpose(1, 2)  # [layers, heads, requests, key_dim]
+        dense = torch.empty(*decays.shape[:3], self.value_dim, self.key_dim, device=self.pool.device)
+        for size, layer, head in self._members(layers):
+            stored, decay = self._read(self._rows(self.first_rows[layers][layer, head], size, slots)), decays[layer, head]
+            if size == uneven.DENSE:
+                states = stored.reshape(*stored.shape[:2], self.value_dim, self.key_dim) * decay[..., None, :]
+            else:
+                states = self._product(stored, decay)
+            buffer_rows, marks = self.buffer_rows[layers][layer, head], self.marks[layers][layer]
+            dense[layer, head] = states + self._buffered(buffer_rows, slots, decay, marks)
+        return dense.transpose(1, 2)
+
+    def compress(self, layers, slots, dense):
+        dense = dense.transpose(1, 2)
+        for size, layer, head in self._members(layers):
+            states, index = dense[layer, head], self._rows(self.first_rows[layers][layer, head], size, slots)
+            if size == uneven.DENSE:
+                stored = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)
+                self.pool.view(-1, self.row)[index] = stored.reshape(*index.shape, self.row)
+            elif size == self.key_dim:
+                self._write_rows(index, *self._by_coordinate(states))
+            else:
+                on_values, on_keys = (x[layers][layer, head][:, None] for x in self.weights)
+                weighted = states * on_values[..., None] * on_keys[..., None, :]
+                left, right = adaptive.factor(weighted, size, orthonormal=gram_schmidt)
+                self._write_rows(index, left / on_values[..., None], right / on_keys[..., None])
+        slots = slots.long()
+        self.decays[layers][:, :, slots] = 1
+        self.marks[layers][:, slots] = 0
