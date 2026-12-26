@@ -1,7 +1,7 @@
 """What every SGLang plug-in with its own recurrent-state format has in common.
 
 A plug-in describes its format as a `StateStore` and calls `install`. From then on, for every
-Gated DeltaNet model (Qwen3.5 and relatives):
+Gated DeltaNet model (Qwen3.5, Qwen4 and relatives):
 
 * decoding goes through `StateStore.decode`, one token per request and layer;
 * prompts run through SGLang's stock kernel on dense states that exist only during that
@@ -11,8 +11,14 @@ Gated DeltaNet model (Qwen3.5 and relatives):
   recorded CUDA graph, for formats that tidy up their states every few tokens.
 
 So two formats differ in nothing but the store, which is what makes them comparable. Importing
-this module changes nothing. Not supported: speculative decoding, and prefix caching of
-recurrent states (start the server with `--disable-radix-cache`).
+this module changes nothing. Not supported: prefix caching of recurrent states (start the
+server with `--disable-radix-cache`).
+
+With speculative decoding a step of the server runs several tokens per request and keeps only the
+first ones (a *check*). A store that can do that has `StateStore.before_check`, `check` and `accept`.
+SGLang then saves three vectors per token and, once it knows how many are accepted, applies those to
+the states (`_reconstruct_ssm_from_tuples`); `accept` takes the place of this. SGLang itself takes
+care of the short convolution in front of the states. Only for chains of guesses, not for trees.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from collections.abc import Callable
 import torch
 from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
 from sglang.kernels.ops.attention.fla.fused_recurrent import fused_recurrent_gated_delta_rule_packed_decode
+from sglang.srt.layers.attention import hybrid_linear_attn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.mem_cache.memory_pool import MambaPool
@@ -72,6 +79,25 @@ class StateStore:
 
     def after_decode(self, slots: torch.Tensor) -> None:
         """Called after every decode step, with the slots that took part."""
+
+    def after_prompt(self, requests: list[str]) -> None:
+        """Called after every pass over prompts or parts of them, with the names of the requests."""
+
+    def before_check(self, requests: list[str], slots: Callable[[], torch.Tensor]) -> None:
+        """Called before every check of guessed tokens, with the requests that take part; `slots()` looks up theirs."""
+        raise NotImplementedError("this state format does not support speculative decoding")
+
+    def check(self, layer: int, mixed, a, b, A_log, dt_bias, slots, out) -> None:
+        """Run the same number of tokens per request through layer `layer`. `accept` may take back the last ones.
+
+        `mixed`, `a`, `b` and `out` have the tokens of the first request, then those of the second, and so on. The rest
+        is as in `decode`.
+        """
+        raise NotImplementedError("this state format does not support speculative decoding")
+
+    def accept(self, slots: torch.Tensor, last: torch.Tensor) -> None:
+        """Of the last check keep tokens 0 to `last` `[requests]`, in all layers."""
+        raise NotImplementedError("this state format does not support speculative decoding")
 
 
 class DenseStore(StateStore):
@@ -130,6 +156,19 @@ class PromptStates:
             self.dense = None
 
 
+def side_by_side(*parts: torch.Tensor) -> torch.Tensor:
+    """`parts` `[tokens, heads, dim]` as one tensor `[tokens, all their numbers]`.
+
+    SGLang cuts queries, keys and values out of such a tensor, so this puts them together again without a copy.
+    """
+    first, widths = parts[0], [x[0].numel() for x in parts]
+    places = [(x.data_ptr() - first.data_ptr()) // x.element_size() for x in parts]
+    rows = all(x.stride() == (sum(widths), x.shape[2], 1) for x in parts)
+    if rows and places == [sum(widths[:i]) for i in range(len(parts))]:
+        return first.as_strided((len(first), sum(widths)), (sum(widths), 1))
+    return torch.cat([x.flatten(1) for x in parts], dim=1)
+
+
 class StoreGDNKernel(TritonGDNKernel):
     """SGLang's Gated DeltaNet kernel interface on top of a `StateStore`."""
 
@@ -175,28 +214,44 @@ class StoreGDNKernel(TritonGDNKernel):
         # No per-chunk states are returned: there is nothing the backend could cache from them.
         return output, None, None
 
-    def target_verify(self, *args, **kwargs):
-        raise NotImplementedError("speculative decoding is not supported with a custom state format")
+    def target_verify(
+        self, A_log, dt_bias, q, k, v, a, b, *, cache_indices, query_start_loc, retrieve_parent_token, **kwargs
+    ):
+        assert retrieve_parent_token is None, "trees of guesses are not supported, only chains"
+        slots, out = cache_indices[: len(query_start_loc) - 1], torch.empty(v.shape, dtype=v.dtype, device=v.device)
+        gates = (x.reshape(v.shape[1:3]).contiguous() for x in (a, b))
+        self.store.check(self.layer_index, side_by_side(q[0], k[0], v[0]), *gates, A_log, dt_bias, slots, out[0])
+        return out
 
 
-def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], StateStore]) -> None:
+def install(
+    name: str,
+    make_store: Callable[[torch.Tensor, PretrainedConfig], StateStore],
+    backend: type = GDNAttnBackend,
+    kernel_type: type = StoreGDNKernel,
+) -> None:
     """Keep all Gated DeltaNet states of the model SGLang is about to load in `make_store(pool, config)`.
 
-    `config` is the text model's configuration (`linear_num_key_heads` and so on).
+    `config` is the text model's configuration (`linear_num_key_heads` and so on). Other kinds of linear attention
+    name their `backend` in SGLang and a `kernel_type` with the attributes of `StoreGDNKernel` (`sglang_kda.plugin`).
     """
 
-    backend = GDNAttnBackend
     init, decode_layer, extend_layer = backend.__init__, backend.forward_decode, backend.forward_extend
     forward, clear_slots = ModelRunner._forward_raw, MambaPool.clear_slots
+    stores = []  # the one that this server makes
 
     @functools.wraps(init)
     def backend_init(self, model_runner):
         init(self, model_runner)
+        if hasattr(self.state_pool, "state_store"):
+            return  # the head that guesses shares the pool of the model, but has no recurrent states of its own
         store = make_store(self.state_pool.mamba_cache.temporal, model_runner.model_config.hf_text_config)
         # Other kinds of pool clear their slots with a method of their own, which would skip `store.reset`.
         assert type(self.state_pool) is MambaPool, type(self.state_pool)
         self.state_pool.state_store = model_runner.state_store = store
-        kernels, kernel = self.kernel_dispatcher, StoreGDNKernel()
+        assert not stores, "two models with recurrent states"
+        stores.append(store)
+        kernels, kernel = self.kernel_dispatcher, kernel_type()
         kernels.decode_kernel = kernels.extend_kernel = kernels.verify_kernel = kernels.tree_verify_kernel = kernel
         kernels.supports_packed_decode, kernel.store = True, store
         # SGLang only warns when an external model package fails to import and then serves the
@@ -213,21 +268,34 @@ def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], St
         if forward_batch.mamba_track_mask is not None:
             # SGLang would snapshot recurrent states for its prefix cache.
             raise NotImplementedError("custom state formats cannot be prefix-cached; start with --disable-radix-cache")
-        kernel = self.kernel_dispatcher.extend_kernel
+        kernel = self.kernel_dispatcher.extend_kernel  # also checks the guesses
         kernel.layer_index = self.req_to_token_pool.mamba_map[layer.layer_id]
-        if kernel.layer_index == 0:
+        if kernel.layer_index == 0 and not forward_batch.forward_mode.is_target_verify():
             state_bytes = layer.num_v_heads * layer.head_v_dim * layer.head_k_dim * 4
             kernel.prompt_states = PromptStates(kernel.store, self.forward_metadata.mamba_cache_indices, state_bytes)
         return extend_layer(self, layer, forward_batch, *args, **kwargs)
 
     @functools.wraps(forward)
     def forward_raw(self, forward_batch, *args, **kwargs):
-        if not forward_batch.forward_mode.is_decode():
+        mode, store = forward_batch.forward_mode, getattr(self, "state_store", None)
+        if store is None or mode.is_idle():  # the head that guesses is a model of its own, without recurrent states
             return forward(self, forward_batch, *args, **kwargs)
-        self.state_store.before_decode()
+        if mode.is_decode():
+            store.before_decode()
+        elif mode.is_target_verify():
+            slots_of = self.req_to_token_pool.get_mamba_indices
+            store.before_check(forward_batch.rids, lambda: slots_of(forward_batch.req_pool_indices))
         output = forward(self, forward_batch, *args, **kwargs)
-        self.state_store.after_decode(self.req_to_token_pool.get_mamba_indices(forward_batch.req_pool_indices))
+        if mode.is_decode():
+            store.after_decode(self.req_to_token_pool.get_mamba_indices(forward_batch.req_pool_indices))
+        elif not mode.is_target_verify():
+            store.after_prompt(forward_batch.rids)
         return output
+
+    def accept_tokens(ssm_states, u, k, g, slots, rows, last_accepted, dest_indices=None, **kwargs):
+        (store,) = stores
+        assert ssm_states is store.pool and dest_indices is None
+        store.accept(slots, last_accepted)
 
     @functools.wraps(clear_slots)
     def clear_and_reset(self, slots):
@@ -239,3 +307,5 @@ def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], St
     backend._prefill_graph_extend_supported = lambda self: False
     backend.__init__, backend.forward_decode, backend.forward_extend = backend_init, forward_decode, forward_extend
     ModelRunner._forward_raw, MambaPool.clear_slots = forward_raw, clear_and_reset
+    assert hasattr(hybrid_linear_attn_backend, "_reconstruct_ssm_from_tuples"), "another version of SGLang"
+    hybrid_linear_attn_backend._reconstruct_ssm_from_tuples = accept_tokens

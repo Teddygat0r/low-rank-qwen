@@ -8,7 +8,7 @@ Start the server with
 
 SGLang imports every module of its "external model package" in the process that owns the
 model, before the model and its memory pools are built. Importing this module changes two
-things for Qwen3.5 (the model weights and everything else stay stock; `lowrank_qwen.sglang_states`
+things for Qwen3.5 and Qwen4 (the model weights and everything else stay stock; `lowrank_qwen.sglang_states`
 does the wiring):
 
 * Each request's recurrent-state slot shrinks from `[heads, value_dim, key_dim]` to the two
@@ -24,28 +24,34 @@ heads and columns lose their meaning: a slot is one stretch of memory per layer,
 `UnevenStore` knows where in it each state lies. They need the costs that
 `lowrank_qwen.calibrate` measures, in the file named by `LOWRANK_QWEN_RANKS` (`uneven.cost_file`).
 
-Otherwise no calibration and no basis file are needed. Not supported: speculative decoding, and
-prefix caching of recurrent states (hence `--disable-radix-cache`). The `svd` rule calls a
-solver, which cannot be recorded into a CUDA graph: add `--disable-decode-cuda-graph --disable-prefill-cuda-graph` for it.
+Otherwise no calibration and no basis file are needed. Not supported: prefix caching of
+recurrent states (hence `--disable-radix-cache`). The `svd` rule calls a solver, which cannot be
+recorded into a CUDA graph: add `--disable-decode-cuda-graph --disable-prefill-cuda-graph` for it.
 `python -m lowrank_qwen.serve` sets all of this.
+
+Speculative decoding (`--speculative-algorithm NEXTN --speculative-eagle-topk 1`, in our scripts `-mtp3` after the name
+of the configuration) works with states that are cut back every few tokens (`guessing.py`); int8 needs the CUDA kernels.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 
 import torch
 import torch.nn.functional as F
-from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
+from sglang.srt.configs.qwen3_next import Qwen3NextConfig  # what Qwen3.5 and Qwen4 inherit the state layout from
+from sglang.srt.runtime_context import get_spec
 
 # The reference model's own normalisation, which is also what the stock kernels compute.
 from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
 
 from lowrank_qwen import adaptive, sglang_states, uneven
 from lowrank_qwen.adaptive import AdaptiveState
-from lowrank_qwen.sglang_adaptive import kernels
-from lowrank_qwen.sglang_adaptive.delayed import DelayedStore
+from lowrank_qwen.sglang_adaptive import cuda, kernels
+from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
+from lowrank_qwen.sglang_adaptive.guessing import GuessingStore
 
 CONFIG_ENV = "LOWRANK_QWEN_ADAPTIVE"
 RANKS_ENV = "LOWRANK_QWEN_RANKS"
@@ -204,31 +210,38 @@ class UnevenStore(sglang_states.StateStore):
             self.pool.view(-1)[numbers] = rounded.reshape(numbers.shape)
 
 
-_dense_cache_params = Qwen3_5TextConfig.mamba2_cache_params.fget
+_dense_cache_params = Qwen3NextConfig.mamba2_cache_params.fget
 
 
-def _factored_cache_params(config: Qwen3_5TextConfig):
+def _factored_cache_params(config: Qwen3NextConfig):
     """State-pool layout holding both factors of every recurrent state."""
     params = _dense_cache_params(config)
     heads, value_dim, key_dim = params.shape.temporal  # the kernels store a state as [head, value, key]
-    factored = dataclasses.replace(params.shape, temporal=(heads, value_dim + key_dim, CONFIG.columns))
-    dtype = dataclasses.replace(params.dtype, temporal=CONFIG.dtype)
+    int8 = CONFIG.dtype == torch.int8  # packed into bfloat16 numbers
+    row = INT8_ROW if int8 else value_dim + key_dim
+    factored = dataclasses.replace(params.shape, temporal=(heads, row, CONFIG.columns))
+    dtype = dataclasses.replace(params.dtype, temporal=torch.bfloat16 if int8 else CONFIG.dtype)
     return dataclasses.replace(params, shape=factored, dtype=dtype)
 
 
-def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> sglang_states.StateStore:
+def _make_store(pool: torch.Tensor, config: Qwen3NextConfig) -> sglang_states.StateStore:
     shape = (len(pool), config.linear_num_value_heads)
     sizes = (config.linear_num_key_heads, config.linear_value_head_dim, config.linear_key_head_dim)
     if CONFIG.uneven:
-        columns = uneven.load_columns(os.environ[RANKS_ENV], CONFIG.rank, *shape, CONFIG.period)
+        columns = uneven.load_columns(os.environ[RANKS_ENV], CONFIG.rank, *shape, CONFIG.period, CONFIG.rank_16)
     else:
         columns = torch.full(shape, CONFIG.rank)
     if CONFIG.period > 1:
-        return DelayedStore(pool, *sizes, columns, CONFIG.period, CONFIG.rule)
+        logging.getLogger(__name__).info("Kernels in plain CUDA: %s", ", ".join(sorted(cuda.ENABLED)) or "none")
+        delayed = (pool, *sizes, columns, CONFIG.period, CONFIG.rule, CONFIG.dtype == torch.int8)
+        if tokens := get_spec().speculative_num_draft_tokens:  # what it guesses, and the token before
+            logging.getLogger(__name__).info("Checks of %d tokens per request", tokens)
+            return GuessingStore(*delayed, tokens=tokens)
+        return DelayedStore(*delayed)
     if CONFIG.uneven:
         return UnevenStore(pool, *sizes, columns)
     return AdaptiveStore(pool, config.linear_num_key_heads, config.linear_value_head_dim, CONFIG.rule, CONFIG.rank)
 
 
-Qwen3_5TextConfig.mamba2_cache_params = property(_factored_cache_params)
+Qwen3NextConfig.mamba2_cache_params = property(_factored_cache_params)
 sglang_states.install(CONFIG.name, _make_store)

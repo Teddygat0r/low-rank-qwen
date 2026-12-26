@@ -117,9 +117,7 @@ def costs_of(model, tokens: torch.Tensor, every: int, draws: int = 1) -> dict[st
     def recording(i):
         def rule(query, key, value, *, g, beta, **kwargs):
             output, state = originals[i](query, key, value, g=g, beta=beta, **kwargs)
-            if (
-                i in seen
-            ):  # the backward pass runs the layer again (`save_memory`); only the first output gets a gradient
+            if i in seen:  # run again by the backward pass (`save_memory`); only the first output gets a gradient
                 return output, state
             seen[i] = [x[0].detach() for x in (query, key, value, g, beta)] + [output]
             return output, state
@@ -128,9 +126,10 @@ def costs_of(model, tokens: torch.Tensor, every: int, draws: int = 1) -> dict[st
 
     for i, layer in layers.items():
         layer.chunk_gated_delta_rule = recording(i)
+    # The weights need no gradient, so it has to start behind them.
+    start = model.model.embed_tokens.register_forward_hook(lambda module, args, output: output.requires_grad_())
     try:
-        embedded = model.model.embed_tokens(tokens[None]).detach().requires_grad_()
-        logits = model(inputs_embeds=embedded, use_cache=False).logits[0].float()
+        logits = model(tokens[None], use_cache=False).logits[0].float()
         log_p = logits.log_softmax(-1)
         drawn = torch.multinomial(log_p.detach().exp(), draws, replacement=True)
         outputs = [seen[i][5] for i in layers]
@@ -141,9 +140,10 @@ def costs_of(model, tokens: torch.Tensor, every: int, draws: int = 1) -> dict[st
             per_layer = torch.autograd.grad(score, outputs, retain_graph=draw < draws - 1)
             gradients.append(torch.stack([g[0, read_at] for g in per_layer], dim=1).double())
     finally:
+        start.remove()
         for i, layer in layers.items():
             layer.chunk_gated_delta_rule = originals[i]
-    del logits, log_p, embedded, outputs, per_layer, score
+    del logits, log_p, outputs, per_layer, score
     gradients = torch.stack(gradients)
 
     with torch.no_grad():
