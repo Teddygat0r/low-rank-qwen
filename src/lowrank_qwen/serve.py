@@ -1,10 +1,12 @@
 """Serve a Qwen3.5 model with SGLang and per-request low-rank states.
 
     python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
+    python -m lowrank_qwen.serve --state adaptive-u16-rebasis-bf16 --model-path Qwen/Qwen3.5-4B
     python -m lowrank_qwen.serve --state adaptive-r16-rebasis-bf16 --model-path Qwen/Qwen3.5-27B
 
 `--state` names the state format (`lowrank_qwen.adaptive.AdaptiveState`). Everything else goes to
-`sglang.launch_server` as it is.
+`sglang.launch_server` as it is. The default format needs an H100 or H200; the formats of the other two
+examples do not.
 """
 
 from __future__ import annotations
@@ -20,8 +22,17 @@ import torch
 from lowrank_qwen import uneven
 from lowrank_qwen.adaptive import AdaptiveState
 
-DEFAULT_STATE = "adaptive-u16-rebasis-bf16"
+DEFAULT_STATE = "adaptive-u16-rebasis-int8-w8-r16"
+WITHOUT_CUDA = "adaptive-u16-rebasis-bf16"
+"""Average rank 16 too, but written back at every token, by Triton kernels, which are compiled for the GPU at hand."""
+
 PLUGIN = "lowrank_qwen.sglang_adaptive"
+
+
+def cuda_kernels(config: AdaptiveState) -> str:
+    """Which steps run on the kernels in `sglang_adaptive/cuda/`; the others, and all other formats, run on Triton's."""
+    built = config.period in (4, 8) and config.rule == "rebasis" and config.dtype != torch.float32
+    return "decode,fold" if built else ""
 
 
 def server_command(state: str, model: str, extra: list[str]) -> tuple[dict[str, str], list[str]]:
@@ -29,11 +40,15 @@ def server_command(state: str, model: str, extra: list[str]) -> tuple[dict[str, 
     config = AdaptiveState.parse(state)
     if config is None:
         raise ValueError(f"{state!r} is not a state format, expected a name like {DEFAULT_STATE}")
-    environment = {"SGLANG_EXTERNAL_MODEL_PACKAGE": PLUGIN, "LOWRANK_QWEN_ADAPTIVE": state}
+    environment = {
+        "SGLANG_EXTERNAL_MODEL_PACKAGE": PLUGIN,
+        "LOWRANK_QWEN_ADAPTIVE": state,
+        "LOWRANK_QWEN_CUDA": cuda_kernels(config),
+    }
     if config.uneven:
         environment["LOWRANK_QWEN_RANKS"] = str(uneven.cost_file(model).resolve())
     flags = ["--disable-radix-cache"]  # prefix caching of recurrent states is not supported
-    if config.dtype == torch.bfloat16:
+    if config.dtype != torch.float32:  # int8 states are packed into bfloat16 numbers
         flags += ["--mamba-ssm-dtype", "bfloat16"]
     if config.rule == "svd":  # its solver cannot be recorded into a CUDA graph
         flags += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
@@ -52,8 +67,17 @@ def main() -> None:
     os.environ.update(environment)
     # SGLang compiles kernels at startup with the `ninja` of this environment.
     os.environ["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"
+    if environment["LOWRANK_QWEN_CUDA"]:
+        from lowrank_qwen.sglang_adaptive.cuda.launch import check_machine  # reads the environment
+
+        try:
+            check_machine()
+        except RuntimeError as error:
+            parser.error(f"cannot serve {args.state}: {error}. Without these kernels: --state {WITHOUT_CUDA}")
     # SGLang only warns when a plug-in fails to import, and then serves dense states. Fail here instead.
     importlib.import_module(f"{PLUGIN}.gdn_adaptive")
+    ranks = environment.get("LOWRANK_QWEN_RANKS")
+    print(f"State format: {args.state}" + (f", ranks from {ranks}" if ranks else ""), flush=True)
     os.execv(command[0], command)
 
 
