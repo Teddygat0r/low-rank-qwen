@@ -197,10 +197,13 @@ scripts in `slurm/` with `LOWRANK_QWEN_CUDA=decode,fold`; they replace the Trito
 
 | requests at once | MiB per request | 1 | 8 | 32 | 128 | 256 | 512 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| average 16, bf16 | 9.0 | 0.071 | 0.092 | 0.164 | 0.442 | 0.776 | 1.439 |
-| **the same with rank 16** (`-r16`) | 9.0 | 0.072 | 0.093 | 0.169 | 0.460 | 0.805 | 1.495 |
-| average 16, int8 | 5.0 | 0.074 | 0.086 | 0.133 | 0.325 | 0.548 | 0.992 |
-| **the same with rank 16** (`-r16`) | 5.0 | 0.074 | 0.086 | 0.141 | 0.347 | 0.588 | 1.079 |
+| average 16, bf16 | 9.0 | 0.065 | 0.089 | 0.158 | 0.428 | 0.759 | 1.419 |
+| **the same with rank 16** (`-r16`) | 9.0 | 0.065 | 0.091 | 0.162 | 0.443 | 0.787 | 1.475 |
+| average 16, int8 | 5.0 | 0.068 | 0.078 | 0.124 | 0.308 | 0.525 | 0.960 |
+| **the same with rank 16** (`-r16`) | 5.0 | 0.069 | 0.081 | 0.130 | 0.324 | 0.555 | 1.040 |
+
+(`scripts/buffer_speed.py`. The server results on this page used the kernels before the last change, which were 1 to 10% slower and compute
+the same bit for bit. [What limits them](#what-limits-the-kernels).)
 
 - **"With rank 16" adds a size to choose from**; the memory stays the same. On the 4B, 768 states get rank 4 / 8 / 16 / dense in
   the numbers 238 / 177 / 264 / 89 instead of 270 / 369 / - / 129. In the server it costs at most 1.5% of the decode speed and about 5%
@@ -400,6 +403,29 @@ GPU can sustain:
 - **Folding low-rank states is limited by scratch memory**, where the matrix products exchange rows between threads.
   Smaller stored numbers would not speed it up; fewer or smaller products would.
 
+These are the Triton kernels. The [ones in CUDA](#kernels-in-cuda-int8-and-rank-16) at average 16 with rank 16, before and after
+all loads were moved to the front (Nsight Compute; reads are layers 0, 5, 12 and 20 with a half-full buffer; the share is of the
+4.27 TB/s that we measured):
+
+| | requests | before: time | main memory | after: time | main memory |
+|---|---:|---:|---:|---:|---:|
+| read, int8 | 256 | 95 µs | 63% | 85 µs | **70%** |
+| read, int8 | 512 | 160 µs | 74% | 146 µs | **81%** |
+| read, bf16 | 256 | 130 µs | 80% | 122 µs | **85%** |
+| write-back, int8: ranks 4, 8, 16, dense | 256 | 188, 169, 550, 236 µs | 36, 43, 32, 81% | unchanged | |
+
+- **The share depends on how much a launch reads.** FlashInfer's kernel (dense, fp32) reaches 94% at 256 requests, where it moves
+  about 20 times as much as one of our launches, but 52% at 16 and 76% at 32. A launch costs about 3 µs on top of its bytes, and
+  we need 24 short ones per token.
+- **Small loads used to come too late.** Threads waited for the query, key, value and gates, hardly ever for the state. Now a
+  thread starts all its loads before it calculates.
+- **Now memory and arithmetic are level.** Per token at 256 requests in int8, loading alone takes 0.29 ms, calculating alone 0.32, both
+  together 0.41. Even when no thread waits for any load, the two together take 0.385. So loading the next states early could gain at
+  most 7% (4% in bf16); a model of the kernel says 2 to 3.5%, and nothing up to 32 requests. We did not build it.
+- **The write-back of low-rank states is limited by its instructions**, about half of which are the cut. More states at a time, with
+  fewer registers each, made rank 16 6 to 15% slower. A cut that costs nothing would save 8.5% of the time per token, one at half
+  the cost about 4%, or 0.3% of a step in the server (all int8, 256 requests).
+
 ### Other engines, small batches and long prompts
 
 Decode speed of Qwen3.5-4B on one H200, tokens per second (`scripts/experiments.sh speed`, then
@@ -486,18 +512,18 @@ could not run: [published_kernels.md](published_kernels.md).
 | LeapQuant, int8 | 20.3 | 0.183 | 0.246 | 0.455 | 1.17 | 2.09 | 3.99 | 0.5% |
 | ReplaySSM authors, fp8, **reading only** | 44.0 | 0.113 | 0.142 | 0.251 | 0.732 | 1.34 | 2.71 | 2.0% |
 | *low rank, written every 8 tokens* | | | | | | | | |
-| **ours, average 16, bf16** | 9.0 | 0.069 | 0.090 | 0.163 | 0.442 | 0.777 | 1.44 | 0.5% |
-| **ours, average 16, int8** | 5.0 | 0.073 | 0.085 | 0.132 | 0.323 | 0.545 | 0.990 | 1.8% |
+| **ours, average 16, bf16** | 9.0 | 0.064 | 0.088 | 0.158 | 0.427 | 0.760 | 1.42 | 0.5% |
+| **ours, average 16, int8** | 5.0 | 0.068 | 0.078 | 0.124 | 0.305 | 0.526 | 0.959 | 1.8% |
 
-(Ours without rank 16. With it, int8 takes 0.588 ms at 256 requests and bf16 0.805: [table](#kernels-in-cuda-int8-and-rank-16).)
+(Ours without rank 16. With it, int8 takes 0.555 ms at 256 requests and bf16 0.787: [table](#kernels-in-cuda-int8-and-rank-16).)
 
 - **Error**: distance of the output from the same recurrence in float64, after 64 to 96 tokens. The inputs have few
   directions, so that our cut loses nothing and only rounding is left. On fully random inputs a low rank cannot work: ours is
   then 60% off, while the others stay within 0.3 points of the column. Real text is in between: see the accuracy tests above.
 - **From 8 requests on nothing is faster than ours.** The nearest complete kernel is LeapQuant, 2.7x slower at 256
-  requests. Reading the authors' fp8 states takes 1.7x as long as our whole step, and their kernel that writes them
+  requests. Reading the authors' fp8 states takes 1.8x as long as our whole step, and their kernel that writes them
   needs a Blackwell GPU.
-- **With one request FlashInfer is faster**, 0.056 against 0.069 ms. That is time to start a kernel, not to move states, and
+- **With one request FlashInfer is faster**, 0.056 against 0.064 ms. That is time to start a kernel, not to move states, and
   0.4% of a step of about 3 ms.
 - **Every kernel that writes a full state each token is limited by main memory**: at 256 requests that takes at least
   6.0 ms in fp32 and 3.0 ms in bf16 at the 4.27 TB/s we measured. The best are at 6.30 and 3.48 ms. Reading

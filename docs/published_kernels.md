@@ -111,9 +111,9 @@ directions per head (only rounding is left) and for fully random ones (which no 
 | contest: Weili-0234, cuTile, fp32 | 48.0 | 0.634 | 2.05 | 7.01 | 26.41 | 52.57 | 104.23 | 0.45% | 0.29% |
 | contest: ccs1112, fp32 | 48.0 | 1.73 | 2.33 | 8.69 | 31.82 | 62.47 | 123.74 | 0.45% | 0.29% |
 | ours, average 12, int8 | 4.2 | 0.073 | 0.081 | 0.123 | 0.291 | 0.489 | 0.873 | 1.66% | 64.08% |
-| ours, average 16, int8 | 5.0 | 0.073 | 0.085 | 0.132 | 0.323 | 0.545 | 0.990 | 1.76% | 60.12% |
+| ours, average 16, int8 | 5.0 | 0.068 | 0.078 | 0.124 | 0.305 | 0.526 | 0.959 | 1.76% | 60.12% |
 | ours, average 12, bf16 | 7.5 | 0.068 | 0.084 | 0.144 | 0.382 | 0.656 | 1.20 | 0.54% | 63.98% |
-| ours, average 16, bf16 | 9.0 | 0.069 | 0.090 | 0.163 | 0.442 | 0.777 | 1.44 | 0.53% | 60.05% |
+| ours, average 16, bf16 | 9.0 | 0.064 | 0.088 | 0.158 | 0.427 | 0.760 | 1.42 | 0.53% | 60.05% |
 | KDA: SGLang, Triton, bf16 | 24.0 | 0.083 | 0.173 | 0.559 | 1.95 | 3.79 | 7.56 | 0.68% | 0.71% |
 | KDA: cuLA, CuTe DSL, bf16 | 24.0 | 0.106 | 0.282 | 0.730 | 2.81 | 5.04 | 9.69 | 0.68% | 0.71% |
 | KDA: cuLA, CuTe DSL, fp32 | 48.0 | 0.136 | 0.353 | 0.977 | 4.14 | 7.39 | 14.11 | 0.17% | 0.17% |
@@ -129,7 +129,8 @@ directions per head (only rounding is left) and for fully random ones (which no 
 - STEPQuant: the bits per head are ours, as its published choice is for other models. By bits, its error is 29.9% (4), 7.6%
   (6), 2.0% (8) and 0.17% (16). We did not reproduce its speed-up over fp32, and do not know why.
 - h100_gdn_cuda takes its decay in bf16, which probably explains the larger error with few directions.
-- Jobs 25088 to 25091, 25115, 25125, 25137 and 25142 on 2026-12-25.
+- Jobs 25088 to 25091, 25115, 25125, 25137 and 25142 on 2026-12-25; ours at average 16 again on 2026-12-26 with faster kernels (25949).
+  Average 12 was not measured again.
 
 ## Not run: cannot run on an H200
 
