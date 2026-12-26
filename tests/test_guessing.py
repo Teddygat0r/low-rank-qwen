@@ -164,7 +164,7 @@ def test_guessing_is_one_token_at_a_time(kind, directions):
         slots = torch.tensor([slot_of[name] for name in batch], dtype=torch.int32, device="cuda")
 
         rows = dict(guessing.most_rows)
-        guessing.before_check(batch, slots)
+        guessing.before_check(batch, lambda: slots)
         if all(guessing.most_rows[name] == TOKENS for name in batch):
             for store in single, nudged, gaps:
                 store.fold(slots)  # at the same time, as every cut loses something
@@ -205,7 +205,7 @@ def test_guessing_is_one_token_at_a_time(kind, directions):
         guessing.accept(slots, accepted - 1)
 
         everybody = torch.tensor(list(slot_of.values()), device="cuda")
-        assert (guessing.filled <= PERIOD).all() and guessing.overflows.item() == 0
+        assert (guessing.filled <= PERIOD).all() and guessing.counts[0].item() == 0
         states = {store: store.expand(ALL_LAYERS, everybody) for store in stores}
         compare("states", states, exact[:, everybody])
     print(f"\n{kind}, keys from {directions or 'any'} directions, {events}. Largest differences:")
@@ -239,10 +239,10 @@ def test_a_full_buffer_is_left_alone(kind):
     for last in ([3, 3], [0, 3]):
         text.check(store, 0, text.tokens(0, 2 * TOKENS), slots)
         store.accept(slots, torch.tensor(last, device="cuda"))
-    assert store.filled[slots.long()].tolist() == [5, 8] and store.overflows.item() == 0
+    assert store.filled[slots.long()].tolist() == [5, 8] and store.counts[0].item() == 0
     pool, totals = store.pool.clone(), store.totals.clone()
     out = text.check(store, 0, text.tokens(0, 2 * TOKENS), slots)
-    assert store.overflows.item() > 0 and (out == 0).all()
+    assert store.counts[0].item() > 0 and (out == 0).all()
     assert torch.equal(store.pool.view(torch.uint8), pool.view(torch.uint8)) and torch.equal(store.totals, totals)
     store.fold(slots)
     torch.cuda.synchronize()
@@ -259,7 +259,7 @@ def test_an_unknown_request_may_have_a_full_buffer():
     store.fold = lambda s: (folds.append(s.tolist()), fold(s))
 
     def step(requests, slots):
-        store.before_check(requests, slots)
+        store.before_check(requests, lambda: slots)
         store.accept(slots, torch.zeros_like(slots))
 
     store.after_prompt(["a"])
@@ -272,9 +272,18 @@ def test_an_unknown_request_may_have_a_full_buffer():
     assert folds[1:] == [[5]] and store.most_rows == {"a": 2 * TOKENS, "b": TOKENS}
 
 
-def test_every_check_needs_an_answer():
-    store = make_stores()[0]
+def test_every_check_needs_an_answer(kind):
+    """Else SGLang has changed, and the states would silently miss tokens."""
+    store = make_stores(kind)[0]
     slots = torch.tensor([3], dtype=torch.int32, device="cuda")
-    store.before_check(["a"], slots)
+
+    def steps(count, answered):
+        for _ in range(count):
+            store.before_check(["a"], lambda: slots)
+            if answered:
+                store.accept(slots, torch.zeros_like(slots))
+            torch.cuda.synchronize()
+
+    steps(8, True)
     with pytest.raises(RuntimeError, match="accepted"):
-        store.before_check(["a"], slots)
+        steps(8, False)

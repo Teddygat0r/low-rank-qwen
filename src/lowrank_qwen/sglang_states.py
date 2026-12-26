@@ -83,8 +83,8 @@ class StateStore:
     def after_prompt(self, requests: list[str]) -> None:
         """Called after every pass over prompts or parts of them, with the names of the requests."""
 
-    def before_check(self, requests: list[str], slots: torch.Tensor) -> None:
-        """Called before every check of guessed tokens, with the requests that take part and their slots."""
+    def before_check(self, requests: list[str], slots: Callable[[], torch.Tensor]) -> None:
+        """Called before every check of guessed tokens, with the requests that take part; `slots()` looks up theirs."""
         raise NotImplementedError("this state format does not support speculative decoding")
 
     def check(self, layer: int, mixed, a, b, A_log, dt_bias, slots, out) -> None:
@@ -278,8 +278,8 @@ def install(name: str, make_store: Callable[[torch.Tensor, PretrainedConfig], St
         if mode.is_decode():
             store.before_decode()
         elif mode.is_target_verify():
-            slots = self.req_to_token_pool.get_mamba_indices(forward_batch.req_pool_indices)
-            store.before_check(forward_batch.rids, slots)
+            slots_of = self.req_to_token_pool.get_mamba_indices
+            store.before_check(forward_batch.rids, lambda: slots_of(forward_batch.req_pool_indices))
         output = forward(self, forward_batch, *args, **kwargs)
         if mode.is_decode():
             store.after_decode(self.req_to_token_pool.get_mamba_indices(forward_batch.req_pool_indices))
