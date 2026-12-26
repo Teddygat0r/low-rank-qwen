@@ -1,0 +1,186 @@
+"""KDA states in the server's format (`sglang_kda.store`) against exact arithmetic. Needs a GPU."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from lowrank_qwen import kda, uneven
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused kernels need a GPU")
+pytest.importorskip("lowrank_qwen.sglang_states")
+
+DIM, LAYERS, SLOTS, WORDS = 128, 2, 24, 12
+SIZES = {"uneven": [4, 8, 16, uneven.DENSE, 4, 8, 16, 4], "full": [DIM] * 8}
+
+
+class Tokens:
+    """Random inputs of a layer, from a small vocabulary, with gates from almost nothing to almost everything.
+
+    Many directions are then weak or empty and new keys nearly lie in the stored ones, as in real states.
+    """
+
+    def __init__(self, heads: int, gate_bound: float | None):
+        self.generator = torch.Generator("cuda").manual_seed(heads)
+        self.heads, self.gate_bound = heads, gate_bound
+        self.keys, self.values = self.random(WORDS, heads, DIM), self.random(WORDS, heads, DIM)
+        self.values *= 10 ** self.random(WORDS, heads, 1)
+        # From heads that forget nothing for thousands of tokens to heads that forget at once, and as wide within a head.
+        self.A_log = torch.linspace(-4, 2, heads, device="cuda")
+        self.dt_bias = 2 * self.random(heads * DIM) - 1
+
+    def random(self, *shape):
+        return torch.randn(*shape, generator=self.generator, device="cuda")
+
+    def draw(self, requests: int):
+        """What the kernel gets, and what it means in float32: query, key, value, log gates, beta."""
+        word = torch.randint(0, WORDS, (requests,), generator=self.generator, device="cuda")
+        noise = 10 ** (-1 - 5 * torch.rand(requests, 1, 1, generator=self.generator, device="cuda"))
+        shape = (requests, self.heads, DIM)
+        q = self.random(*shape).bfloat16()
+        k = (self.keys[word] + noise * self.random(*shape)).bfloat16()
+        v = (self.values[word] + noise * self.random(*shape)).bfloat16()
+        a, b = (2 * self.random(*shape)).bfloat16(), (6 * self.random(*shape[:2]) + 2).bfloat16()
+        x, rate = a.float() + self.dt_bias.view(self.heads, DIM), self.A_log.exp()[:, None]
+        if self.gate_bound is None:
+            log_decay = -rate * F.softplus(x)
+        else:
+            log_decay = self.gate_bound * torch.sigmoid(rate * x)
+        query, key = (y.float() / (y.float().square().sum(-1, keepdim=True) + 1e-6).sqrt() for y in (q, k))
+        raw = torch.cat([y.flatten(1) for y in (q, k, v)], dim=1), a.flatten(1), b, self.A_log, self.dt_bias
+        return raw, (query * DIM**-0.5, key, v.float(), log_decay, b.float().sigmoid())
+
+
+def size_of(states):
+    return states.double().flatten(-2).norm(dim=-1)
+
+
+@pytest.mark.parametrize("gate_bound", [None, -5.0])
+@pytest.mark.parametrize("period", [4, 8, 16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("sizes, heads", [("uneven", 32), ("uneven", 96), ("full", 8)])
+def test_kda_states_against_exact_arithmetic(sizes, heads, dtype, period, gate_bound):
+    from lowrank_qwen.sglang_kda.store import KdaStore
+
+    if period == 16 and gate_bound is None:
+        pytest.skip("the product of 16 gates without a lower bound leaves the range of float32")
+    tokens = Tokens(heads, gate_bound)
+    columns = torch.tensor(SIZES[sizes] * (heads // len(SIZES[sizes])))
+    columns = torch.stack([columns, columns.flip(0)])
+    average = 16 if sizes == "uneven" else DIM
+    pool = tokens.random(LAYERS, SLOTS, heads, 2 * DIM, average + period).to(dtype)
+    untouched = pool.clone()
+    store = KdaStore(pool, heads, DIM, DIM, columns, period, gate_bound)
+    order = torch.randperm(SLOTS, generator=torch.Generator().manual_seed(0)).to("cuda", torch.int32)
+    slots, late, free = order[:12], order[12:18], order[18:].long()
+    everything = slice(0, LAYERS)
+    strengths = 0.8 ** torch.arange(DIM, device="cuda")
+
+    def start(some):
+        basis = torch.linalg.qr(tokens.random(DIM, DIM))[0]
+        store.reset(some)
+        store.compress(everything, some, (tokens.random(LAYERS, len(some), heads, DIM, DIM) * strengths) @ basis)
+
+    start(slots)
+    exactly = dtype == torch.float32
+    tolerance = 2e-4 if exactly else 0.02
+    largest = size_of(store.expand(everything, slots))
+    for t in range(5 * period):
+        if t == 2 * period + period // 2 - 1:  # some requests join halfway through a period
+            start(late)
+            slots = torch.cat([slots, late])
+            largest = torch.cat([largest, size_of(store.expand(everything, late))], dim=1)
+        batch = torch.cat([slots, slots.new_tensor([-1])])  # SGLang pads its batches with slot -1
+        exact = store.expand(everything, slots)
+        store.before_decode()
+        for layer in range(LAYERS):
+            raw, meaning = tokens.draw(len(batch))
+            out = torch.full((len(batch), heads, DIM), float("nan"), dtype=dtype, device="cuda")
+            store.decode(layer, *raw, batch, out)
+            assert out[-1].abs().max() == 0
+            expected, exact[layer] = kda.dense_step(exact[layer], *(x[:-1] for x in meaning))
+            # Relative to what a head can give at most: outputs may cancel.
+            error = (out[:-1].float() - expected).norm(dim=-1) / (largest[layer] * DIM**-0.5 + expected.norm(dim=-1))
+            assert error.max() < tolerance, f"output, token {t}, layer {layer}: {error.max()}"
+        largest = torch.maximum(largest, size_of(exact))
+        store.after_decode(slots)
+        new = store.expand(everything, slots)
+        lost = size_of(new.double() - exact) / largest
+        if (t + 1) % period:  # tokens in the buffer are exact, up to the precision they are stored in
+            assert lost.max() < tolerance, f"state, token {t}: {lost.max()}"
+            continue
+        assert (store.decays == 1).all() and not store.marks.any()
+        # Relative to the largest state since the last fold, like the errors of the tokens.
+        energy = torch.linalg.eigvalsh(exact.double().mT @ exact.double()).flip(-1).clamp_min(0)
+        for size in columns.unique().tolist():
+            chosen = (columns == size).nonzero(as_tuple=True)
+            best = energy.transpose(1, 2)[chosen][..., size if size != uneven.DENSE else DIM :].sum(-1).sqrt()
+            best = best / largest.transpose(1, 2)[chosen]
+            extra = lost.transpose(1, 2)[chosen] - best
+            print(f"token {t} size {size}: best {best.mean():.4f}, extra {extra.mean():.5f}, at most {extra.max():.4f}")
+            # Rounding a state to bfloat16 costs 0.002. The kernel finds the weakest directions only nearly.
+            assert extra.mean() < (0.001 if exactly else 0.004)  # false for NaN too
+            assert extra.quantile(0.99) < 0.03 and extra.max() < 0.1
+            if size in (DIM, uneven.DENSE):
+                assert extra.max() < tolerance
+        largest = size_of(new)
+    assert torch.equal(pool[:, free], untouched[:, free])
+
+
+def test_a_continued_prompt_reads_the_buffer():
+    """Prompts are expanded and compressed in groups of layers; the first group must not empty the other's buffers."""
+    from lowrank_qwen.sglang_kda.store import KdaStore
+
+    tokens, heads = Tokens(8, None), 8
+    store = KdaStore(tokens.random(LAYERS, SLOTS, heads, 2 * DIM, 64 + 8), heads, DIM, DIM, torch.full((LAYERS, heads), 64), 8)
+    slots = torch.arange(1, 5, device="cuda", dtype=torch.int32)
+    store.reset(slots)
+    store.compress(slice(0, LAYERS), slots, tokens.random(LAYERS, 4, heads, DIM, DIM))
+    for _ in range(3):
+        store.before_decode()
+        for layer in range(LAYERS):
+            raw, _ = tokens.draw(4)
+            store.decode(layer, *raw, slots, torch.empty(4, heads, DIM, dtype=torch.bfloat16, device="cuda"))
+        store.after_decode(slots)
+    before = store.expand(slice(0, LAYERS), slots)
+    for layer in range(LAYERS):
+        store.compress(slice(layer, layer + 1), slots, store.expand(slice(layer, layer + 1), slots))
+    torch.testing.assert_close(store.expand(slice(0, LAYERS), slots), before, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_weighted_cuts_lose_what_counts_least(dtype):
+    """Cuts with weights are (nearly) the best ones after multiplying the states with the weights."""
+    from lowrank_qwen.sglang_kda.store import KdaStore
+
+    tokens, heads, period, everything = Tokens(16, None), 16, 8, slice(0, LAYERS)
+    weights = [10 ** (-1.5 * torch.rand(LAYERS, heads, DIM)) for _ in range(2)]
+    columns = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * 2).expand(LAYERS, -1)
+    store = KdaStore(tokens.random(LAYERS, SLOTS, heads, 2 * DIM, 24).to(dtype), heads, DIM, DIM, columns, period, None, weights)
+    slots = torch.arange(1, SLOTS, device="cuda", dtype=torch.int32)
+    on_values, on_keys = (x.cuda()[:, None] for x in weights)
+
+    def check(exact, what, worse):
+        cut, scales = store.expand(everything, slots), on_values[..., None] * on_keys[..., None, :]
+        for size in (4, 8, 16):
+            some = (columns == size).nonzero(as_tuple=True)
+            old, new = ((x * scales).double().transpose(1, 2)[some] for x in (exact, cut))
+            sizes = torch.linalg.svdvals(old)
+            whole, best = sizes.square().sum(-1).sqrt(), sizes[..., size:].square().sum(-1).sqrt()
+            extra = (size_of(new - old) - best) / whole
+            print(f"{what}, size {size}: best {(best / whole).mean():.4f}, extra {extra.mean():.5f}, at most {extra.max():.4f}")
+            assert extra.mean() < worse * (best / whole).mean() + (0.001 if dtype == torch.float32 else 0.004)
+
+    store.reset(slots)
+    states = tokens.random(LAYERS, len(slots), heads, DIM, DIM) * 0.8 ** torch.arange(DIM, device="cuda")
+    states = states @ torch.linalg.qr(tokens.random(DIM, DIM))[0]
+    store.compress(everything, slots, states)
+    check(states, "prompt", 0.1)  # what `adaptive.factor` promises
+    for t in range(2 * period):
+        exact = store.expand(everything, slots)
+        store.before_decode()
+        for layer in range(LAYERS):
+            raw, meaning = tokens.draw(len(slots))
+            store.decode(layer, *raw, slots, torch.empty(len(slots), heads, DIM, dtype=dtype, device="cuda"))
+            exact[layer] = kda.dense_step(exact[layer], *meaning)[1]
+        store.after_decode(slots)
+    check(exact, "fold", 0.02)

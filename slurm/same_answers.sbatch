@@ -17,10 +17,10 @@ export SGLANG_ADMIN_API_KEY=$(python -c "import secrets; print(secrets.token_hex
 SGLANG_ARGS="${SGLANG_ARGS:-} --admin-api-key $SGLANG_ADMIN_API_KEY"
 start_server "$1"
 if [ $# -gt 1 ]; then
-    python scripts/same_answers.py --out-dir "${OUT_DIR:-results}" ask --port "$PORT" --label "$1" "${@:2}"
+    python scripts/same_answers.py --out-dir "${OUT_DIR:-results}" --port "$PORT" ask --label "$1" "${@:2}"
 fi
 if [ $# -gt 1 ] && [ -n "${AGAIN:-}" ]; then
-    python scripts/same_answers.py --out-dir "${OUT_DIR:-results}" ask --port "$PORT" --label "$1-again" "${@:2}"
+    python scripts/same_answers.py --out-dir "${OUT_DIR:-results}" --port "$PORT" ask --label "$1-again" "${@:2}"
 fi
 if [ -n "${PROFILE:-}" ]; then
     python scripts/server_profile.py --port "$PORT" --label "$1" --text aime --points $PROFILE ${PROFILE_ARGS:-} \

@@ -10,6 +10,9 @@ struct LowRankSpace {
     CutSpace cut;
     Coefficients to;
     float weight[16];
+#if KDA
+    float inverse[16];  // of `weight`, which holds the lengths of the rows of `right`
+#endif
 };
 
 template <int R, int P>
@@ -25,8 +28,14 @@ FN void fold_low_rank(const Pool& pool) {
 
     // All reads first, so that they wait for memory together. For the overlaps, a thread has 8 columns of every 32.
     constexpr int HALVES = R + P > 8 ? 2 : 1;
-    const int me = t & 15, mine = (t + R) & 15;  // of the 16 rows: R stored ones, P tokens, and none
+    [[maybe_unused]] const int me = t & 15, mine = (t + R) & 15;  // of the 16 rows: R stored ones, P tokens, and none
+#if KDA
+    const Channels channels(pool, member, slot);
+    float decay[4][8];  // of this thread's columns
+    UNROLL for (int k = 0; k < 4; k++) load_decay(decay[k], channels.decay, 8 * l + 32 * k);
+#else
     const float total = Weights<P>::read(pool.totals + (pool.states[member] + (int64_t)slot * pool.heads) * P, me);
+#endif
     u32 x[2][2][16] = {};
     UNROLL for (int s = 0; s < HALVES; s++) {
         const char* from = row(g + 8 * s) + 16 * l;
@@ -34,6 +43,9 @@ FN void fold_low_rank(const Pool& pool) {
             UNROLL for (int k = 0; k < 16; k += 4) load(&x[s][side][k], from + side * 2 * DIM + 16 * k);
     }
     u32 rows_here;  // a bit for each row that exists; buffers are hardly ever not full
+#if KDA
+    rows_here = (1u << R) - 1 | (channels.tokens & (1u << P) - 1) << R;
+#else
     {
         const Weights<P> weights(total);
         const float weight = mine < R ? weights.stored : mine < R + P ? weights.token : 0.f;
@@ -41,6 +53,7 @@ FN void fold_low_rank(const Pool& pool) {
         rows_here = __reduce_or_sync(ALL, mine < R || weight > 0 ? 1u << mine : 0u);
         __syncwarp();
     }
+#endif
     // Rows from R + P on are then copies of row 0. They have no weight, and `cut` never keeps them.
     const bool all_here = rows_here == (u32)((1 << (R + P)) - 1);
     auto clear = [&](u32* numbers, int count, int n) {
@@ -54,6 +67,10 @@ FN void fold_low_rank(const Pool& pool) {
     {
         if (!all_here) UNROLL for (int s = 0; s < HALVES; s++)
             UNROLL for (int side = 0; side < 2; side++) clear(x[s][side], 16, g + 8 * s);
+#if KDA
+        UNROLL for (int s = 0; s < HALVES; s++)
+            UNROLL for (int k = 0; k < 16; k++) x[s][1][k] = decayed(x[s][1][k], &decay[k >> 2][2 * (k & 3)]);
+#endif
         UNROLL for (int side = 0; side < 2; side++)
             UNROLL for (int half = 0; half < HALVES; half++) {
                 float c[4] = {0, 0, 0, 0};
@@ -64,6 +81,15 @@ FN void fold_low_rank(const Pool& pool) {
                     UNROLL for (int k = 0; k < 2; k++) G[side].at[s][2 * half + k] = c[2 * s + k];
             }
     }
+#if KDA
+    if (l == g >> 1)  // this thread has the diagonal
+        UNROLL for (int s = 0; s < 2; s++)
+            unit_length(G[1].at[s][2 * s + (g & 1)], g + 8 * s < R + P, sm.weight[g + 8 * s], sm.inverse[g + 8 * s]);
+    __syncwarp();
+    UNROLL for (int s = 0; s < 2; s++)
+        UNROLL for (int k = 0; k < 4; k++)
+            G[1].at[s][k] *= sm.inverse[g + 8 * s] * sm.inverse[2 * l + (k & 1) + 8 * (k >> 1)];
+#endif
     UNROLL for (int s = 0; s < 2; s++)
         UNROLL for (int k = 0; k < 4; k++)
             G[0].at[s][k] *= sm.weight[g + 8 * s] * sm.weight[2 * l + (k & 1) + 8 * (k >> 1)];
@@ -81,11 +107,16 @@ FN void fold_low_rank(const Pool& pool) {
     }
     if (!all_here) UNROLL for (int side = 0; side < 2; side++)
         UNROLL for (int n = 0; n < 2 * HALVES; n++) clear(y[side][n], 8, old[n]);
+#if KDA
+    UNROLL for (int k = 0; k < 2; k++) load_decay(decay[k], channels.decay, 8 * g + 64 * k);
+    UNROLL for (int n = 0; n < 2 * HALVES; n++)
+        UNROLL for (int k = 0; k < 8; k++) y[1][n][k] = decayed(y[1][n][k], &decay[k >> 2][2 * (k & 3)]);
+#endif
     UNROLL for (int side = 0; side < 2; side++) {
         // The weights as sums of two bfloat16 numbers.
         u32 upper[4], lower[4];
         UNROLL for (int n = 0; n < 4; n++) {
-            const float to = sm.to[g][side][old[n]] * (side ? 1.f : sm.weight[old[n]]);
+            const float to = sm.to[g][side][old[n]] * (side ? RIGHT_WEIGHT(old[n]) : sm.weight[old[n]]);
             upper[n] = bits(to) & 0xffff0000;
             lower[n] = bits(to - real(upper[n])) + 0x8000;
         }
@@ -120,7 +151,13 @@ FN void fold_dense(const Pool& pool) {
 
     // All reads first, so that they wait for memory together. Lines g and g + 8 of the block, columns 8 l to 8 l + 7 of
     // every 32, and tokens 2 l and 2 l + 1: `left` at these lines, `right` at the columns of this group.
+#if KDA
+    const Channels channels(pool, member, slot);
+    float decay[4][8];
+    UNROLL for (int k = 0; k < 4; k++) load_decay(decay[k], channels.decay, 8 * l + 32 * k);
+#else
     const float total = Weights<P>::read(pool.totals + (pool.states[member] + (int64_t)slot * pool.heads) * P, t);
+#endif
     char* line[2] = {first + (lines + g) * 2 * DIM + 16 * l, first + (lines + g + 8) * 2 * DIM + 16 * l};
     u32 state[2][16], right[2][16];
     float left[2][2];
@@ -133,9 +170,13 @@ FN void fold_dense(const Pool& pool) {
         UNROLL for (int k = 0; k < 16; k += 4) load(&right[n][k], from + 2 * DIM + 16 * k + 16 * (g >> 1));
     }
 
-    const Weights<P> weights(total);
     float weight[2];
+#if KDA
+    UNROLL for (int n = 0; n < 2; n++) weight[n] = 2 * l + n < P ? channels.tokens >> (2 * l + n) & 1 : 0;
+#else
+    const Weights<P> weights(total);
     UNROLL for (int n = 0; n < 2; n++) weight[n] = weights.of(2 * l + n);
+#endif
     const bool here[2] = {weight[0] > 0, weight[1] > 0};
     if (!(here[0] && here[1])) UNROLL for (int n = 0; n < 2; n++) {  // what is there may be anything
         const u32 mask = here[n] ? ~0u : 0u;
@@ -158,7 +199,12 @@ FN void fold_dense(const Pool& pool) {
         mma_bf16(c, a[0], a[1], a[2], a[3], b, b);
         UNROLL for (int s = 0; s < 2; s++) {
             const float x = real(state[s][k] << 16), y = real(state[s][k] & 0xffff0000);
+#if KDA
+            const float* times = &decay[k >> 2][2 * (k & 3)];
+            state[s][k] = round_pair((c[2 * s] + x) * times[0], (c[2 * s + 1] + y) * times[1], random.next());
+#else
             state[s][k] = round_pair(c[2 * s] + x * weights.stored, c[2 * s + 1] + y * weights.stored, random.next());
+#endif
         }
     }
     UNROLL for (int s = 0; s < 2; s++)
@@ -473,7 +519,14 @@ FN void fold_dense_int8(const Pool& pool) {
 }
 
 // Fewer registers let more warps run at a time; these limits were the fastest of 64, 72, 80, 88, 96, 104 and 128.
-extern "C" __global__ __maxnreg__(96) void low_rank_bf16(ARGUMENTS) { fold_low_rank<RANK, PERIOD>(POOL); }
+#ifndef LIMIT
+#define LIMIT 96
+#endif
+extern "C" __global__ __maxnreg__(LIMIT) void low_rank_bf16(ARGUMENTS) { fold_low_rank<RANK, PERIOD>(POOL); }
+#if !KDA
 extern "C" __global__ __maxnreg__(80) void low_rank_int8(ARGUMENTS) { fold_low_rank_int8<RANK, PERIOD>(POOL); }
+#endif
 extern "C" __global__ void dense_bf16(ARGUMENTS) { fold_dense<PERIOD>(POOL); }
+#if !KDA
 extern "C" __global__ void dense_int8(ARGUMENTS) { fold_dense_int8<PERIOD>(POOL); }
+#endif
