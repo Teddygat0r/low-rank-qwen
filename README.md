@@ -10,18 +10,18 @@ in SGLang as shipped, and on long competition problems (HMMT) we measure no loss
 
 | Qwen3.5-4B on one H200 | state per chat | HMMT: right of 132, two runs | tokens/s, 1 chat | 32 chats | 256 chats |
 |---|---:|---:|---:|---:|---:|
-| SGLang as shipped (32-bit states) | 48 MiB | 84 / 84 | 320 | 7,204 | 19,373 |
-| SGLang, 16-bit states, FlashInfer kernel | 24 MiB | **63 / 67** | 328 | 8,115 | 25,803 |
-| LeapQuant (8-bit states) | 20 MiB | 83 / 83 | 302 | 8,115 | 29,340 |
-| **ours, the default** | **5.0 MiB** | 84 / 78 | **330** | **9,193** | **35,713** |
+| SGLang as shipped (32-bit states) | 48 MiB | 84 / 84 | 320 | 7,205 | 19,550 |
+| SGLang, 16-bit states, FlashInfer kernel | 24 MiB | **63 / 67** | 326 | 8,059 | 25,746 |
+| LeapQuant (8-bit states) | 20 MiB | 83 / 83 | 301 | 8,105 | 29,393 |
+| **ours, the default** | **5.0 MiB** | 82 / 81 | 324 | **9,064** | **36,028** |
 
 **Watch out for uncompressed 16-bit states**: they are faster, and short tests such as GSM8K look fine, but on HMMT they lose about 15
 points on the 4B and on the 9B ([below](#what-was-tested)). With 32-bit states SGLang's own buffer (`--enable-linear-replayssm`) gives 1.15
 times the speed of the first row at 256 chats, and less than the first row at 32.
 
-Tokens per second of all chats together, prompts of 128 tokens, SGLang 1.0.1, median of 2 to 4 runs. **The lead shrinks with
-long prompts**, because the attention layers then take most of the time: with 16,000 prompt tokens ours is 1.06 times as fast
-as the second row, at 32 and at 128 chats.
+Tokens per second of all chats together, prompts of 128 tokens, SGLang 1.0.1, median of 4 runs. **The lead shrinks with
+long prompts**, because the attention layers then take most of the time: with 16,000 prompt tokens ours is 1.07 times as fast
+as the second row at 32 chats and 1.06 times at 128.
 
 ## Install
 
@@ -102,11 +102,12 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
 | unfinished | | 20 / 20 | 55 / 56 | 17 / 21 | 21 / 21 |
 | 9B, HMMT 2025: right | 120 | 96 / 95 | not run | 95 / 97 | 95 / 98 |
 | unfinished | | 11 / 15 | | 16 / 18 | 17 / 16 |
-| 4B, HMMT 2026: right | 132 | 84 / 84 | 65 / 64 | 84 / 78 | 86 / 83 / 88 / 86 |
-| unfinished | | 18 / 28 | 65 / 62 | 27 / 27 | 28 / 35 / 26 / 30 |
+| 4B, HMMT 2026: right | 132 | 84 / 84 | 65 / 64 | 84 / 78 / 82 / 81 | 86 / 83 / 88 / 86 |
+| unfinished | | 18 / 28 | 65 / 62 | 27 / 27 / 24 / 29 | 28 / 35 / 26 / 30 |
 
 - **Right answers: level with uncompressed 32-bit states.** The difference is +0.6 ± 3.7 points on the 9B (both years) and -1.2 ± 2.9
-  on the 4B (95% intervals; on the 4B over three versions of ours). **A loss of a few points cannot be ruled out.**
+  on the 4B (95% intervals; on the 4B over three versions of ours, without the last two runs above, which came later).
+  **A loss of a few points cannot be ruled out.**
 - **Unfinished answers: about 4 points more on the 4B** (4.0 ± 3.4), and rank 20 does not change that. On the 9B we measure no
   difference.
 - **Uncompressed 16-bit states lose 14.9 ± 8.8 points** over both models. We have not tested this on other models or servers.

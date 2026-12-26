@@ -256,8 +256,8 @@ each answered 4 times per run, with up to 81,920 tokens per answer. All runs, de
 | unfinished | | 20, 20 | **55, 56** | 17, 21 | 21, 21 |
 | 9B, HMMT 2025: solved | 120 | 96, 95 | not run | 95, 97 | 95, 98 |
 | unfinished | | 11, 15 | | 16, 18 | 17, 16 |
-| 4B, HMMT 2026: solved | 132 | 84, 84 | **65, 64** | 84, 78 | 86, 83, 88, 86 |
-| unfinished | | 18, 28 | **65, 62** | 27, 27 | 28, 35, 26, 30 |
+| 4B, HMMT 2026: solved | 132 | 84, 84 | **65, 64** | 84, 78, 82, 81 | 86, 83, 88, 86 |
+| unfinished | | 18, 28 | **65, 62** | 27, 27, 24, 29 | 28, 35, 26, 30 |
 | 27B, HMMT 2026: solved | 132 | 112, 111 | **99** | 109, 108 | not run |
 | unfinished | | 7, 8 | **30** | 11, 11 | |
 | Qwen4-35B-A3B, HMMT 2026: solved | 132 | 118, 109 | 111, 105 (FlashInfer) | 109, 110 | not run |
@@ -292,7 +292,8 @@ Points against dense float32, paired by problem, with a 95% interval:
 | *average 20 against average 16 (int8), both models* | 33 | +2.7 ± 3.5 | +1.8 ± 4.0 |
 
 "Both models" and "all four models" are HMMT 2026. The differences of the models are averaged for every problem first, since all answer the
-same 33. All four models: two int8 runs without MTP and two dense float32 runs each.
+same 33. All four models: two int8 runs without MTP and two dense float32 runs each. The last two runs of the 4B came later, with the
+faster prompts, and are not in these differences; with them all four models give -1.7 ± 2.6 and +1.8 ± 2.5.
 
 - **Ours solves as many problems as dense float32**, as far as these tests can tell. They cannot rule out a loss of a few points: about 3 on the
   9B, 4 on the 4B and 7 on the 27B and Qwen4. Over all four models it solves 784 of 1,056 against 802, which is within chance, but a loss of
@@ -432,28 +433,30 @@ Decode speed of Qwen3.5-4B on one H200, tokens per second (`scripts/experiments.
 `scripts/speed_table.py`). All servers get the same limits (512 requests, 8192 prompt tokens per step, 85% of the
 memory); each number is the median of 2 to 4 runs. Runs in one server mostly differ by 0.1% (vLLM once by 2.7%), two
 starts of the same server by up to 1.9%, so read differences below 2% as a tie.
+SGLang as shipped, SGLang with FlashInfer's kernel, LeapQuant and ours in int8 (the rows without attention) were measured together
+after the last change of our kernels (jobs 26328 to 26335), the others a day or two earlier.
 The rows with `-r16` use our CUDA kernels, the row `-w8` still the Triton ones. "+ attention" is FlashInfer's attention kernel.
 
 | prompt tokens | 128 | 128 | 128 | 128 | 128 | 128 | 4k | 4k | 4k | 4k | 4k | 4k | 16k | 16k | 16k | 16k | 64k | 64k | 64k |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **requests at once** | **1** | **8** | **32** | **128** | **256** | **512** | **1** | **8** | **32** | **128** | **256** | **512** | **1** | **8** | **32** | **128** | **1** | **8** | **32** |
-| SGLang as shipped | 320 | 2292 | 7204 | 15959 | 19373 | 20901 | 315 | 2132 | 5911 | 10476 | 11685 | 12193 | 304 | 1772 | 3713 | 4947 | 271 | 1046 | 1440 |
+| SGLang as shipped | 320 | 2292 | 7205 | 16053 | 19550 | 21082 | 315 | 2132 | 5910 | 10512 | 11748 | 12250 | 304 | 1772 | 3734 | 4975 | 272 | 1055 | 1454 |
 | SGLang, bf16 | 322 | 2389 | 7945 | 19805 | 25168 | 27710 | 316 | 2216 | 6398 | 11926 | 13428 | 14176 | 306 | 1834 | 3889 | 5245 | 273 | 1053 | 1459 |
-| SGLang, bf16, FlashInfer kernel | 328 | 2425 | 8115 | 20251 | 25803 | 28687 | 325 | 2246 | 6553 | 12149 | 13700 | 14382 | 312 | 1856 | 3896 | 5268 | **280** | 1056 | 1465 |
+| SGLang, bf16, FlashInfer kernel | **326** | 2391 | 8059 | 20174 | 25746 | 28459 | **321** | 2217 | 6468 | 12065 | 13557 | 14200 | **310** | 1835 | 3864 | 5163 | **276** | 1049 | 1427 |
 | vLLM 0.35, bf16, buffered | 305 | 2325 | 8177 | 20143 | 24665 | 27548 | 301 | 2163 | 6504 | 12578 | 14161 | 14634 | 292 | 1800 | 3975 | 5435 | 261 | 1060 | 1505 |
-| LeapQuant | 302 | 2286 | 8115 | 22211 | 29340 | 32995 | 297 | 2127 | 6470 | 12698 | 14428 | 15181 | 287 | 1768 | 3911 | 5297 | 258 | 1044 | 1446 |
+| LeapQuant | 301 | 2284 | 8105 | 22256 | 29393 | 33221 | 291 | 2105 | 6461 | 12760 | 14598 | 15377 | 287 | 1768 | 3929 | 5399 | 258 | 1042 | 1472 |
 | ours, average 16, bf16, `-w8` | 311 | 2358 | 8523 | 23702 | 31392 | 35203 | 307 | 2190 | 6770 | 13196 | 14924 | 15748 | 296 | 1818 | 4043 | 5413 | 265 | 1060 | 1464 |
-| **ours, average 16, int8, `-w8-r16`** | **330** | **2505** | **9193** | 26190 | 35713 | 40749 | **325** | **2317** | **7192** | 13910 | 15884 | 16857 | **314** | **1904** | 4141 | 5564 | 279 | 1074 | 1490 |
+| **ours, average 16, int8, `-w8-r16`** | 324 | **2469** | **9064** | 26222 | 36028 | 41204 | 320 | **2287** | 7103 | 13942 | 15872 | 16743 | 309 | 1884 | 4121 | 5492 | 275 | 1061 | 1463 |
 | SGLang, bf16, FlashInfer kernel + attention | | | | | | | | | | | | | 307 | 1844 | 4125 | 5973 | 274 | 1108 | 1653 |
 | LeapQuant + attention | 299 | 2271 | 8074 | 22762 | 30793 | 34324 | 295 | 2123 | 6489 | 13622 | 15979 | 17187 | 286 | 1773 | 4118 | 6049 | 256 | 1081 | 1631 |
-| **ours, bf16, `-w8-r16` + attention** | 321 | 2450 | 8936 | 26368 | 36087 | 41388 | 317 | 2280 | 7083 | 14841 | 17554 | 18895 | 306 | 1888 | 4320 | 6287 | 273 | **1121** | 1656 |
-| **ours, int8, `-w8-r16` + attention** | 320 | 2452 | 9002 | **26888** | **37073** | **42672** | 317 | 2280 | 7127 | **15008** | **17772** | **19128** | 306 | 1887 | **4349** | **6315** | 272 | 1118 | **1664** |
+| **ours, bf16, `-w8-r16` + attention** | 321 | 2450 | 8936 | 26368 | 36087 | 41388 | 317 | 2280 | 7083 | 14841 | 17554 | 18895 | 306 | **1888** | 4320 | 6287 | 273 | **1121** | 1656 |
+| **ours, int8, `-w8-r16` + attention** | 320 | 2452 | 9002 | **26888** | **37073** | **42672** | 317 | 2280 | **7127** | **15008** | **17772** | **19128** | 306 | 1887 | **4349** | **6315** | 272 | 1118 | **1664** |
 
 - **From 32 requests on ours is the fastest at every prompt length**, by 20% over LeapQuant at 256 x 128, 24% at 512 x 128, 11% at 256 x 4k
   and 4% at 128 x 16k, all with FlashInfer's attention kernel. At 32 x 64k the lead over dense bf16 is 1%, a tie.
 - **The advantage shrinks with the prompt**, because the attention layers read 32 KiB per prompt token at every step and
   no state format changes that.
-- **With 1 or 8 requests ours is level with or 1 to 3% ahead of** dense bf16 with SGLang's FlashInfer kernel. The Triton kernels were 2 to 6% behind.
+- **With 1 or 8 requests ours is level with or up to 3% ahead of** dense bf16 with SGLang's FlashInfer kernel. The Triton kernels were 2 to 6% behind.
 - **int8 is at most 3% faster than bf16.** Its gain is the memory: 5 MiB per request instead of 9.
 - **From 128 requests or 16k tokens on, change the attention kernel** (`--decode-attention-backend flashinfer`): up to 1.15x
   for dense and ours. With 1 to 32 requests and short prompts it is 1 to 3% slower.
@@ -517,7 +520,7 @@ The rows with `-r16` use our CUDA kernels, the row `-w8` still the Triton ones. 
     one (105 before) and 1392 MiB for 16 (1536 before), jobs 25997 and 26103.
   - Without our CUDA kernels only the first change counts: `adaptive-u16-rebasis-bf16` reads 256 x 128 in 0.78 s (job 26107).
 - GSM8K, 200 problems: every row solves 182 to 190, which is within chance. LeapQuant's answers begin like the dense ones in
-  89 to 100% of the cases from 32 requests on, ours in 67 to 81%.
+  88 to 100% of the cases from 32 requests on, ours in 77 to 87%.
 - Slower at every batch size tried: TensorRT-LLM 1.3.0 (22329 at 256 requests), LMDeploy 0.18.0 (6376 at 32), and
   Modular MAX 26.8.0 from 32 requests on (4934 at 32, 17096 at 256; level with SGLang at one request).
 
