@@ -42,7 +42,7 @@ says `Kernels in plain CUDA: decode, fold` and `Gated DeltaNet state format acti
 
 - **For more than 512 chats at once, add `--cuda-graph-max-bs-decode` with your number.** SGLang records its decoding steps in
   advance, and with more chats than recorded ours falls to less than half of its speed. The launcher has it record up to 512
-  chats, unless your options say otherwise; with a `--config` file, set the number there.
+  chats, unless your options say otherwise.
 - For 128 chats or more, or for long prompts, add `--decode-attention-backend flashinfer`. It made decoding up to 1.15x faster.
 
 ### State formats

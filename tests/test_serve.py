@@ -1,13 +1,13 @@
 import pytest
 import torch
 
-from lowrank_qwen.serve import DEFAULT_STATE, WITHOUT_CUDA, server_command
+from lowrank_qwen.serve import DEFAULT_STATE, WITH_GUESSING, WITHOUT_CUDA, server_command
 from lowrank_qwen.sglang_adaptive.cuda import launch
 
 
 def test_default_state_needs_no_files_of_the_user(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    environment, command = server_command(DEFAULT_STATE, "Qwen/Qwen3.5-4B", ["--port", "1234"])
+    environment, command = server_command(None, "Qwen/Qwen3.5-4B", ["--port", "1234"])
     assert environment["LOWRANK_QWEN_ADAPTIVE"] == DEFAULT_STATE == "adaptive-u16-rebasis-int8-w8-r16"
     assert environment["LOWRANK_QWEN_RANKS"].endswith("lowrank_qwen/ranks/Qwen3.5-4B.pt")
     assert environment["LOWRANK_QWEN_CUDA"] == "decode,fold"
@@ -24,6 +24,7 @@ def test_only_formats_with_cuda_kernels_ask_for_them(monkeypatch):
         "adaptive-u12-rebasis-w8": "",
         "adaptive-u12-rebasis-bf16-w16": "",
         "adaptive-u12-fastrebase-bf16-w8": "",
+        WITH_GUESSING: "",  # built only for checks of several tokens
         "adaptive-u16-rebasis-bf16-w8-r16": "decode,fold",
         "adaptive-u20-rebasis-int8-w8-r16": "decode,fold",
     }.items():
@@ -59,9 +60,41 @@ def test_decode_steps_are_recorded_for_512_chats_unless_the_user_chooses():
         ["--max-running", "1000"],  # SGLang takes shortened names
         ["--disable-decode-cuda-graph"],
         ["--speculative-algorithm", "NEXTN"],
-        ["--config", "server.yaml"],
     ):
         assert recorded(*extra) is None, extra
+
+
+MTP = ["--speculative-algorithm", "NEXTN"]
+
+
+@pytest.mark.parametrize(
+    "extra, state, kernels",
+    [
+        ([], DEFAULT_STATE, "decode,fold"),
+        ([*MTP, "--speculative-num-steps", "3", "--speculative-num-draft-tokens", "4"], WITH_GUESSING, "decode"),
+        (MTP, WITH_GUESSING, "decode"),  # SGLang then chooses 3 guesses
+        (["--speculative-algo=NEXTN"], WITH_GUESSING, "decode"),
+        ([*MTP, "--speculative-num-steps", "1", "--speculative-num-draft-tokens=2"], DEFAULT_STATE, "decode,fold"),
+    ],
+)
+def test_the_default_state_with_guessing(extra, state, kernels):
+    environment, _ = server_command(None, "Qwen/Qwen3.5-4B", extra)
+    assert (environment["LOWRANK_QWEN_ADAPTIVE"], environment["LOWRANK_QWEN_CUDA"]) == (state, kernels)
+    for chosen in DEFAULT_STATE, "adaptive-u20-rebasis-int8-w8-r16", WITHOUT_CUDA:  # what the user asks for wins
+        assert server_command(chosen, "Qwen/Qwen3.5-4B", extra)[0]["LOWRANK_QWEN_ADAPTIVE"] == chosen
+
+
+def test_options_in_a_config_file_count(tmp_path):
+    file = tmp_path / "server.yaml"
+    for text, state, recorded in (
+        ("port: 1234", DEFAULT_STATE, True),
+        ("speculative_algorithm: NEXTN", WITH_GUESSING, False),
+        ("cuda-graph-max-bs-decode: 64", DEFAULT_STATE, False),
+        ("", DEFAULT_STATE, True),
+    ):
+        file.write_text(text)
+        environment, command = server_command(None, "Qwen/Qwen3.5-4B", ["--config", str(file)])
+        assert environment["LOWRANK_QWEN_ADAPTIVE"] == state and ("--cuda-graph-max-bs-decode" in command) == recorded
 
 
 def test_equal_ranks_work_for_every_model():
