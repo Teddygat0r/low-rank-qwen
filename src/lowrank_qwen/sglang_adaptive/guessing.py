@@ -111,7 +111,7 @@ def _check_kernel(
 
         # Rows from `filled` on are no tokens yet, whatever they hold: wrong guesses, or what another program of this
         # state has just stored.
-        p_totals, o_n = totals + (slot * HEADS + i_head) * PERIOD, tl.arange(0, PERIOD)
+        p_totals, o_n = totals + (slot * HEADS + i_head) * PERIOD, tl.arange(0, 16 if PERIOD == 12 else PERIOD)
         total = tl.load(p_totals + o_n, mask=o_n < filled, other=0.0)
         before = tl.minimum(tl.min(total, axis=0), 0.0)  # totals only fall
 
