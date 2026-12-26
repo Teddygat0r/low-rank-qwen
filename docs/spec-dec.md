@@ -1,96 +1,174 @@
-# Guessing tokens ahead with compressed states: a design
+# Guessing tokens ahead with compressed states
 
 Speculative decoding means: guess a few tokens cheaply, let the model check all guesses in one pass, keep the ones it
 agrees with. Qwen3.5 ships a small extra head for guessing (MTP). With 3 guesses a check covers 4 tokens per request and
-keeps about 3.5 of them. This page asks how our low-rank states can work with it. A first version runs in the server,
-with fp32 states and an untuned kernel: see the next section. The rest is the design study from before it. It measured
-SGLang's MTP inside the server, and a prototype of a fast int8 kernel on its own.
+keeps about 3.5 of them. This page says how our low-rank states work with it: first what runs in the server and how fast
+it is, then the design behind it.
 
-**Short answer.** They fit together well. Wrong guesses are undone by forgetting rows of the buffer, which needs no copy
-and no extra memory. The prototype checks 4 tokens at 256 requests in 1.23 ms, write-back included; SGLang needs 12.85
-ms. Expected from 32 requests on with prompts up to 4k tokens: 1.3x to 1.5x the speed of dense MTP as SGLang ships it,
-and 1.2x to 1.3x of its fastest setting. Against ours alone: 1.1x (256 requests, short prompts) to 2.5x (few requests or
-long prompts).
+**Short answer.** It works, with int8 states, average rank 16 and kernels in plain CUDA:
+`LOWRANK_QWEN_CUDA=decode,fold` and `adaptive-u16-rebasis-int8-w8-r16-mtp3`. The head guesses as well as with dense
+states, and GSM8K shows no loss. Against dense bf16 with MTP in its fastest setting it is 1.10x as fast at 32 requests
+with short prompts, 1.20x to 1.23x from 128 on, 1.09x to 1.14x with 4k prompts and 1.04x with 16k prompts. At one
+request it is level and at 8 it is 1.03x, since the states are a small part of the work there. Against ours without
+guessing it is 2x to 2.5x as fast up to 32 requests, 1.3x at 128 with short prompts, and no faster at 512.
 
-## The first version in the server
+## In the server
 
-`adaptive-u16-rebasis-w8-mtp3`: average rank 16 with sizes 4, 8 and full, fp32, 3 guesses, buffers written back after
-every second check. It was built to be right, not fast. Qwen3.5-4B, one H200, at most 256 requests at once.
+Qwen3.5-4B, one H200, greedy, at most 512 requests at once. Speeds, answers and the table of a check's time are from
+commit `d3f6a03`, whose tests passed. Jobs up to 25539 ran at `f0cd39f` and 25543 to 25559 at `f1770df`, with the same
+kernels.
 
-**The head guesses as well with our states as with dense ones.** Tokens kept per check, greedy, same prompts:
+### Speed
 
-| | ours | dense fp32 |
+Tokens per second, AIME problems as prompts, at least 900 tokens per request timed, median of two runs. Dense is bf16
+with MTP and `--enable-linear-replayssm-spec`, SGLang's own buffer. Attention runs on FlashAttention-3, SGLang's choice
+on this GPU:
+
+| requests x prompt tokens | ours, no guessing | dense + MTP | ours + MTP | over dense + MTP | over ours |
+|---|---:|---:|---:|---:|---:|
+| 1 x 128 | 323 | 740 | **757** | 1.02x | 2.34x |
+| 8 x 128 | 2446 | 5275 | **5490** | 1.04x | 2.24x |
+| 32 x 128 | 8799 | 15904 | **17571** | 1.10x | 2.00x |
+| 128 x 128 | 24160 | 26537 | **31877** | 1.20x | 1.32x |
+| 256 x 128 | 32121 | 28427 | **34602** | 1.22x | 1.08x |
+| 512 x 128 | 36002 | 29505 | **36224** | 1.23x | 1.01x |
+| 1 x 4k | 319 | 751 | **763** | 1.02x | 2.39x |
+| 8 x 4k | 2269 | 4962 | **5133** | 1.03x | 2.26x |
+| 32 x 4k | 6893 | 13189 | **14387** | 1.09x | 2.09x |
+| 128 x 4k | 13223 | 19568 | **22186** | 1.13x | 1.68x |
+| 256 x 4k | 15069 | 20536 | **23464** | 1.14x | 1.56x |
+| 1 x 16k | 308 | 740 | **755** | 1.02x | 2.45x |
+| 8 x 16k | 1860 | 4187 | **4308** | 1.03x | 2.32x |
+| 32 x 16k | 4036 | 8657 | **9033** | 1.04x | 2.24x |
+
+The same with FlashInfer's attention, on both sides:
+
+| requests x prompt tokens | ours, no guessing | dense + MTP | ours + MTP | over dense + MTP | over ours |
+|---|---:|---:|---:|---:|---:|
+| 32 x 128 | 8785 | 12580 | **12645** | 1.01x | 1.44x |
+| 128 x 128 | 25194 | 25493 | **29973** | 1.18x | 1.19x |
+| 256 x 128 | 33998 | 28415 | **34821** | 1.23x | 1.02x |
+| 512 x 128 | 38600 | 30196 | **37455** | 1.24x | 0.97x |
+| 32 x 4k | 6950 | 11020 | **11750** | 1.07x | 1.69x |
+| 128 x 4k | 14358 | 19422 | **22247** | 1.15x | 1.55x |
+| 256 x 4k | 17008 | 20885 | **24167** | 1.16x | 1.42x |
+| 32 x 16k | 4239 | 7865 | **8238** | 1.05x | 1.94x |
+
+- **FlashInfer's attention** helps with guessing only from 256 requests on, by up to 3%, and without guessing from 128
+  on, by 4% to 13%. At 32 requests with guessing it costs 16% to 28% (short and 4k prompts), on both sides.
+- **At 512 requests with short prompts guessing does not pay.** With FlashInfer's attention ours is faster without it.
+- **At one request ours is level with dense.** Its speed depends on the text it writes: 716 to 753 in five runs. Dense
+  is at 751 there without the buffer (job 25600), so slightly better than in the table.
+
+Jobs: 25568 (ours with guessing), 25569 (dense), 25570 (ours without); with FlashInfer 25579, 25580, 25581. Some ran at
+the same time on other GPUs of the node. The points with 1, 8 and 32 requests, repeated five times with none of my other
+jobs running, agree within 1.5%: 747, 5519 and 17609 for ours (25598), 741, 5274 and 15962 for dense (25599). Command:
+
+    GRID=1 GRID_FOLDER=mtp MAX_BATCH=512 MEM_FRACTION=0.6 LOWRANK_QWEN_CUDA=decode,fold LABEL=ours-mtp3 \
+        sbatch -p background --time=00:12:00 slurm/throughput.sbatch adaptive-u16-rebasis-int8-w8-r16-mtp3 \
+        --text aime --window 1024 --repeats 2 --cache-tokens 1500000 \
+        --batch-sizes 1 8 32 128 256 512 --contexts 128 4096 16384
+
+For dense: `dense-mtp3-bf16` with `SGLANG_ARGS="--enable-linear-replayssm-spec"`. For FlashInfer's attention:
+`SGLANG_ARGS="--decode-attention-backend flashinfer --speculative-attention-mode decode"`.
+
+**The dense baseline.** Tried at 128-token prompts (tokens per second):
+
+| dense with MTP | 8 | 32 | 128 | 256 | job |
+|---|---:|---:|---:|---:|---|
+| bf16, default | 5127 | 13799 | 23416 | 24846 | 25543 |
+| **bf16, `--enable-linear-replayssm-spec`** | **5337** | **15947** | **26291** | **28150** | 25544 |
+| the same with FlashInfer's kernels for the states | 5276 | 15913 | 26080 | 27872 | 25571 |
+| fp32, FlashInfer's kernels for the states | 4744 | 12139 | 17886 | 18787 | 25572 |
+| bf16, default, `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` | 5097 | 13902 | 23551 | 24890 | 25546 |
+
+FlashInfer's check on bf16 states without the buffer does not start on an H200 (`initial_state must be float32`, job
+25545). The switch in the last row records more steps as CUDA graphs. It changes neither side by more than 1% (ours: job
+25547 against 25551). `SGLANG_ENABLE_METADATA_GLUE_GRAPH=1` does nothing either (jobs 25557, 25558).
+
+### Where the time of a check goes
+
+Milliseconds per check, 128-token prompts, recorded over 32 checks (ours: job 25576, dense with the buffer: 25578):
+
+| | ours, 32 | dense, 32 | ours, 256 | dense, 256 |
+|---|---:|---:|---:|---:|
+| state: check the guesses | 0.25 | 0.44 | 1.17 | 3.04 |
+| state: write-back | 0.09 | 0.64 | 0.67 | 5.46 |
+| undo, with the short convolution's window | 0.06 | 0.03 | 0.54 | 0.23 |
+| attention | 0.68 | 0.68 | 1.89 | 1.80 |
+| copies | 0.13 | 0.13 | 0.76 | 0.75 |
+| rest (feed-forward layers, word choice, guessing) | 5.18 | 5.14 | 19.41 | 18.91 |
+| **GPU busy** (some of it runs side by side) | **6.2** | **6.9** | **24.3** | **30.1** |
+| whole check, from the measured speed | 6.4 | 7.0 | 25.6 | 31.2 |
+
+- **State work is now 6% of a check at 32 requests and 10% at 256**, against 16% and 29% for dense. More speed has to
+  come from the rest.
+- **The gap at few requests was made by the recording.** The first version seemed to leave the GPU idle for 0.33 ms per
+  check at 32 requests. A trace of the CPU shows what it is: the GPU has finished, and SGLang's CPU loop (sort out the
+  results, plan the next step, launch it) is not back yet. That loop takes as long with dense states (15.6 ms per check
+  under the tracer, ours 15.8; jobs 25538 and 25539), but the dense GPU finishes later, so less of it shows. Recording
+  slows the loop down. Without recording, the last two rows leave about 0.15 ms per check at 32 requests, for ours and
+  for dense. There the CPU waits for the GPU, 0.5 ms per check (job 25559, with a clock added to a copy of the code).
+- **At 1 and 8 requests CPU and GPU take equally long.** A check takes 4.8 and 5.1 ms, and the GPU is busy for 4.7 and
+  5.0 of it (job 25553). The CPU hardly ever waits. Our own part of its work was 0.24 ms per check; launching our
+  kernels now takes about a third less.
+- SGLang's packed inputs go to our kernel without a copy.
+
+### Accuracy
+
+**The head guesses as well with our states as with dense ones.** Tokens kept per check, greedy, same prompts, two runs:
+
+| | ours, int8 | dense fp32 |
 |---|---:|---:|
-| GSM8K, 1000 answers of about 350 tokens, two runs | 3.488, 3.481 | 3.474, 3.473 |
-| AIME with reasoning, 64 answers of 4096 tokens | 3.501 | 3.487 |
-| 16 prompts of 16,384 tokens, 1000 new tokens | 3.464 | 3.469 |
+| GSM8K, 1000 answers of about 350 tokens | 3.484, 3.482 | 3.474, 3.473 |
+| AIME with reasoning, 64 answers of 4096 tokens | 3.501, 3.499 | 3.487 |
+| 16 prompts of 16,384 tokens, 1000 new tokens | 3.488, 3.470 | 3.469 |
+
+Dense is from the first version's jobs (25340 to 25347).
+
+**GSM8K, 1000 problems, two runs each:** 924 and 929 solved with guessing, 926 and 924 without. Paired by problem,
+guessing changes the result by +0.2 ± 0.7 points. HMMT and LiveCodeBench have not been run with guessing.
 
 **Guessing changes our answers no more than running the server a second time does.** Greedy answers go apart at some
-point, since numbers are rounded differently in another batch, and one other token changes the rest:
+point, since the rounding draws other random numbers and one other token changes the rest:
 
 | | GSM8K, identical answers | GSM8K, tokens until the first difference | AIME | 16k prompts |
 |---|---:|---:|---:|---:|
-| ours: with against without guessing, two pairs | 310, 296 of 1000 | 240, 233 | 227, 201 | 213, 222 |
-| ours without guessing: second run against first | 337 | 263 | 185 | 204 |
-| dense: with against without guessing, two pairs | 544, 529 | 498, 476 | 446, 446 | 305, 305 |
-| dense without guessing: second run against first | 1000 | none | none | none |
+| with against without guessing, two pairs | 196, 221 of 1000 | 173, 184 | 165, 149 | 152, 250 |
+| without guessing: second run against first | 194 | 172 | 155 | 171 |
+| with guessing: second run against first | 210 | 179 | 168 | 179 |
 
-Two runs of ours without guessing differ because the write-backs of all requests share one clock, which stands somewhere
-else when the second run begins, and what a write-back drops depends on where the tokens are in the buffer. With
-guessing the clock starts again with every new batch, and there the second run gave the same 64 AIME answers and the
-same 16 answers to long prompts, token by token.
+Jobs: 25576 with guessing, 25577 without.
 
-**GSM8K, 1000 problems, solved in two runs each:** dense 922 and 922, dense with guessing 921 and 919, ours 919 and 916,
-ours with guessing 914 and 915. Paired by problem, average of both runs: guessing changes ours by -0.3 ± 0.9 points and
-dense by -0.2 ± 0.9. Ours against dense: -0.5 ± 1.1 without and -0.6 ± 1.2 with guessing. So no loss is visible, and one
-of up to about a point could hide. HMMT and LiveCodeBench were not run. After one more safety check was added to the
-code, a third run of ours with guessing solved 919, and gave the same AIME and 16k answers as before, token by token
-(job 25365).
+### Tests of the kernels
 
-**Speed of this untuned version**, AIME prompts of 1024 tokens, tokens per second, all with fp32 states:
+`test_guessing`, `test_cuda_check`, `test_cuda_decode`, `test_cuda_fold` and `test_delayed`: 256 passed, 8 skipped (job
+25566). What the new ones do:
 
-| requests | dense | dense + MTP | ours | ours + MTP |
-|---|---:|---:|---:|---:|
-| 32 | 6848 | 12891 | 7842 | 13758 |
-| 256 | 16969 | 19434 | 24063 | 24927 |
+- **One check against float64** (`tests/test_cuda_check.py`): 4B and 27B (32 and 48 heads), bf16 and int8, 2 and 4
+  tokens, all sizes of states. Rows beyond the fill level are poisoned with large numbers, and some requests have no
+  room. The outputs are off by at most 0.26% of their size, the rounding of the bf16 output itself. New rows are off
+  by less than one step of int8, or half of one of bf16. Nothing else in memory changes, and requests without room are
+  left alone and counted.
+- **40 checks in a row** (`tests/test_guessing.py`), with random numbers of accepted tokens. Requests sit out checks
+  (138 times) and write-backs (81), end (62), and are thrown out and start again (20). Largest difference of the
+  outputs:
 
-Milliseconds per check:
+| int8, 4B | guessing to one at a time | control: other rounding | control: tokens in other rows | guessing to float64 | one at a time to float64 |
+|---|---:|---:|---:|---:|---:|
+| keys from 3 directions, a cut loses nothing | 3.8% | 3.4% | 3.6% | 3.0% | 3.2% |
+| random keys, a cut loses the most | 13% | 12% | 13% | 66% | 66% |
 
-| requests | | whole check | state: check | state: write-back or undo | copies | nothing runs |
-|---|---|---:|---:|---:|---:|---:|
-| 32 | dense + MTP | 8.87 | 1.76 | 0.93 | 0.14 | 0.26 |
-| | ours + MTP | 8.72 | 1.28 | 0.46 | 0.32 | 0.62 |
-| 256 | dense + MTP | 46.24 | 15.28 | 7.71 | 0.75 | 0.40 |
-| | ours + MTP | 36.17 | 8.45 | 3.60 | 1.39 | 0.45 |
-
-- **The GPU does wait at 32 requests**, 0.36 ms per check longer than with dense states. Nearly all of it is one gap per
-  check (0.33 ms, against 0.04), after a copy and before a lookup by index. I take it that the CPU falls behind while it
-  starts our write-back in many small steps; I did not trace it. At 256 requests there is no such gap.
-- The Triton kernel takes 8.45 ms at 256 requests. The int8 prototype below takes 0.77 ms.
-- The extra copies are ours: SGLang hands out queries, keys and values as strided views, and our kernel wants them
-  packed.
-
-**The kernel alone** (`tests/test_guessing.py`): 40 checks with random numbers of accepted tokens, ranks 4, 8, 16 and
-full together. Requests sit out checks (138 times) and write-backs (81), end (62), and are thrown out and start again
-(20). Largest difference of the outputs in fp32:
-
-| | guessing to one token at a time | control: last bit of the inputs changed | control: tokens in other rows | guessing to float64 |
-|---|---:|---:|---:|---:|
-| keys from 3 directions, a cut loses nothing | 1.5e-6 | 1.4e-6 | 2.3e-6 | 1.3e-6 |
-| random keys, before the first cut | 3.0e-7 | 2.2e-7 | 0 | |
-| random keys, over all | 1.6e-4 | 5.4e-4 | 0.25 | 0.65, as one at a time |
-
-So the kernel is right to the last bits, and the cuts make such differences grow.
-
-Jobs: 25340, 25341, 25346, 25347 (answers and first profile), 25357 to 25360 (speed and profile), 25352 and 25354
-(kernel test). Command: `AGAIN=1 MEM_FRACTION=0.65 sbatch ... slurm/same_answers.sbatch adaptive-u16-rebasis-w8-mtp3
-gsm8k:1000 aime:64x4096 long:16x1000`, then `python scripts/same_answers.py compare LABEL LABEL`. For speed and profile,
-no texts but `PROFILE="32x1024 256x1024" SPEED="32 256"`.
+  With bf16 the first row is 1.3%, 1.3%, 1.3%, 1.0% and 1.0%. In fp32, where nothing is rounded, guessing and one at a
+  time agree to 6e-7. So guessing adds no error of its own; the limits in the tests are tied to these controls.
 
 ### How it hangs on SGLang
 
-`sglang_adaptive/guessing.py` holds the kernel and `GuessingStore`. `sglang_states.py` connects it. No SGLang file is
-edited; these functions are replaced when our plug-in loads (paths inside `sglang/srt/`, version 1.0.1):
+`sglang_adaptive/guessing.py` holds `GuessingStore`, `sglang_adaptive/cuda/` the kernels: `check.cu` reads a state once
+for all tokens of a check and appends their rows, `guesses.cu` counts the accepted ones, `fold.cu` and `fold16.cu` write
+back. `state.h` is what `check.cu` shares with `decode.cu`, the kernel for one token. fp32 states and other ranks use a
+Triton kernel in `guessing.py`; int8 needs CUDA. `sglang_states.py` connects all this. No SGLang file is edited; these
+functions are replaced when our plug-in loads (paths inside `sglang/srt/`, version 1.0.1):
 
 | function | where | what ours does | for guessing |
 |---|---|---|---|
@@ -107,36 +185,44 @@ still takes care of the short convolution, also when guesses are wrong.
 
 **The buffer cannot overflow unseen.** The CPU does not know how many tokens were accepted, so it counts 4 per check for
 each request, and writes the whole batch back when one request might not have room. A request it does not know counts as
-full. Should this ever fail, the kernel leaves the buffer alone and counts the case, and one of the next write-backs
-stops the server with an error. No run hit it.
+full. Should this ever fail, the kernel leaves that request's buffer alone and counts the case, and one of the next
+write-backs stops the server with an error. No run hit it.
 
 ### What is fragile
 
 - `_reconstruct_ssm_from_tuples` is a private function of SGLang. It is only used for a chain of guesses with Triton's
   check kernel, without `--enable-linear-replayssm-spec` and without prefix caching. If SGLang renames it, our plug-in
-  does not load. If SGLang stops calling it, for example because `SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH` records
-  this step, the next check stops the server with an error.
+  does not load. If SGLang stops calling it, the GPU has counted fewer answers than checks, and a write-back soon after
+  stops the server with an error.
+- SGLang may record that step in a CUDA graph (`SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH`). This works: nothing in it
+  is decided on the CPU (job 25547, tokens per check and speed as usual; no GSM8K).
 - No request was thrown out for lack of memory in the server runs. Only the kernel test covers that.
 - SGLang still reserves its three vectors per token, which we do not use.
 
 ### What is missing
 
-- **Rank 16** (branch `cuda-rank16`): the kernel reads any number of stored rows that is a multiple of 4, and its test
-  has states of rank 16. The branch merges without conflicts (tried at `e8d874d`, not run), which brings the name and
-  the choice of ranks. A write-back then takes longer.
-- **bf16** works in the server as it is (`adaptive-u16-rebasis-bf16-w8-mtp3`, one run, job 25366): 3.472, 3.515 and
-  3.491 tokens kept per check on the three texts above, 915 of 1000 GSM8K problems solved. Its speed was not measured.
-- **int8, and speed**: `verify_prototype.cu` has to take the place of the Triton kernel behind `GuessingStore.check`. It
-  needs the fill level per slot and the overflow check, and rank 16 was not tried there. Also worth doing: packed inputs
-  without the extra copies, and fewer small steps around the write-back.
+- HMMT and LiveCodeBench with guessing.
+- The 27B in the server. Its kernels are tested, with 48 heads.
+- bf16 with the CUDA kernels in the server. They are tested, and timed on their own.
+- Other numbers of guesses. The CUDA kernel can check 1 or 3.
 
-## Recommendation
+### The first version
+
+`adaptive-u16-rebasis-w8-mtp3`: fp32, ranks 4, 8 and full, a check kernel in Triton. It was built to be right, not fast.
+1024-token prompts, all fp32: 13758 tokens per second at 32 requests and 24927 at 256, against 12891 and 19434 for dense
+with MTP. GSM8K, two runs each: 914 and 915 with guessing, 919 and 916 without; dense 921 and 919 with, 922 and 922
+without. Jobs 25340 to 25366.
+
+# The design
+
+## The idea in short
 
 - One new kernel reads each state once for all 4 tokens and appends 4 rows to the buffer.
-- Each request gets its own fill level (`position`). Accepting `n` tokens moves it on by `n`. That is the whole undo.
+- Each request gets its own fill level (`position` here, `filled` in the code). Accepting `n` tokens moves it on by `n`.
+  That is the whole undo.
 - All buffers are written back together after every second check. Two checks add at most 8 rows, so the present buffer
   of 8 rows is always enough.
-- Always use 3 guesses to begin with. Fewer do not pay up to 256 requests. From about 512 requests with short prompts,
+- Always use 3 guesses to begin with. Fewer hardly pay up to 256 requests. From about 512 requests with short prompts,
   guessing gains nothing.
 
 ## What SGLang 1.0.1 does today
@@ -156,18 +242,17 @@ Paths are inside `sglang/srt/` unless they start with `sglang/`.
   state per token.
 - `--enable-linear-replayssm-spec` uses a buffer of the last 16 tokens instead (SGLang #28695). In bf16 it still writes
   the full state at every check. It is faster than the default from 32 requests on, see below, and off unless asked for.
-- **Places to plug in.** `target_verify` of the kernel class for the check (ours raises an error today,
-  `src/lowrank_qwen/sglang_states.py:178`). `update_mamba_state_after_mtp_verify` for the undo; it runs after sampling,
-  outside the recorded graphs, and gets the number of accepted tokens as a tensor on the GPU. SGLang's KDA models
-  already have a path there that only rolls back the convolution windows and notes the accepted count. That is just what
-  we need.
+- **Places to plug in.** `target_verify` of the kernel class for the check. `update_mamba_state_after_mtp_verify` for
+  the undo; it runs after sampling, outside the recorded graphs, and gets the number of accepted tokens as a tensor on
+  the GPU. SGLang's KDA models already have a path there that only rolls back the convolution windows and notes the
+  accepted count. That is just what we need.
 - `--speculative-adaptive` changes the number of guesses with the batch size. It accepts MTP, because SGLang treats
   `NEXTN` as `EAGLE` (read in the code, not run).
 
-## Where the time goes
+## Where the time goes with dense states
 
-Milliseconds per check in the server, Qwen3.5-4B, dense bf16, 3 guesses, AIME prompts, one H200, recorded over 32
-checks:
+Milliseconds per check in the server, Qwen3.5-4B, dense bf16 without the buffer, 3 guesses, AIME prompts, one H200,
+recorded over 32 checks:
 
 | requests x prompt tokens | 1 x 128 | 8 x 128 | 32 x 128 | 128 x 128 | 256 x 128 | 128 x 4k | 32 x 16k |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -191,8 +276,7 @@ a check takes 4.7 ms at one request and 5.5 at 8 (from the measured speed), and 
   takes over.
 - "Rest" grows with the number of tokens checked, also wrong ones: 1024 tokens per pass at 256 requests. This is what
   makes guessing pay less in large batches.
-- The buffer variant saves 5%, 10% and 11% at 32, 128 and 256 requests. **So the dense MTP numbers in our tables are not
-  the strongest dense setup.** We should add this flag to the baseline.
+- The buffer variant saves 5%, 10% and 11% at 32, 128 and 256 requests. It is our baseline above.
 
 ## The kernel: 4 tokens, one read
 
@@ -206,24 +290,28 @@ between. It does not. Token `t` adds `write_t key_t^T` to the state, so for any 
 3. Go through the tokens in order. Each one gives its output and its write, and corrects the products of the later
    tokens.
 
-Step 3 needs no memory traffic. The prototype is `scripts/verify_prototype.cu`, built from the parts of our `decode.cu`.
+Step 3 needs no memory traffic. The kernel is `sglang_adaptive/cuda/check.cu`.
 
-Milliseconds per check for the 24 layers, average rank 16, recorded graph (`scripts/verify_prototype.py`, job 25171):
+Milliseconds per check for the 24 layers, average rank 16 with rank 16 among the sizes (`-r16`), recorded graph
+(`scripts/check_speed.py`, job 25601):
 
-| requests | 1 | 8 | 32 | 128 | 256 |
-|---|---:|---:|---:|---:|---:|
-| ours int8: check 4 tokens | 0.099 | 0.107 | 0.172 | 0.440 | 0.766 |
-| + accept (move `position`) | 0.011 | 0.011 | 0.012 | 0.015 | 0.019 |
-| + write-back, every 2nd check | 0.056 | 0.056 | 0.060 | 0.225 | 0.450 |
-| **ours int8, total** | **0.165** | **0.174** | **0.244** | **0.679** | **1.234** |
-| ours bf16, total | 0.158 | 0.173 | 0.291 | 0.870 | 1.574 |
-| ours int8, writing back at every check (4 buffer rows) | 0.218 | 0.224 | 0.284 | 0.829 | 1.555 |
-| ours int8, 1 guess (2 tokens), total | 0.117 | 0.124 | 0.173 | 0.467 | 0.793 |
-| *ours int8 without guessing, per token* | 0.083 | 0.090 | 0.127 | 0.319 | 0.545 |
-| SGLang dense bf16, default (in the server) | 0.23 | 0.68 | 2.30 | 6.54 | 12.85 |
-| SGLang dense bf16, buffer (in the server) | 0.18 | 0.37 | 1.07 | 4.34 | 8.49 |
+| requests | 1 | 8 | 32 | 128 | 256 | 512 |
+|---|---:|---:|---:|---:|---:|---:|
+| ours int8: check 4 tokens | 0.112 | 0.120 | 0.203 | 0.496 | 0.870 | 1.666 |
+| + count the accepted tokens | 0.018 | 0.018 | 0.018 | 0.018 | 0.018 | 0.018 |
+| + write-back, every 2nd check | 0.068 | 0.068 | 0.076 | 0.287 | 0.569 | 1.141 |
+| **ours int8, total** | **0.197** | **0.205** | **0.297** | **0.800** | **1.457** | **2.824** |
+| ours int8 without rank 16 | 0.183 | 0.192 | 0.258 | 0.700 | 1.272 | 2.474 |
+| ours bf16, total | 0.181 | 0.198 | 0.320 | 0.909 | 1.654 | 3.194 |
+| *ours int8 without guessing, per token* | 0.083 | 0.091 | 0.134 | 0.339 | 0.581 | 1.094 |
+| SGLang dense bf16, default (in the server) | 0.23 | 0.68 | 2.30 | 6.54 | 12.85 | |
+| SGLang dense bf16, buffer (in the server) | 0.18 | 0.37 | 1.07 | 4.34 | 8.49 | |
 
-Checking 4 tokens costs only 1.8x as much as reading for one at 256 requests, 1.4x at one request.
+- **Rank 16** costs 0.19 ms at 256 requests: 0.06 for reading and 0.13 for the write-back, whose cut has more columns to
+  sort out.
+- **The fill level per request** costs 2% of the reading. The prototype, with one level for all, took 0.76 ms to read;
+  now it is 0.81 without rank 16. The other 4% I cannot explain.
+- Checking 4 tokens costs twice as much as reading for one at 256 requests, 1.7x at one request.
 
 ## Three ways to schedule the write-back
 
@@ -239,8 +327,8 @@ Checking 4 tokens costs only 1.8x as much as reading for one at 256 requests, 1.
 | new code | least | a little more | most |
 
 **B is the best.** The write-back already treats missing rows as absent, so a buffer with 2 or 7 tokens needs no new
-code there. Against A it costs 0.8 MiB per request and saves 14 to 21% of the state work. A and B were timed; C was not,
-its column is reasoned.
+code there. Against A it costs 0.8 MiB per request and saves 14 to 21% of the state work. A and B were timed with the
+prototype, without rank 16; C was not, its column is reasoned.
 
 Two ways not to take:
 
@@ -253,63 +341,23 @@ Memory per request: 5.0 MiB, against 24 + 2.9 MiB for dense bf16 with MTP. Nothi
 its own attention cache, 4 KiB per token of text, in both cases.
 
 **Recorded graphs.** The check has a fixed shape (4 tokens). `position` is read on the GPU when the graph runs.
-Accepting and writing back run outside the graph, as today, with shapes that do not depend on how many tokens were
-accepted, so the CPU never waits for that number. SGLang can also record the part after the check
-(`SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH`, off unless a larger option turns it on). Leave it off: the random seed of
-our write-back is drawn on the CPU and would be frozen in a recording.
+Writing back runs outside the graph, before the check, with shapes that do not depend on how many tokens were accepted,
+so the CPU never waits for that number. Counting the accepted tokens may be recorded or not. A write-back must not be
+recorded: its random seed is drawn on the CPU and would be frozen.
 
-## Expected speed
+## The estimate, and what else it says
 
-Tokens per second, int8, one H200, greedy. MTP always means 3 guesses. **Bold is an estimate.** "Ours, no guessing" is
-measured with bf16 states and the old Triton kernels, minus what the CUDA int8 kernels save per step in the kernel race.
-The buffer column takes the difference between the two profiles above off the measured time.
-
-| requests x prompt tokens | dense MTP, measured | dense MTP with SGLang's buffer | ours, no guessing | ours + MTP | over dense MTP | over dense MTP with buffer | over ours |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 1 x 128 | 750 | same | **320** | **760** | 1.01x |  | 2.39x |
-| 8 x 128 | 5069 | same | **2450** | **5580** | 1.10x |  | 2.27x |
-| 32 x 128 | 13777 | **14500** | **8830** | **18400** | 1.34x | 1.27x | 2.09x |
-| 128 x 128 | 23450 | **26000** | **24300** | **33800** | 1.44x | 1.30x | 1.39x |
-| 256 x 128 | 24784 | **27700** | **32000** | **36500** | 1.47x | 1.32x | 1.14x |
-| 1 x 4k | 750 | same | **310** | **760** | 1.01x |  | 2.42x |
-| 8 x 4k | 4672 | same | **2290** | **5100** | 1.09x |  | 2.23x |
-| 32 x 4k | 11584 | **12100** | **6980** | **14700** | 1.27x | 1.22x | 2.11x |
-| 128 x 4k | 17694 | **19100** | **13400** | **23000** | 1.30x | 1.20x | 1.72x |
-| 256 x 4k | 18470 | **20000** | **15900** | **24300** | 1.31x | 1.21x | 1.52x |
-| 1 x 16k | 726 | same | **300** | **740** | 1.01x |  | 2.43x |
-| 8 x 16k | 3998 | same | **1880** | **4310** | 1.08x |  | 2.29x |
-| 32 x 16k | 7883 | **8110** | **4160** | **9220** | 1.17x | 1.14x | 2.22x |
-| 128 x 16k | 10169 | **10600** | **5550** | **11700** | 1.15x | 1.10x | 2.11x |
-| 1 x 64k | 662 | same | **270** | **670** | 1.01x |  | 2.48x |
-| 8 x 64k | 2436 | same | **1080** | **2550** | 1.05x |  | 2.35x |
-| 32 x 64k | 3420 | **3460** | **1480** | **3650** | 1.07x | 1.05x | 2.47x |
-
-**How it is estimated.** Time per check of dense MTP = requests x 3.5 / measured speed. Take away its state work, add
-ours, both from the tables above. Example, 256 requests, 128 tokens: 36.15 ms - 12.85 ms + 1.23 ms = 24.5 ms for 896
-tokens. Swapping kernel times like this worked before: it matched the servers to about 0.3 ms per step up to 256
-requests (README, "Kernels explain the servers"), except for SGLang's own buffer, which leaves the GPU idle for a
-moment. So the estimate assumes that our code adds no new waits.
+Before the kernels were in the server I estimated the speed by swapping kernel times in the measured checks. It said
+18400, 33800 and 36500 tokens per second at 32, 128 and 256 requests with short prompts; measured are 17571, 31877 and
+34602, about 5% less. SGLang's buffer is faster than I had estimated at 32 requests (15904 instead of 14500). So the
+gain over it is smaller than the 1.2x to 1.3x I had expected.
 
 - **256 x 16k, 128 x 64k and 256 x 64k do not fit** on one GPU: attention keeps 36 KiB per token with the head, so 256 x
   16k needs 144 GiB.
-- **Where guessing stops paying.** Dense: at 256 requests with short prompts it is only 1.07x the speed of dense alone.
-  Ours: 1.14x there, and about even at 512 (if a check grows as from 128 to 256 requests: 47 ms for 1792 tokens, 38k
-  tokens/s, against 36k to 40k). With longer prompts it always pays, because attention reads its cache once for 4 tokens
-  instead of 4 times.
-- **Fewer guesses in large batches?** Hardly worth it up to 256 requests: with ours, 2 and 3 guesses come out level
-  there.
+- **Fewer guesses in large batches?** Hardly worth it up to 256 requests: by the same estimate 2 and 3 guesses come out
+  level there (37100 and 36800 tokens per second), and 1 guess behind (34800). Not measured.
 - **More guesses in small batches?** Not measured. SGLang's own table goes up to 7 for one request. Our buffer allows 7
   if every check is written back.
-
-| ours + MTP, 128-token prompts, estimate | 1 guess | 2 guesses | 3 guesses | no guessing |
-|---|---:|---:|---:|---:|
-| tokens kept per check (measured, dense) | 1.94 | 2.76 | 3.47 | 1 |
-| 128 requests | 30600 | 32700 | **34000** | 24300 |
-| 256 requests | 34800 | **37100** | 36800 | 32000 |
-
-Same method as above, with the exact tokens per check (hence 34000 and 36800 instead of 33800 and 36500). Dense state
-work with 1 and 2 guesses comes from jobs 25172 and 25184, dense speeds from the grid. Our 3-token check is taken as the
-middle between 2 and 4 tokens; it was not timed.
 
 ## Accuracy
 
@@ -318,22 +366,7 @@ middle between 2 and 4 tokens; it was not timed.
 - **It is not bit for bit the same as one token at a time.** The check uses its own writes before they are rounded to
   int8; one token at a time reads them back rounded. And buffers are written back after 2 to 8 tokens instead of always
   8, about 7 on average, so there are a few more cuts, and the rounding draws other random numbers.
-- **Measured** (`scripts/verify_prototype.py --test`, job 25170, passed): 24 checks with a random number of accepted
-  tokens for each request, 3 layers, some missing requests. Guessing is compared with taking only the accepted tokens,
-  one by one. "Control" is one by one against itself, with other random numbers. Worst check, difference of the outputs:
-
-| keys | | guessing | control | error to float64: guessing | one by one |
-|---|---|---:|---:|---:|---:|
-| few directions (the cut loses nothing) | int8 | 2.19% | 2.08% | 1.96% | 2.01% |
-| | bf16 | 0.67% | 0.67% | 0.59% | 0.60% |
-| fully random (the cut loses most) | int8 | 11.6% | 11.5% | 67.5% | 67.5% |
-| | bf16 | 7.7% | 9.0% | 67.9% | 67.8% |
-
-  So guessing changes the result no more than another random seed does. The first run of this test (job 25163) failed: I
-  had set a fixed limit of 10% for the state difference with random keys. The control showed that this limit was wrong,
-  not the kernel, and replaced it.
-- **In the server** the head guesses as well from our slightly different hidden values as from dense ones, and GSM8K
-  shows no loss (fp32, see "The first version in the server"). HMMT and LiveCodeBench are still to do.
+- **It adds no error of its own**, see "Tests of the kernels" and "Accuracy" above.
 
 ## Prior work
 
@@ -363,26 +396,11 @@ I read parts of ReplaySSM, SpecLA, HybridSpec and TreeWY, the GitHub pages by su
 | block drafters (DFlash, 8 to 16 guesses) | yes, but not with 8 rows | 16 rows; int8 write-back supports at most 8 today, and 16 made write-backs slower |
 | trees of guesses | possible | each token needs its parent instead of "all before it" in step 3, and the accepted branch must be moved to the front of the buffer. SGLang asks for a chain (`topk 1`) in all fast paths, so not now |
 
-## Plan
-
-Steps 2 to 4 are done for fp32, with a Triton kernel in place of step 1.
-
-| step | what | size |
-|---|---|---|
-| 1 | Kernel: move the prototype next to `decode.cu`, for 2, 3 and 4 tokens; `decode.cu` reads `position` per request as well | the prototype is 400 lines and works; about 100 lines to change, plus its test |
-| 2 | Store: `position` per slot, `accept`, write-back every 2nd check, `reset` clears both | about 60 lines in `delayed.py`, tests for new and leaving requests |
-| 3 | SGLang: `target_verify`; replace the undo by "convolution windows + accept"; do not reserve the 2.9 MiB per request; keep the check out of the prompt path in `sglang_states.py` | about 150 lines, the riskiest step |
-| 4 | Server test: same prompts with and without guessing, tokens kept per check, GSM8K | one setup |
-| 5 | Speed table against dense MTP **with** `--enable-linear-replayssm-spec`; then HMMT and LiveCodeBench | about 10 GPU minutes per setup for speed (README); accuracy runs as before |
-| 6 | Later, if step 5 shows a need: number of guesses by batch size | SGLang's `--speculative-adaptive`, needs 1-token checks |
-
 ## Risks
 
-- **SGLang's schedule around the check.** It is long and changes often. Its own buffered path leaves the GPU idle in
-  places. If ours does too, small batches gain nothing.
-- **A request that skips a step.** All write-backs happen together, so a request that sits out one of them would
-  overflow its buffer. Today's code relies on the same thing. The kernel should refuse to write past the buffer, and a
-  test should count such cases.
-- **New requests** join with an empty buffer between two write-backs. The write-back handles it, also in the server.
-- **Fewer accepted guesses** with our states would lower all estimates in proportion. (In fp32 there are not fewer.)
-- **The gain over dense shrinks with long prompts**, to about 1.07x at 32 x 64k. Faster attention helps more there.
+- **SGLang's schedule around the check.** It is long and changes often.
+- **A request that skips a step.** All write-backs happen together, so a request that sits out one of them could
+  overflow its buffer. The CPU's worst-case count covers this, the kernel refuses to write past the buffer, and the test
+  has such requests.
+- **The gain over dense shrinks with long prompts**, because attention takes over. Faster attention helps more there.
+- **Next, if wanted:** the number of guesses by batch size. SGLang's `--speculative-adaptive` needs checks of 1 token.
