@@ -24,6 +24,7 @@ import argparse
 import asyncio
 import json
 import math
+import os
 import random
 import statistics
 import subprocess
@@ -69,7 +70,7 @@ PROBLEMS = {
 
 def reasoning_prompts(count: int, length: int, problems: list[str]) -> list[list[int]]:
     """Chats that ask for one problem after a reasoning block, filled up in front with other problems."""
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+    tokenizer = load_tokenizer()
     chat = [{"role": "user", "content": "PROBLEM"}]
     template = tokenizer.apply_chat_template(chat, tokenize=False, add_generation_prompt=True, enable_thinking=True)
     before, after = template.split("PROBLEM")
@@ -88,9 +89,17 @@ def reasoning_prompts(count: int, length: int, problems: list[str]) -> list[list
     return batch
 
 
+def load_tokenizer():
+    """The one of $MODEL if that is no Qwen3.5: other token ids mean nothing to it. All Qwen3.5 share one."""
+    model = os.environ.get("MODEL", MODEL_NAME)
+    if "Kimi" in model:
+        return AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+    return AutoTokenizer.from_pretrained(MODEL_NAME)
+
+
 def gsm8k_prompts(count: int, length: int) -> list[list[int]]:
     """GSM8K questions in a row, cut off anywhere."""
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+    tokenizer = load_tokenizer()
     problems = [problem.prompt + "\n\n" for problem in BENCHMARKS["gsm8k"](1000).problems]
     if length <= PROMPT_TOKENS:
         ids = tokenizer("".join(problems), add_special_tokens=False).input_ids
