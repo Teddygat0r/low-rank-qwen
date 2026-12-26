@@ -18,14 +18,16 @@ class _Member(ctypes.Structure):
 
 
 @functools.cache
-def _layer_type(heads: int, rank_16: bool):
+def _layer_type(heads: int, rank_16: bool, kda: bool):
     middle = [("middle", ctypes.c_int32), ("middle_inverse", ctypes.c_uint32)] if rank_16 else []
+    copies = [("next_copy", ctypes.c_int64)] if kda else []
 
     class Layer(ctypes.Structure):
         _fields_ = [
             *((name, ctypes.c_int64) for name in ("slot_rows", "buffer_row", "strongest_row")),
             *((name, ctypes.c_int32) for name in ("full", "low")),
             *((name, ctypes.c_uint32) for name in ("full_inverse", "low_inverse")),
+            *copies,
             *middle,
             ("members", _Member * heads),
         ]
@@ -36,7 +38,7 @@ def _layer_type(heads: int, rank_16: bool):
 def _plan(store):
     """For every layer: the table that the kernel takes, and `append_groups` of the states it cannot read."""
     plan = []
-    first_rows = store.first_rows.tolist()
+    first_rows, kda = store.first_rows.tolist(), hasattr(store, "marks")
     for layer, columns in enumerate(store.columns.tolist()):
         full = [head for head, size in enumerate(columns) if size == uneven.DENSE]
         middle = [head for head, size in enumerate(columns) if size == 16]
@@ -44,9 +46,10 @@ def _plan(store):
         buffer_row = store.layer_buffers[layer]
         members = [_Member(first_rows[layer][head], head, columns[head]) for head in full + middle + low]
         inverse = {count: 2**31 // max(count, 1) + 1 for count in map(len, (full, middle, low))}
-        table = _layer_type(store.heads, bool(middle))(
+        table = _layer_type(store.heads, bool(middle), kda)(
             *(store.slot_rows, buffer_row, buffer_row - store.heads),
             *(len(full), len(low), inverse[len(full)], inverse[len(low)]),
+            *((store.decays[layer, 0].numel(),) if kda else ()),
             *((len(middle), inverse[len(middle)]) if middle else ()),
         )
         table.members[: len(members)] = members
@@ -59,12 +62,13 @@ _PLANS = weakref.WeakKeyDictionary()
 
 
 def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
+    """`store` may also be a `KdaStore`, which has `decays` and `marks` instead of `totals` and gates per key coordinate."""
     inputs = (mixed, a, b, A_log, dt_bias, slots, out)
     if store.pool.dtype != torch.bfloat16 or store.period not in PERIODS or store.key_dim != 128:
         return store.append(layer, store.append_groups[layer], *inputs)
     if store not in _PLANS:
         _PLANS[store] = _plan(store)
-    table, others = _PLANS[store][layer]
+    (table, others), kda = _PLANS[store][layer], hasattr(store, "marks")
     requests, heads, value_dim = out.shape
     assert mixed.shape == (requests, 2 * store.key_heads * store.key_dim + heads * value_dim)
     assert all(x.is_contiguous() for x in (mixed, a, b, A_log, dt_bias, slots, out))
@@ -75,6 +79,11 @@ def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
     assert mixed.data_ptr() % 8 == 0 and out.data_ptr() % 8 == 0 and store.pool.data_ptr() % 16 == 0
     defines = (f"INT8={int(store.int8)}", f"PERIOD={store.period}", f"HEADS={heads}", f"KEY_HEADS={store.key_heads}")
     defines += (f"BIAS_BF16={int(dt_bias.dtype == torch.bfloat16)}",)  # as the model was loaded
+    if kda:
+        totals, more = store.decays[layer], (store.marks[layer], store.gate_bound or 0.0, store.least_log_gate)
+        defines += ("KDA=1",)
+    else:
+        totals, more = store.totals[layer], ()
     middle = getattr(table, "middle", 0)
     defines += (f"RANK_16={int(middle > 0)}",)
     if table.full + middle + table.low:
@@ -84,8 +93,8 @@ def decode(store, layer, mixed, a, b, A_log, dt_bias, slots, out) -> None:
             function("decode.cu", "decode", defines),
             (groups, 1, 1),
             (32 * WARPS, 1, 1),
-            *(mixed, a, b, A_log, dt_bias, out, store.pool, store.totals[layer], slots, store.position),
-            *(store.key_dim**-0.5, requests, table),
+            *(mixed, a, b, A_log, dt_bias, out, store.pool, totals, slots, store.position),
+            *(store.key_dim**-0.5, requests, *more, table),
         )
     if others:
         store.append(layer, others, *inputs)
