@@ -4,7 +4,8 @@ A plug-in describes its format as a `StateStore` and calls `install`. From then 
 Gated DeltaNet model (Qwen3.5, Qwen4 and relatives):
 
 * decoding goes through `StateStore.decode`, one token per request and layer;
-* prompts run through SGLang's stock kernel on dense states that exist only during that
+* prompts run through SGLang's stock kernel (Triton's, or FlashInfer's if the server is started with
+  `--linear-attn-prefill-backend flashinfer`) on dense states that exist only during that
   forward pass (`PromptStates`), read with `StateStore.expand` and written back with
   `StateStore.compress`;
 * `StateStore.before_decode` / `after_decode` run around every decode step, outside the
@@ -31,8 +32,10 @@ from collections.abc import Callable
 import torch
 from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
 from sglang.kernels.ops.attention.fla.fused_recurrent import fused_recurrent_gated_delta_rule_packed_decode
+from sglang.kernels.ops.attention.fla.l2norm import gdn_prefill_qkv_prepare_fwd
 from sglang.srt.layers.attention import hybrid_linear_attn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import FlashInferGDNKernel
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -137,7 +140,9 @@ class PromptStates:
 
     MAX_GROUP_BYTES = 768 * 2**20  # all 24 layers for up to 16 prompts of Qwen3.5-4B
 
-    def __init__(self, store: StateStore, slots: torch.Tensor, shape: tuple[int, int, int], tokens_before: list[int] | None):
+    def __init__(
+        self, store: StateStore, slots: torch.Tensor, shape: tuple[int, int, int], tokens_before: list[int] | None
+    ):
         """`shape`: `(heads, value_dim, key_dim)` of one layer's state of one request.
 
         `tokens_before`: how much of each prompt the server has read in earlier passes. New prompts start from zero
@@ -199,6 +204,7 @@ class StoreGDNKernel(TritonGDNKernel):
     store: StateStore
     prompt_states: PromptStates | None = None
     layer_index: int = 0  # set before every layer
+    stock_kernel = None  # what SGLang had chosen for prompts
 
     def packed_decode(self, mixed_qkv, a, b, *, A_log, dt_bias, cache_indices, num_v_heads, head_v_dim, **kwargs):
         out = mixed_qkv.new_empty(1, len(mixed_qkv), num_v_heads, head_v_dim)
@@ -219,19 +225,35 @@ class StoreGDNKernel(TritonGDNKernel):
 
     def extend(self, q, k, v, g, beta, *, ssm_states, cache_indices, query_start_loc, **kwargs):
         self.store.saw_prompt(self.layer_index, g)
-        states = self.prompt_states.layer(self.layer_index)
-        output, _, _ = chunk_gated_delta_rule(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            initial_state=states,  # overwritten with the final states
-            initial_state_indices=torch.arange(len(states), device=states.device, dtype=cache_indices.dtype),
-            cu_seqlens=query_start_loc,
-            head_first=False,
-            use_qk_l2norm_in_kernel=True,
-        )
+        states = self.prompt_states.layer(self.layer_index)  # overwritten with the final states
+        if isinstance(self.stock_kernel, FlashInferGDNKernel):
+            # As in `FlashInferGDNKernel.extend`, which would copy the states out of a pool and back.
+            q, k, v = gdn_prefill_qkv_prepare_fwd(q[0], k[0], v[0])
+            output = self.stock_kernel._prefill_fn(
+                q=q,
+                k=k,
+                v=v,
+                g=g[0].float().exp(),
+                beta=beta[0].float(),
+                initial_state=states,
+                output_state=states,
+                output_final_state=True,
+                cu_seqlens=query_start_loc.long(),
+                output=None if kwargs.get("output") is None else kwargs["output"][0],
+            )[0][None]
+        else:
+            output, _, _ = chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=states,
+                initial_state_indices=torch.arange(len(states), device=states.device, dtype=cache_indices.dtype),
+                cu_seqlens=query_start_loc,
+                head_first=False,
+                use_qk_l2norm_in_kernel=True,
+            )
         self.prompt_states.finish_layer(self.layer_index)
         # No per-chunk states are returned: there is nothing the backend could cache from them.
         return output, None, None
@@ -274,6 +296,7 @@ def install(
         assert not stores, "two models with recurrent states"
         stores.append(store)
         kernels, kernel = self.kernel_dispatcher, kernel_type()
+        kernel.stock_kernel = kernels.extend_kernel
         kernels.decode_kernel = kernels.extend_kernel = kernels.verify_kernel = kernels.tree_verify_kernel = kernel
         kernels.supports_packed_decode, kernel.store = True, store
         # SGLang only warns when an external model package fails to import and then serves the
@@ -297,6 +320,14 @@ def install(
             slots, tokens_before = self.forward_metadata.mamba_cache_indices, forward_batch.extend_prefix_lens_cpu
             kernel.prompt_states = PromptStates(kernel.store, slots, shape, tokens_before)
         return extend_layer(self, layer, forward_batch, *args, **kwargs)
+
+    def prewarm_flashinfer(self, model):
+        """SGLang compiles FlashInfer's kernels when it starts, but only if it finds that kernel in its place."""
+        kernels = self.kernel_dispatcher
+        ours = kernels.extend_kernel
+        kernels.extend_kernel = getattr(ours, "stock_kernel", ours)  # the head that guesses has no kernel of ours
+        prewarm(self, model)
+        kernels.extend_kernel = ours
 
     @functools.wraps(forward)
     def forward_raw(self, forward_batch, *args, **kwargs):
@@ -329,6 +360,8 @@ def install(
     # `PromptStates` works on groups of layers, which cannot be recorded into SGLang's CUDA graphs for prompts.
     backend._prefill_graph_extend_supported = lambda self: False
     backend.__init__, backend.forward_decode, backend.forward_extend = backend_init, forward_decode, forward_extend
+    if backend is GDNAttnBackend:
+        prewarm, backend.prewarm_flashinfer_extend = backend.prewarm_flashinfer_extend, prewarm_flashinfer
     ModelRunner._forward_raw, MambaPool.clear_slots = forward_raw, clear_and_reset
     assert hasattr(hybrid_linear_attn_backend, "_reconstruct_ssm_from_tuples"), "another version of SGLang"
     hybrid_linear_attn_backend._reconstruct_ssm_from_tuples = accept_tokens

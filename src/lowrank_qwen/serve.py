@@ -48,6 +48,8 @@ SETS_RECORDED_CHATS = (
 )
 """Options of SGLang with which the user, or SGLang itself, chooses how many chats to record for."""
 
+SETS_PROMPT_KERNEL = ("--linear-attn-prefill-backend", "--linear-attn-backend")
+
 
 def cuda_kernels(config: AdaptiveState, guessing: bool) -> str:
     """Which steps run on the kernels in `sglang_adaptive/cuda/`; the others, and all other formats, run on Triton's."""
@@ -116,7 +118,11 @@ def server_command(
         flags += ["--mamba-ssm-dtype", "bfloat16"]
     if config.rule == "svd":  # its solver cannot be recorded into a CUDA graph
         flags += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
-    elif all(options.get(option) is None for option in SETS_RECORDED_CHATS):
+    if environment["LOWRANK_QWEN_CUDA"] and all(options.get(option) is None for option in SETS_PROMPT_KERNEL):
+        # These need an H100 or H200 anyway. SGLang chooses this kernel there by itself, but only for float32 states. It
+        # does not know that ours are float32 while a prompt is read.
+        flags += ["--linear-attn-prefill-backend", "flashinfer"]
+    if config.rule != "svd" and all(options.get(option) is None for option in SETS_RECORDED_CHATS):
         flags += ["--cuda-graph-max-bs-decode", str(RECORDED_CHATS)]
     return environment, [sys.executable, "-m", "sglang.launch_server", "--model-path", model, *flags, *extra]
 

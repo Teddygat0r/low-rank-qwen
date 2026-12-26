@@ -31,6 +31,20 @@ def test_only_formats_with_cuda_kernels_ask_for_them(monkeypatch):
         assert server_command(state, "Qwen/Qwen3.5-9B", [])[0]["LOWRANK_QWEN_CUDA"] == kernels, state
 
 
+def test_flashinfer_reads_prompts_where_our_cuda_kernels_run():
+    flag, both = "--linear-attn-prefill-backend", ["--linear-attn-prefill-backend", "flashinfer"]
+    for state, extra, expected in (
+        (DEFAULT_STATE, [], both),
+        (None, ["--speculative-algorithm", "NEXTN"], both),
+        (WITHOUT_CUDA, [], []),
+        (DEFAULT_STATE, [flag, "triton"], [flag, "triton"]),
+        (DEFAULT_STATE, ["--linear-attn-backend=triton"], []),
+    ):
+        command = server_command(state, "Qwen/Qwen3.5-4B", extra)[1]
+        found = [word for word in command if word in (flag, "flashinfer", "triton")]
+        assert found == expected, (state, extra)
+
+
 def test_cuda_kernels_are_refused_where_they_cannot_run(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA A100")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0))

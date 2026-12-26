@@ -39,14 +39,15 @@ def plugin():
 
 
 @pytest.mark.parametrize(
-    ("rule", "dtype", "rank"),
+    ("rule", "dtype", "rank", "flashinfer"),
     [
-        *((rule, torch.float32, RANK) for rule in sorted(adaptive.RULES)),
-        ("rebasis", torch.bfloat16, RANK),
-        ("rebasis", torch.float32, RANK - 1),
+        *((rule, torch.float32, RANK, False) for rule in sorted(adaptive.RULES)),
+        ("rebasis", torch.bfloat16, RANK, False),
+        ("rebasis", torch.bfloat16, RANK, True),
+        ("rebasis", torch.float32, RANK - 1, False),
     ],
 )
-def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule, dtype, rank):
+def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule, dtype, rank, flashinfer):
     from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
     from lowrank_qwen.hf_reference import l2norm, torch_chunk_gated_delta_rule
 
@@ -70,6 +71,8 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule,
     slots = torch.tensor(SLOTS, device="cuda", dtype=torch.int32)
     kernel = sglang_states.StoreGDNKernel()
     kernel.store = plugin.AdaptiveStore(pool[None], KEY_HEADS, VALUE_DIM, rule, rank)  # a model with one such layer
+    if flashinfer:
+        kernel.stock_kernel = sglang_states.FlashInferGDNKernel()
     prefill = slice(0, prompt_tokens)
 
     def decode_positions(step):  # the tokens of both requests at one decode step
@@ -151,6 +154,33 @@ def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule,
 
     untouched = [slot for slot in range(pool.shape[0]) if slot not in SLOTS]
     assert pool[untouched].abs().max() == 0
+
+
+@pytest.mark.parametrize("lengths", [(1,), (3000,), (1, 64, 700, 200)])
+def test_flashinfer_and_triton_read_prompts_alike(lengths):
+    """Also from states that are not zero, which both overwrite in place, and with a prompt alone (another kernel)."""
+    generator = torch.Generator("cuda").manual_seed(5)
+    tokens, starts = sum(lengths), [0, *itertools.accumulate(lengths)]
+
+    def random(*shape):
+        return torch.randn(*shape, generator=generator, device="cuda")
+
+    q, k = (random(1, tokens, KEY_HEADS, KEY_DIM).bfloat16() for _ in range(2))
+    v, g = random(1, tokens, HEADS, VALUE_DIM).bfloat16(), -0.1 * random(1, tokens, HEADS).abs()
+    beta, before = random(1, tokens, HEADS).sigmoid(), random(1, len(lengths) + 1, HEADS, VALUE_DIM, KEY_DIM)
+    slots, results = torch.arange(1, len(lengths) + 1, device="cuda", dtype=torch.int32), []
+    for stock_kernel in (None, sglang_states.FlashInferGDNKernel()):
+        kernel = sglang_states.StoreGDNKernel()
+        kernel.store, kernel.stock_kernel = sglang_states.DenseStore(before.clone(), KEY_HEADS), stock_kernel
+        kernel.prompt_states = sglang_states.PromptStates(kernel.store, slots, before.shape[2:], [5] * len(lengths))
+        location = torch.tensor(starts, device="cuda", dtype=torch.int32)
+        inputs = dict(ssm_states=kernel.store.pool, cache_indices=slots, query_start_loc=location)
+        output = kernel.extend(q, k, v, g, beta, output=torch.empty_like(v), **inputs)[0]
+        results.append((output, kernel.store.pool))
+    (output, states), (other_output, other_states) = results
+    assert torch.equal(states[:, 0], before[:, 0]) and torch.equal(other_states[:, 0], before[:, 0])
+    assert relative_error(states[:, 1:], before[:, 1:]) > 0.05
+    assert relative_error(other_output, output) < 0.01 and relative_error(other_states, states) < 0.01
 
 
 @pytest.mark.parametrize("tokens_before", [None, [7, 7], [7, 0], [0, 7], [0, 0]])

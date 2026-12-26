@@ -97,6 +97,10 @@ start_server() {
         if [ ! -f "$LOWRANK_QWEN_RANKS" ]; then LOWRANK_QWEN_RANKS="$PWD/src/lowrank_qwen/ranks/${LOWRANK_QWEN_RANKS##*/}"; fi
         # SGLang picks its kernels by the number format of the states and checks that it is the one in use.
         if [[ "$config" == *-bf16* || "$config" == *-int8* ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16"; fi
+        # The faster kernel for prompts on an H100 or H200, where the kernels in plain CUDA run too; see lowrank_qwen/serve.py.
+        if [[ -n "${LOWRANK_QWEN_CUDA:-}" && "$MODEL" != *Kimi-Linear* ]]; then
+            SGLANG_ARGS="--linear-attn-prefill-backend flashinfer ${SGLANG_ARGS:-}"
+        fi
         # The svd rule calls a solver, which cannot be recorded into a CUDA graph.
         if [[ "$config" == *-svd ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --disable-decode-cuda-graph --disable-prefill-cuda-graph"; fi
         ;;
