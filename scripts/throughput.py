@@ -152,7 +152,7 @@ class OpenAI:
 
 
 ENGINES = {"sglang": SGLang, "openai": OpenAI}
-STOP_TOKENS = {248044, 248046}  # <|endoftext|> and <|im_end|>
+STOP_TOKENS = {248044, 248046, 163586}  # <|endoftext|> and <|im_end|> of Qwen3.5, <|im_end|> of Kimi Linear
 
 
 async def answer(session: aiohttp.ClientSession, url: str, engine, input_ids: list[int], new_tokens: int) -> Answer:
