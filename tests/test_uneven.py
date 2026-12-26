@@ -6,6 +6,7 @@ import torch
 
 from lowrank_qwen import adaptive, uneven
 from lowrank_qwen.adaptive import AdaptiveState
+from lowrank_qwen.calibrate import costs_of, save_memory
 
 
 def decaying_costs(states: int = 200, seed: int = 0) -> torch.Tensor:
@@ -76,17 +77,6 @@ def test_costs_of_another_model_are_refused(tmp_path):
         uneven.load_columns(tmp_path / "costs.pt", 8, layers=3, heads=8)
 
 
-def test_calibration_says_how_to_make_the_answers_it_needs(tmp_path, monkeypatch):
-    monkeypatch.syspath_prepend("scripts")
-    import calibrate_ranks
-
-    monkeypatch.chdir(tmp_path)  # as in a clean checkout
-    monkeypatch.setattr("sys.argv", ["calibrate_ranks.py"])
-    monkeypatch.setattr(calibrate_ranks, "load_model", None)  # it stops before it needs the model
-    with pytest.raises(SystemExit, match="bench.py --port 30000 --label dense gsm8k-think:1000"):
-        calibrate_ranks.main()
-
-
 def test_merging_leaves_the_shipped_ranks_alone(tmp_path, monkeypatch, capsys):
     monkeypatch.syspath_prepend("scripts")
     from calibrate_ranks import merge
@@ -100,25 +90,6 @@ def test_merging_leaves_the_shipped_ranks_alone(tmp_path, monkeypatch, capsys):
     merge(path)
     assert uneven.cost_file("Qwen/Qwen3.5-4B") == path and "Delete it to go back" in capsys.readouterr().out
     assert (uneven.SHIPPED / "Qwen3.5-4B.pt").read_bytes() == shipped
-
-
-def test_costs_of_a_text(tiny_model, monkeypatch):
-    """They are 0 at full rank, fall with the rank, and stay the same if layers are computed twice to save memory."""
-    monkeypatch.syspath_prepend("scripts")
-    from calibrate_ranks import costs_of, save_memory
-
-    model, tokens = copy.deepcopy(tiny_model).requires_grad_(False), torch.randint(0, 200, (48,))
-    results = []
-    for prepare in (lambda model: None, save_memory):
-        prepare(model)
-        torch.manual_seed(0)  # the tokens drawn from the model
-        results.append(costs_of(model, tokens, every=8))
-    assert results[0]["count"] == 5  # after token 48 nothing is read
-    for name in ("energy", "readout", "output"):
-        assert results[0][name].shape == (3, 4, 17) and (results[0][name][..., 0] > 0).all()
-        assert (results[0][name][..., -1] == 0).all()
-        assert torch.allclose(results[1][name], results[0][name], rtol=1e-4)
-    assert (results[0]["energy"].diff(dim=-1) <= 1e-12).all()
 
 
 @pytest.mark.parametrize(
@@ -146,9 +117,25 @@ def test_shipped_costs(model, period, tmp_path, monkeypatch):
     own.parent.mkdir(parents=True)
     own.touch()
     assert uneven.cost_file("Qwen/Qwen3.5-4B").resolve() == own
-    with pytest.raises(FileNotFoundError, match="calibrate_ranks"):
+    with pytest.raises(FileNotFoundError, match="lowrank_qwen.calibrate"):
         uneven.cost_file("Qwen/Qwen3.5-27B")
     assert uneven.calibrated_file("Qwen/Qwen3.5-27B").resolve() == own.with_name("Qwen3.5-27B.pt")
+
+
+def test_costs_of_a_text(tiny_model):
+    """The measured costs: 0 at full rank, falling with the rank, and the same if layers are computed twice to save memory."""
+    model, tokens = copy.deepcopy(tiny_model).requires_grad_(False), torch.randint(0, 200, (48,))
+    results = []
+    for prepare in (lambda model: None, save_memory):
+        prepare(model)
+        torch.manual_seed(0)  # the tokens drawn from the model
+        results.append(costs_of(model, tokens, every=8, draws=3))
+    assert results[0]["count"] == 5  # after token 48 nothing is read
+    for name in ("energy", "readout", "output"):
+        assert results[0][name].shape == (3, 4, 17) and (results[0][name][..., 0] > 0).all()
+        assert (results[0][name][..., -1] == 0).all()
+        assert torch.allclose(results[1][name], results[0][name], rtol=1e-4)
+    assert (results[0]["energy"].diff(dim=-1) <= 1e-12).all()
 
 
 def test_configuration_names():

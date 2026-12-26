@@ -255,10 +255,10 @@ each answered 4 times per run, with up to 81,920 tokens per answer. All runs, de
 | unfinished | | 11, 15 | | 16, 18 | 17, 16 |
 | 4B, HMMT 2026: solved | 132 | 84, 84 | **65, 64** | 84, 78 | 86, 83, 88, 86 |
 | unfinished | | 18, 28 | **65, 62** | 27, 27 | 28, 35, 26, 30 |
-| 27B, HMMT 2026: solved | 132 | 112 | not run | 109 | not run |
-| unfinished | | 7 | | 11 | |
-| Qwen4-35B-A3B, HMMT 2026: solved | 132 | not run | 111, 105 (FlashInfer) | 109, 110 | not run |
-| unfinished | | | 13, 15 | 14, 13 | |
+| 27B, HMMT 2026: solved | 132 | 112, 111 | **99** | 109, 108 | not run |
+| unfinished | | 7, 8 | **30** | 11, 11 | |
+| Qwen4-35B-A3B, HMMT 2026: solved | 132 | 118, 109 | 111, 105 (FlashInfer) | 109, 110 | not run |
+| unfinished | | 9, 12 | 13, 15 | 14, 13 | |
 
 Dense bf16 is SGLang's own Triton kernel; with FlashInfer's kernel the 4B solves 63 and 67, with 63 and 60 unfinished. With MTP the dense
 float32 4B solves 85 and 84, with 18 and 24 unfinished ([spec-dec.md](spec-dec.md#hmmt-and-livecodebench)). These two runs also count as dense
@@ -274,28 +274,34 @@ Points against dense float32, paired by problem, with a 95% interval:
 | **dense bf16**, 4B | 33 | **-15.0 ± 8.0** | **+31.4 ± 10.2** |
 | **dense bf16**, 9B | 33 | **-14.8 ± 10.2** | **+26.9 ± 12.3** |
 | **dense bf16**, both models | 33 | **-14.9 ± 8.8** | **+29.2 ± 11.0** |
+| **dense bf16**, 27B (one run) | 33 | **-9.5 ± 8.1** | **+17.0 ± 10.6** |
+| dense bf16, Qwen4-35B-A3B | 33 | -4.2 ± 5.8 | +2.7 ± 4.3 |
 | LeapQuant, 4B | 33 | -0.9 ± 2.9 | +0.4 ± 2.9 |
 | LeapQuant, 9B | 33 | +0.4 ± 3.2 | -0.4 ± 3.4 |
 | LeapQuant, both models | 33 | -0.3 ± 2.5 | +0.0 ± 1.7 |
 | average 16, 4B: int8, bf16, and int8 with MTP and 12 rows | 33 | -1.2 ± 2.9 | +4.0 ± 3.4 |
 | average 16, 9B, both years | 63 | +0.6 ± 3.7 | +1.2 ± 4.4 |
-| average 16, 27B | 33 | -2.3 ± 7.1 | +3.0 ± 4.3 |
-| average 16, Qwen4-35B-A3B, **against dense bf16** | 33 | +1.1 ± 6.8 | -0.4 ± 5.0 |
+| average 16, 27B | 33 | -2.3 ± 5.3 | +2.7 ± 4.0 |
+| average 16, Qwen4-35B-A3B | 33 | -3.0 ± 4.4 | +2.3 ± 2.6 |
+| **average 16 (int8), all four models** | 33 | **-1.7 ± 2.9** | **+1.8 ± 2.7** |
 | average 20, 4B | 33 | +1.1 ± 2.8 | +5.9 ± 3.8 |
 | average 20, 9B, both years | 63 | +1.8 ± 3.1 | +1.8 ± 3.2 |
 | *average 20 against average 16 (int8), both models* | 33 | +2.7 ± 3.5 | +1.8 ± 4.0 |
 
-"Both models" is HMMT 2026. The differences of the two models are averaged for every problem first, since both answer the same 33.
+"Both models" and "all four models" are HMMT 2026. The differences of the models are averaged for every problem first, since all answer the
+same 33. All four models: two int8 runs without MTP and two dense float32 runs each.
 
 - **Ours solves as many problems as dense float32**, as far as these tests can tell. They cannot rule out a loss of a few points: about 3 on the
-  9B, 4 on the 4B, and more on the 27B, which ran once.
+  9B, 4 on the 4B and 7 on the 27B and Qwen4. Over all four models it solves 784 of 1,056 against 802, which is within chance, but a loss of
+  1 or 2 points would look just like this.
 - **On the 4B about 4 points more answers stay unfinished.** That is small, but more than chance. Average 20 does not remove it. On the 9B we
   measure no difference.
 - **Average 20 is not measurably better** (`--state adaptive-u20-rebasis-int8-w8-r16`, 5.8 MiB per request). It only drifts less from
   dense: 0.0026 instead of 0.0047 on the 4B in bf16 ([hmmt-analysis.md](hmmt-analysis.md), section 5).
-- **Dense bf16 loses about 15 points on both models, and GSM8K does not show it** (92.0% against 92.2% on the 4B). The likely reason is that the
+- **Dense bf16 loses about 15 points on the 4B and 9B and about 10 on the 27B, and GSM8K does not show it** (92.0% against 92.2% on the 4B). The likely reason is that the
   whole state is rounded at every token, over tens of thousands of tokens; with MTP it is rounded less often, about every 3.5 tokens, and loses
-  less (4B: 75 and 69 solved). We have not proved this, and have not tested other models or other servers.
+  less (4B: 75 and 69 solved). We have not proved this. On Qwen4 no loss is
+  certain; its answers are less than half as long (21,000 tokens against 47,000 on the 4B). Other servers were not tested.
 
 Memory of the recurrent states per request, in MiB:
 
@@ -1039,25 +1045,63 @@ the errors by head. One text per model.
 dense (`src/lowrank_qwen/uneven.py`). A dense 128 x 128 matrix is as large as the factors of rank 64, so there is no point
 in ranks above that, and the fused kernel is slow above 16.
 
-**How the ranks are chosen.** `scripts/calibrate_ranks.py` runs the dense model over 24 texts of 4,096 tokens (long
+**How the ranks are chosen.** `python -m lowrank_qwen.calibrate` runs the dense model over 24 texts of 4,096 tokens (long
 chats and worked GSM8K answers, no HMMT) and measures for every state what each rank would cost. The cost is
 the change of the model's next-token distribution (KL divergence, to second order), from one backward pass per
-text. `uneven.allocate` then finds the ranks with the smallest total cost in the given memory.
+text. `uneven.allocate` then finds the ranks with the smallest total cost in the given memory. It is done
+once per model. (The math answers are the dense 4B's own, to problems of the GSM8K *test* set, so for uneven ranks our
+GSM8K scores are not fully independent of the calibration. HMMT and LiveCodeBench are.)
 
-**Ranks for another model** (any Qwen3.5 with Gated DeltaNet layers, and Qwen4-35B-A3B), on one GPU:
+The texts matter. Estimated error on one kind of text, relative to rank 16 everywhere, at average 16:
 
-    uv run python scripts/calibrate_ranks.py --model Qwen/Qwen3.5-27B
-    uv run python scripts/calibrate_ranks.py --model Qwen/Qwen3.5-27B --merge
+| | chosen on both | on chats | on math |
+|---|---:|---:|---:|
+| 4B, error on chats | 0.06 | 0.05 | 0.19 |
+| 4B, error on math | 0.34 | 0.40 | 0.22 |
+| 9B, error on chats | 0.07 | 0.06 | 0.12 |
+| 9B, error on math | 0.09 | 0.14 | 0.07 |
 
-- **Half of the texts are answers of the uncompressed 4B**, which are not in this repository. If `results/gsm8k-think/dense.json`
-  is missing, the script stops at once and prints the two commands that make it, in about 5 minutes on an H200.
-- All 24 texts take a few minutes on the 4B, and about 5 on the 27B. `--part K/N` shares them between N GPUs.
-- The result is `artifacts/ranks/<model>.pt`, below the folder you are in. `lowrank_qwen.serve` takes that file first when it is started
-  there, **also for the 4B and 9B**, whose tested ranks come with the package and are never overwritten. Delete the file to go back.
-- New ranks are untested ranks: run a benchmark with long answers before you rely on them.
+**Repeating a calibration.** The cost of an error is a second-order estimate from random next tokens, and at single
+positions it can be absurd. In a second calibration of the 4B one position of one text made 99% of the total, and the ranks
+chosen by the mean over the texts were *worse* than rank 16 everywhere on math. More draws per position did not repair this.
+Since then `lowrank_qwen.calibrate` takes the geometric mean over the texts. KL divergence from dense at average 16, float32,
+8 texts of 2,048 tokens per cell, none of them used for calibration ("math" is GSM8K, then HMMT answers):
+
+| ranks | 4B, chats | 4B, math | 9B, chats | 9B, math |
+|---|---:|---:|---:|---:|
+| rank 16 everywhere | 0.034, 0.049 | 0.0068, 0.0089 | 0.024, 0.050 | 0.0053, 0.0085 |
+| shipped (mean, first calibration) | 0.011, 0.020 | 0.0042, 0.0048 | 0.012, 0.020 | 0.0032, 0.0044 |
+| second calibration, mean | 0.026, 0.039 | 0.0114, 0.0124 | 0.014, 0.019 | 0.0040, 0.0052 |
+| **second calibration, geometric mean** | 0.012, 0.021 | **0.0032, 0.0036** | 0.013, 0.018 | **0.0027, 0.0034** |
+
+- The geometric mean is level with the shipped ranks on chats and 16 to 25% closer to dense on math. Two halves of the draws
+  give the same rank to 94% (4B) and 96% (9B) of the states, against 56% and 87% with the mean.
+- **On HMMT the new ranks are at least as good as the shipped ones.** Average 16, bf16, written back at every token, both on
+  SGLang 1.0.1, problems and settings of [the section above](#very-long-answers-hmmt), two runs for 2026 and one for 2025;
+  dense is from SGLang 0.5.10:
+
+  | | 4B, 2026 | 4B, 2025 | 9B, 2026 | 9B, 2025 | against dense, both |
+  |---|---:|---:|---:|---:|---:|
+  | dense | 61.4% | 69.2% | 72.7% | 80.0% | |
+  | shipped ranks | 65.5% | 66.7% | 67.8% | 81.7% | -0.4 ± 3.5 |
+  | geometric mean | 65.5% | 75.0% | 70.8% | 83.3% | +2.8 ± 3.0 |
+
+  The new ranks are 3.2 ± 3.2 points above the shipped ones in these runs, and 2.2 ± 2.7 when the earlier runs of the
+  shipped ranks are counted too. So a gain is possible but not certain. In
+  int8 with states written back every 8 tokens and rank 16 allowed (the release's default), it was
+  +0.9 ± 4.1 on the problems of 2026. They were not tested on LiveCodeBench.
+- **The shipped ranks are still the first ones**: the other scores in this file were measured with them.
+
+**Ranks for another model.** `python -m lowrank_qwen.calibrate --model-path X --out ranks.pt`, then `lowrank_qwen.serve --ranks ranks.pt`.
+
+- It takes 6 minutes on the 4B and 12 on the 27B, and brings its own texts. `scripts/calibrate_ranks.py` does the same in parts
+  (`--part K/N`), for several GPUs, and is the one to use for Qwen4-35B-A3B.
+- Without `--out` the result is `artifacts/ranks/<model>.pt`, below the folder you are in. `lowrank_qwen.serve` takes that file first when it
+  is started there, **also for the 4B and 9B**, whose tested ranks come with the package and are never overwritten. Delete the file to go back.
+- New ranks are untested ranks: run a benchmark with long answers before you rely on them. The 27B and Qwen4 scores in this
+  file belong to ranks from the ordinary mean.
 - Keep all 24 texts. A single one says little: with six random seeds, the cost that one chat predicts for rank 16 ran from 0.009 to
   0.068 (4B, job 25822).
-- The GSM8K problems are the same 1,000 as in our GSM8K benchmark, so that one is not independent of the ranks. HMMT and LiveCodeBench are.
 
 | drift from dense (KL), float32 | 4B, chats | 4B, HMMT answers | 9B, chats | 9B, HMMT answers |
 |---|---:|---:|---:|---:|
@@ -1234,9 +1278,9 @@ Milliseconds per decode step (kernels on two GPU streams overlap, so the parts a
 | 512 requests, prompts of 128 tokens: dense | 8.56 | 15.7 | 1.66 | 34.7 |
 | 512 requests, prompts of 128 tokens: ours, int8 | 1.27 | 15.6 | 1.66 | 27.5 |
 
-Every dense run of Qwen4 here has bf16 states; float32 was not run. GSM8K, 1000 problems, paired by problem: dense 96.8%, int8 96.6% (-0.2 ± 0.8), bf16 96.7% (-0.1 ± 0.9). GSM8K is too
-easy to show the losses we found with long answers on Qwen3.5. **On HMMT 2026**, two runs each, int8 solves 109 and 110 of 132, dense 111 and 105:
-+1.1 ± 6.8 points ([table](#the-default-setup-on-hmmt)). LiveCodeBench was not run.
+Dense runs of Qwen4 here have bf16 states, except for two float32 runs of HMMT. GSM8K, 1000 problems, paired by problem: dense 96.8%, int8 96.6% (-0.2 ± 0.8), bf16 96.7% (-0.1 ± 0.9). GSM8K is too
+easy to show the losses we found with long answers on Qwen3.5. **On HMMT 2026**, two runs each, int8 solves 109 and 110 of 132, dense float32 118 and 109
+(ours -3.0 ± 4.4 points) and dense bf16 111 and 105 ([table](#the-default-setup-on-hmmt)). LiveCodeBench was not run.
 
 Against the PyTorch reference (12 prompts, 96 tokens each): share of the server's tokens that it would also pick, and mean
 difference of their log-probabilities:
@@ -1270,7 +1314,7 @@ ahead (MTP) is not supported.
   ranks lose nothing on HMMT holds to about 2 points at average 16 and 4 points at average 12 when states are cut
   at every token: 63 problems and 3 runs per model cannot show less. For the default, cut every 8 tokens, it holds to about 3
   points on the 9B and 4 on the 4B, where about 4 points more answers also stay unfinished.
-- The 27B was tested on HMMT only once per setup, and Kimi Linear only on short math.
+- Kimi Linear was tested only on short math.
 - Uneven ranks are calibrated per model, on the 4B, 9B, 27B and Qwen4-35B-A3B so far, and only built for `rebasis`.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
@@ -1494,6 +1538,7 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/sglang_ext/gdn_subspace.py` | SGLang plug-in, fixed basis: compact state pool and projecting GDN kernels |
 | `src/lowrank_qwen/adaptive.py` | per-request factors in plain PyTorch: the token step, the four rules, prompt-end compression |
 | `src/lowrank_qwen/serve.py` | starts SGLang with per-request states |
+| `src/lowrank_qwen/calibrate.py`, `calibration/` | measures the costs that uneven ranks are chosen by, for any dense Qwen3.5-type model; its math texts |
 | `src/lowrank_qwen/uneven.py`, `ranks/` | uneven ranks: choosing them from the calibrated costs, and where each state goes in the pool; the costs of the 4B and the 9B |
 | `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode), `kernels.py` (fused Triton kernels), `delayed.py` (the same with a buffer), `guessing.py` (several tokens per step) and `cuda/` (the kernels of both in plain CUDA) |
 | `src/lowrank_qwen/sglang_states.py` | what all per-request plug-ins share: the hooks into SGLang and the `StateStore` interface of a state format |

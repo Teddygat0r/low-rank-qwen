@@ -107,7 +107,18 @@ def test_unknown_formats_and_uncalibrated_models_are_refused(tmp_path, monkeypat
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="not a state format"):
         server_command("dense", "Qwen/Qwen3.5-4B", [])
-    with pytest.raises(FileNotFoundError, match="calibrate_ranks"):
+    with pytest.raises(FileNotFoundError, match="lowrank_qwen.calibrate"):
         server_command(DEFAULT_STATE, "Qwen/Qwen3.5-27B", [])
     with pytest.raises(ValueError, match="another plug-in"):
         server_command("adaptive-r16-rebasis-bf16", "moonshotai/Kimi-Linear-48B-A3B-Instruct", [])
+
+
+def test_ranks_of_the_user(tmp_path):
+    ranks = tmp_path / "ranks.pt"
+    with pytest.raises(FileNotFoundError, match="no file"):
+        server_command(DEFAULT_STATE, "my-org/my-model", [], ranks)
+    ranks.touch()
+    environment, _ = server_command(DEFAULT_STATE, "my-org/my-model", [], ranks)
+    assert environment["LOWRANK_QWEN_RANKS"] == str(ranks)
+    with pytest.raises(ValueError, match="same rank"):
+        server_command("adaptive-r16-rebasis-bf16", "my-org/my-model", [], ranks)
