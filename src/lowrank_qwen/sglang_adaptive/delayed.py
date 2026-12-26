@@ -24,6 +24,8 @@ several may work on one state.
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -508,6 +510,21 @@ CHUNK, APPEND_WARPS = 4, 1
 FOLD_WARPS = {}  # by the number of rows
 
 
+def _eigenvectors(overlaps: torch.Tensor) -> torch.Tensor:
+    """The eigenvectors of small symmetric matrices as columns, the largest eigenvalue first.
+
+    The GPU's solver now and then gives up on a matrix, which would take the whole server down. The CPU's does not.
+    """
+    try:
+        directions = torch.linalg.eigh(overlaps)[1]
+    except torch.linalg.LinAlgError as error:
+        if not overlaps.isfinite().all():
+            raise
+        logging.getLogger(__name__).warning("first cut on the CPU: %s", error)
+        directions = torch.linalg.eigh(overlaps.cpu())[1].to(overlaps.device)
+    return directions.flip(-1)
+
+
 def _with_full_basis(states: torch.Tensor, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Factors whose `left` is an orthonormal basis, complete even where a state needs fewer directions.
 
@@ -711,7 +728,7 @@ class DelayedStore(StateStore):
                 else:
                     left, right = adaptive.factor(states, size, orthonormal=gram_schmidt)
                 if self.int8:
-                    turn = torch.linalg.eigh(left.float().mT @ left.float())[1].flip(-1)  # strongest first
+                    turn = _eigenvectors(left.float().mT @ left.float())
                     left, right = left.float() @ turn, right.float() @ turn
                 states = torch.cat([left, right], dim=-2).mT
             index = self._rows(self.first_rows[layers][layer, head], size, slots)
