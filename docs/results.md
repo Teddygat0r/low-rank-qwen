@@ -799,7 +799,9 @@ Since then `lowrank_qwen.calibrate` takes the geometric mean over the texts. KL 
   | geometric mean | 65.5% | 75.0% | 70.8% | 83.3% | +2.8 ± 3.0 |
 
   The new ranks are 3.2 ± 3.2 points above the shipped ones in these runs, and 2.2 ± 2.7 when the earlier runs of the
-  shipped ranks are counted too. So a gain is likely but not certain. They were not tested on LiveCodeBench.
+  shipped ranks are counted too. So a gain is possible but not certain. In
+  int8 with states written back every 8 tokens and rank 16 allowed (kernels that are not in this release), it was
+  +0.9 ± 4.1 on the problems of 2026. They were not tested on LiveCodeBench.
 - **The shipped ranks are still the first ones**: the other scores in this file were measured with them.
 
 | drift from dense (KL), float32 | 4B, chats | 4B, HMMT answers | 9B, chats | 9B, HMMT answers |
