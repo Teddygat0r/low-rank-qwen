@@ -26,8 +26,7 @@ def _layer_type(heads: int, kda: bool):
     class Layer(ctypes.Structure):
         _fields_ = [
             *((name, ctypes.c_uint32) for name in ("slot_rows", "buffer_row", "strongest_row")),
-            *((name, ctypes.c_int32) for name in ("full", "middle", "low", "groups")),
-            ("group_inverse", ctypes.c_uint32),
+            *((name, ctypes.c_int32) for name in ("full", "middle", "low")),
             *copies,
             ("members", _Member * heads),
         ]
@@ -45,10 +44,9 @@ def _plan(store):
         low = [head for head, size in enumerate(columns) if size in RANKS]
         buffer_row = store.layer_buffers[layer]
         members = [_Member(first_rows[layer][head], head, columns[head]) for head in full + middle + low]
-        groups = len(full) + -(-(2 * len(middle) + len(low)) // WARPS)
         table = _layer_type(store.heads, kda)(
             *(store.slot_rows, buffer_row, buffer_row - store.heads),
-            *(len(full), len(middle), len(low), groups, 2**31 // max(groups, 1) + 1),
+            *(len(full), len(middle), len(low)),
             *((store.decays[layer, 0].numel(),) if kda else ()),
         )
         table.members[: len(members)] = members
@@ -90,12 +88,12 @@ def run(source, name, store, layer, mixed, a, b, A_log, dt_bias, slots, out, pos
     else:
         totals, gates = store.totals[layer], ()
     defines += (f"RANK_16={int(table.middle > 0)}", f"TOKENS={tokens}")
-    if table.groups:
-        assert requests * heads**2 < 2**31  # for the kernel's way to divide
+    groups = table.full + -(-(2 * table.middle + table.low) // WARPS)  # per request
+    if groups:
         assert store.pool.nbytes < 2**32 * 272  # it counts rows (of at least 272 bytes) in 32 bits
         launch(
             function(source, name, defines),
-            (requests * table.groups, 1, 1),
+            (groups, requests, 1) if tokens == 1 else (requests, groups, 1),  # see `share_out` in `state.h`
             (32 * WARPS, 1, 1),
             *(mixed, a, b, A_log, dt_bias, out, store.pool, totals, slots, position),
             *(store.key_dim**-0.5, requests, *gates, table, *more),

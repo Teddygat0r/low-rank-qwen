@@ -41,10 +41,8 @@ struct Member {
 
 struct Layer {
     uint32_t slot_rows, buffer_row, strongest_row;  // rows per slot; where the buffers and strongest directions begin
-    int full, middle, low;   // how many heads have states of full size, of rank 16 and smaller ones, in this order in
-                             // `members`
-    int groups;              // that a request needs
-    uint32_t group_inverse;  // 2^31 / groups, rounded up
+    int full, middle, low;  // how many heads have states of full size, of rank 16 and smaller ones, in this order in
+                            // `members`
 #if KDA
     int64_t next_copy;  // from one copy of the products of gates to the other, in numbers
 #endif
@@ -375,14 +373,16 @@ struct Place {
 };
 
 // Share out the states of a layer. A group has `WARPS` warps: a state of full size takes them all, one of rank 16 takes two
-// and a smaller one takes one. Each request has groups of its own, so that at any time some groups wait for memory, which
-// full-size states need the most of, and others calculate. The last two functions also get which part of the group they
-// are, and the last one whether there is no state left for it.
+// and a smaller one takes one. The launch has a grid of groups, and the GPU starts them along `x` first:
+// * One token: `x` counts the groups of a request. So full-size states, which mostly wait for memory, run next to small
+//   ones, which mostly calculate.
+// * Several tokens: `x` counts the requests, so states of one kind run at the same time. The code for all kinds together
+//   (96 kB in int8) is probably too long for the instruction cache: mixed, a check of 4 tokens took 16% longer.
+// The last two functions also get which part of the group they are, and the last one whether there is no state left for it.
 template <class Full, class Middle, class Low>
 __device__ __forceinline__ void share_out(const Inputs& in, const Pool& pool, const Layer& layer, uint16_t* out,
                                           Full full_size, Middle rank_16, Low low_rank) {
-    const int request = (uint64_t(blockIdx.x) * layer.group_inverse) >> 31;  // blockIdx.x / groups
-    const int group = blockIdx.x - request * layer.groups;
+    const int request = T == 1 ? blockIdx.y : blockIdx.x, group = T == 1 ? blockIdx.x : blockIdx.y;
     if (group < layer.full) {
         full_size(Place(in, pool, layer, out, request, group));
         return;
