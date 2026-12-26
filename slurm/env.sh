@@ -52,10 +52,11 @@ EOF
 # sglang_baselines/plugin.py), or the name of a basis in artifacts/bases/ (one fixed basis).
 # `dense-flashinfer[-bf16]` and `dense-cutedsl[-bf16]` are stock SGLang with one of its other decode kernels.
 # `-mtp<n>` guesses n tokens ahead with the model's extra head: `dense-mtp3[-bf16]`, `adaptive-u16-rebasis-int8-w8-r16-mtp3`
-# (only for states that are cut back every few tokens, n = 1 or 3; int8 needs LOWRANK_QWEN_CUDA=decode,fold). It needs more memory outside the cache, so use
-# at most MAX_BATCH=256 MEM_FRACTION=0.65.
+# (only for states that are cut back every few tokens, n = 1 or 3; int8 needs LOWRANK_QWEN_CUDA=decode,fold). It needs more
+# memory outside the cache, so use at most MAX_BATCH=256 MEM_FRACTION=0.65, or 512 and 0.6.
 # Other engines, installed by scripts/setup_engines.sh: `vllm[-bf16]`, `vllm-replay[-bf16]` (with ReplaySSM) and
 # `trtllm[-bf16]`. They speak the OpenAI protocol, so $ENGINE is `openai` for them and `sglang` otherwise.
+# For Qwen4, $MODEL is a folder (it needs MEM_FRACTION=0.85): scripts and servers use the plain tokenizer inside it.
 # $MAX_BATCH (default 256) is the most requests that run at once. Every server gets the same limits.
 # Extra server flags go in $SGLANG_ARGS or $ENGINE_ARGS. Sets $PORT and stops the server when the job script exits. Fails if a
 # low-rank state was requested but not loaded.
@@ -67,6 +68,11 @@ start_server() {
         config=${BASH_REMATCH[1]}${BASH_REMATCH[3]}
         SGLANG_ARGS="${SGLANG_ARGS:-} --speculative-algorithm NEXTN --speculative-eagle-topk 1"
         SGLANG_ARGS+=" --speculative-num-steps $guesses --speculative-num-draft-tokens $((guesses + 1))"
+    fi
+    if [ -d "$MODEL/tokenizer-compat" ]; then
+        # Qwen4: its own tokenizer and image processor are code in the model's folder, which we do not run. Loading its
+        # 256 experts from memory-mapped files takes 7 minutes.
+        SGLANG_ARGS="${SGLANG_ARGS:-} --disable-multimodal --tokenizer-path $MODEL/tokenizer-compat --weight-loader-disable-mmap"
     fi
     case "$config" in
     dense) ;;

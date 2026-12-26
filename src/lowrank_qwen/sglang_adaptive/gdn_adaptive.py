@@ -8,7 +8,7 @@ Start the server with
 
 SGLang imports every module of its "external model package" in the process that owns the
 model, before the model and its memory pools are built. Importing this module changes two
-things for Qwen3.5 (the model weights and everything else stay stock; `lowrank_qwen.sglang_states`
+things for Qwen3.5 and Qwen4 (the model weights and everything else stay stock; `lowrank_qwen.sglang_states`
 does the wiring):
 
 * Each request's recurrent-state slot shrinks from `[heads, value_dim, key_dim]` to the two
@@ -40,7 +40,7 @@ import os
 
 import torch
 import torch.nn.functional as F
-from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
+from sglang.srt.configs.qwen3_next import Qwen3NextConfig  # what Qwen3.5 and Qwen4 inherit the state layout from
 from sglang.srt.runtime_context import get_spec
 
 # The reference model's own normalisation, which is also what the stock kernels compute.
@@ -209,10 +209,10 @@ class UnevenStore(sglang_states.StateStore):
             self.pool.view(-1)[numbers] = rounded.reshape(numbers.shape)
 
 
-_dense_cache_params = Qwen3_5TextConfig.mamba2_cache_params.fget
+_dense_cache_params = Qwen3NextConfig.mamba2_cache_params.fget
 
 
-def _factored_cache_params(config: Qwen3_5TextConfig):
+def _factored_cache_params(config: Qwen3NextConfig):
     """State-pool layout holding both factors of every recurrent state."""
     params = _dense_cache_params(config)
     heads, value_dim, key_dim = params.shape.temporal  # the kernels store a state as [head, value, key]
@@ -223,7 +223,7 @@ def _factored_cache_params(config: Qwen3_5TextConfig):
     return dataclasses.replace(params, shape=factored, dtype=dtype)
 
 
-def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> sglang_states.StateStore:
+def _make_store(pool: torch.Tensor, config: Qwen3NextConfig) -> sglang_states.StateStore:
     shape = (len(pool), config.linear_num_value_heads)
     sizes = (config.linear_num_key_heads, config.linear_value_head_dim, config.linear_key_head_dim)
     if CONFIG.uneven:
@@ -242,5 +242,5 @@ def _make_store(pool: torch.Tensor, config: Qwen3_5TextConfig) -> sglang_states.
     return AdaptiveStore(pool, config.linear_num_key_heads, config.linear_value_head_dim, CONFIG.rule, CONFIG.rank)
 
 
-Qwen3_5TextConfig.mamba2_cache_params = property(_factored_cache_params)
+Qwen3NextConfig.mamba2_cache_params = property(_factored_cache_params)
 sglang_states.install(CONFIG.name, _make_store)
