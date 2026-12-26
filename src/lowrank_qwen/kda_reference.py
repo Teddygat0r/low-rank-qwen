@@ -8,10 +8,14 @@ no option for that: it returns no states on the way, and needs 40 GB for one lay
 from __future__ import annotations
 
 import functools
+import re
 from collections.abc import Callable
+from pathlib import Path
 
 import torch
-from transformers import AutoTokenizer
+from huggingface_hub import snapshot_download
+from safetensors import safe_open
+from transformers import AutoConfig, AutoTokenizer
 from transformers.models.kimi_linear import modeling_kimi_linear as kimi
 
 from lowrank_qwen import kda
@@ -57,17 +61,49 @@ def _use_own_rules() -> None:
 _use_own_rules()
 
 
+def _place(name: str) -> tuple[str, tuple]:
+    """Which parameter of the model a tensor of the checkpoint belongs to, and which part of it: an index and a third.
+
+    The same mapping as in transformers (`conversion_mapping.py`), whose own loader cannot fill a GPU directly
+    without another package.
+    """
+    name = name.replace(".block_sparse_moe.", ".mlp.")
+    name = re.sub(r"self_attn\.(f_a_proj|f_b_proj|dt_bias|A_log)", r"self_attn.forget_gate.\1", name)
+    if match := re.fullmatch(r"(.*\.experts)\.(\d+)\.(w[123])\.weight", name):
+        target = f"{match[1]}.{'down_proj' if match[3] == 'w2' else 'gate_up_proj'}"
+        return target, (int(match[2]), {"w1": 0, "w3": 1, "w2": None}[match[3]])
+    if match := re.fullmatch(r"(.*\.)([qkv])_conv1d\.weight", name):
+        return f"{match[1]}conv1d.weight", (None, "qkv".index(match[2]))
+    return name, (None, None)
+
+
 def load_model(name: str = MODEL_NAME, device: str = "cuda"):
     """The model, with dense states, and its tokenizer (code from the model's repository, a wrapper of tiktoken)."""
     tokenizer = AutoTokenizer.from_pretrained(name, trust_remote_code=True)
-    # As in the checkpoint and in SGLang.
-    kimi.KimiLinearForCausalLM._keep_in_fp32_modules_strict = {"A_log", "dt_bias"}
-    model, info = kimi.KimiLinearForCausalLM.from_pretrained(
-        name, dtype=torch.bfloat16, device_map=device, output_loading_info=True
-    )
-    if info["missing_keys"]:
-        raise RuntimeError(f"checkpoint is missing weights: {sorted(info['missing_keys'])[:5]}")
-    assert model.model.layers[0].self_attn.forget_gate.A_log.dtype == torch.float32
+    with torch.device("meta"):
+        model = kimi.KimiLinearForCausalLM(AutoConfig.from_pretrained(name, trust_remote_code=False))
+    shapes = {key: tensor.shape for key, tensor in model.state_dict().items()}
+    weights, filled = {}, dict.fromkeys(shapes, 0)
+    for file in sorted(Path(snapshot_download(name, local_files_only=True)).glob("*.safetensors")):
+        with safe_open(file, framework="pt", device=device) as tensors:
+            for key in tensors.keys():
+                target, (index, part) = _place(key)
+                tensor = tensors.get_tensor(key)
+                if target not in weights:
+                    weights[target] = tensor.new_empty(shapes[target])
+                place = weights[target] if index is None else weights[target][index]
+                if part is not None:
+                    size = len(tensor)
+                    place = place[part * size : (part + 1) * size]
+                assert place.shape == tensor.shape, (key, place.shape, tensor.shape)
+                place.copy_(tensor)
+                filled[target] += tensor.numel()
+    incomplete = [key for key, shape in shapes.items() if filled[key] != shape.numel()]
+    if incomplete:
+        raise RuntimeError(f"checkpoint is missing weights: {incomplete[:5]}")
+    model.load_state_dict(weights, assign=True)
+    left = [key for key, tensor in [*model.named_parameters(), *model.named_buffers()] if tensor.is_meta]
+    assert not left, left
     set_rule(model, dense)
     return model.eval(), tokenizer
 
