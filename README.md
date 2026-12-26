@@ -12,7 +12,7 @@ in SGLang as shipped, and on long competition problems (HMMT) we measure no loss
 |---|---:|---:|---:|---:|---:|
 | SGLang as shipped (32-bit states) | 48 MiB | 84 / 84 | 320 | 7,204 | 19,373 |
 | SGLang, 16-bit states, FlashInfer kernel | 24 MiB | **63 / 67** | 328 | 8,115 | 25,803 |
-| LeapQuant (8-bit states) | 20 MiB | not measured | 302 | 8,115 | 29,340 |
+| LeapQuant (8-bit states) | 20 MiB | 83 / 83 | 302 | 8,115 | 29,340 |
 | **ours, the default** | **5.0 MiB** | 84 / 78 | **330** | **9,193** | **35,713** |
 
 **Watch out for uncompressed 16-bit states**: they are faster, and short tests such as GSM8K look fine, but on HMMT they lose about 15
@@ -91,6 +91,8 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
 - **Unfinished answers: about 4 points more on the 4B** (4.0 ± 3.4), and rank 20 does not change that. On the 9B we measure no
   difference.
 - **Uncompressed 16-bit states lose 14.9 ± 8.8 points** over both models. We have not tested this on other models or servers.
+- **LeapQuant's 8-bit states are as accurate as 32-bit ones**: -0.3 ± 2.5 points over both models, with 83 / 83 right on the 4B and
+  92 / 93 on the 9B. Against it, ours saves memory and time, not errors.
 - **Code** (LiveCodeBench, 131 problems, 9B): the default solves 88 and 83, uncompressed 82 to 90 in four runs.
 - **Short math** (GSM8K, 1,000 problems): 919 to 933 on the 4B in eight runs, uncompressed 919 to 922 in three; 946 on the 9B,
   uncompressed 952, one run each. The differences are within chance, and this test only shows big problems.
