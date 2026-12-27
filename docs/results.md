@@ -1261,6 +1261,31 @@ Later, on SGLang 1.0 with the CUDA kernels, cutting back every 8 tokens. Dense g
 - The answers are graded by the official runner inside a sandbox (`src/lowrank_qwen/livecodebench.py`, which also says how
   to fetch the files). Grading all 346 programs a second time gave the same verdicts.
 
+### Long texts: RULER
+
+Four tasks of [RULER](https://arxiv.org/abs/2404.06654) on the 4B, with its own generators and its score, the share of the right
+answers that the reply contains. Two sets of 100 questions per task and length ("/" separates them), greedy decoding, no reasoning
+mode, the default setup against dense float32 (jobs 26449 to 26452):
+
+| | dense, 32k tokens | ours, 32k | dense, 64k | ours, 64k |
+|---|---:|---:|---:|---:|
+| find one of several hundred random keys (`niah_multikey_3`) | 99.0 / 100.0 | 99.0 / 100.0 | 100.0 / 100.0 | 100.0 / 100.0 |
+| follow a chain of variables (`vt`) | 100.0 / 100.0 | 100.0 / 100.0 | 100.0 / 100.0 | 100.0 / 100.0 |
+| the 10 most common words (`cwe`) | 100.0 / 99.9 | 99.6 / 100.0 | 99.7 / 99.9 | 99.6 / 99.9 |
+| the 3 most frequent codes (`fwe`) | 100.0 / 100.0 | 100.0 / 99.7 | 100.0 / 99.3 | 99.7 / 99.0 |
+
+- **Compressed states lose next to nothing here**: 0.09 ± 0.08 points over all 1,600 questions. Ours does worse on 9 and better on 2.
+- **These tasks are too easy to tell more.** The dense model is right on 99.5% of the questions, and the 8 attention layers, which we do
+  not touch, can look facts up. They say little about understanding long documents.
+- Most of the 9 are not wrong finds but bad copies: "obedience" for "obedient", "sustainance" for "sustenance", "udome" for "ugodme". That
+  is the known weak spot of copying word for word. The dense model does it too, less often.
+
+`scripts/fetch_ruler.sh` makes the questions. Then, for example:
+
+```bash
+LOWRANK_QWEN_CUDA=decode,fold sbatch --time=00:25:00 slurm/bench.sbatch adaptive-u16-int8-w8-r16 ruler-cwe-32k:100 ruler-cwe-32k-seed43:100
+```
+
 ### The CUDA kernels on Qwen3.5-27B
 
 The 27B has 48 linear-attention layers with 48 heads, three times as many states as the 4B and 9B (24 x 32).

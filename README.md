@@ -143,7 +143,8 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
 - Over the 4B, 9B, 27B and Qwen4, ours solves 1.7 ± 2.9 points fewer HMMT problems than uncompressed states: within chance, but a small
   loss is possible. Kimi Linear was tested only on short math, and does not run with
   `lowrank_qwen.serve` yet, see [docs/kimi-linear.md](docs/kimi-linear.md).
-- Tested on math, code and long chats, in English. Long documents and other languages are untested.
+- Tested on math, code and long chats, in English. In texts of 64,000 tokens the 4B finds and counts things as well as uncompressed
+  ([RULER](docs/results.md#long-texts-ruler)), but that is an easy test. Understanding long documents, and other languages, are untested.
 - The batch scripts in `slurm/` ask Slurm for one GPU and nothing else. Choose a partition with `export SBATCH_PARTITION=...`; other
   settings of your cluster, such as `HF_HOME`, go into `slurm/local.sh`, which every job reads if it exists.
 
