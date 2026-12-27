@@ -1208,7 +1208,7 @@ also give a state rank 16: without that it loses points on HMMT on the 4B and 9B
 successor is as fast (second table). On HMMT 2026 it solves 109 of 132 problems, dense 112, with 11 against 7 unfinished answers: one run
 each, so -2.3 ± 7.1 points ([table](#the-default-setup-on-hmmt)).
 
-Tokens per second on one H200, median of 2 runs, `src/` as of commit `f7e3033`. The last three rows use
+Tokens per second on one H200, median of 2 runs, `src/` as of commit `ea33eda`. The last three rows use
 `--decode-attention-backend flashinfer`:
 
 | prompt tokens | 128 | 128 | 128 | 128 | 128 | 4k | 4k | 4k | 4k | 16k | 16k | 16k | state per request |
@@ -1228,7 +1228,7 @@ Tokens per second on one H200, median of 2 runs, `src/` as of commit `f7e3033`. 
 Runs in one server differ by at most 2.4%, except ours with FlashInfer attention at 256 requests (8607 and 8955).
 Each server was started once. Larger batches with long prompts, and 64k prompts, were left out.
 
-With rank 16 (`-r16`), tokens per second with 128-token prompts, median of 3 runs, commit `d524133`:
+With rank 16 (`-r16`), tokens per second with 128-token prompts, median of 3 runs, commit `c7edac1`:
 
 | requests at once | 32 | 128 | 256 | state per request |
 |---|---:|---:|---:|---:|
