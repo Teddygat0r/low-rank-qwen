@@ -1,5 +1,8 @@
+import json
+
 import pytest
 
+from lowrank_qwen import data
 from lowrank_qwen.data import (
     Benchmark,
     ChatTurn,
@@ -102,3 +105,22 @@ def test_extract_boxed(reply, expected):
 )
 def test_same_formula(extracted, answer, same):
     assert same_formula(extracted, answer) == same
+
+
+def test_ruler_scores_the_share_of_the_answers(tmp_path, monkeypatch):
+    row = {
+        "index": 7,
+        "input": "A long text. Which words?",
+        "outputs": ["Apple", "pear"],
+        "answer_prefix": " They are:",
+    }
+    file = tmp_path / "32k/seed43/cwe/validation.jsonl"
+    file.parent.mkdir(parents=True)
+    file.write_text(json.dumps(row) + "\n")
+    monkeypatch.setattr(data, "RULER_FOLDER", tmp_path)
+    benchmark = data.BENCHMARKS["ruler-cwe-32k-seed43"](1)
+    (problem,) = benchmark.problems
+    assert problem.prompt == row["input"] and problem.start_of_reply == " They are:" and benchmark.max_tokens == 120
+    assert benchmark.grade(" 1. apple 2. PEAR", problem.answer)[1] == 1
+    assert benchmark.grade(" 1. apple 2. plum", problem.answer)[1] == 0.5
+    assert benchmark.grade("", problem.answer)[1] == 0

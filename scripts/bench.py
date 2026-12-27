@@ -34,6 +34,9 @@ async def solve(session: aiohttp.ClientSession, url: str, benchmark: Benchmark, 
         **benchmark.sampling,
         "chat_template_kwargs": {"enable_thinking": benchmark.thinking},
     }
+    if problem.start_of_reply:
+        request["messages"].append({"role": "assistant", "content": problem.start_of_reply})
+        request["continue_final_message"] = True
     if benchmark.thinking:
         # In Qwen4's tokenizer `</think>` is a special token, which servers leave out of the text by default. The token
         # that ends the answer is special too, but SGLang drops it in any case.
@@ -127,7 +130,7 @@ def main() -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(result, indent=1))
         print(
-            f"{name} [{args.label}]: {result['num_correct']}/{result['num_problems']} = {result['accuracy']:.1%}, "
+            f"{name} [{args.label}]: {result['num_correct']:g}/{result['num_problems']} = {result['accuracy']:.1%}, "
             f"{result['num_without_answer']} without answer, {result['num_truncated']} truncated, "
             f"{result['mean_completion_tokens']:.0f} tokens/answer, "
             f"{result['generated_tokens_per_second']:.0f} tokens/s over {result['seconds']:.0f}s",

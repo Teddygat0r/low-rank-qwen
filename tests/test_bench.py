@@ -1,5 +1,6 @@
 """How scripts/bench.py asks a server for answers with reasoning, against a server that only pretends to be one."""
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -74,3 +75,22 @@ def test_the_script_fails_if_no_answer_ends_its_reasoning(ask, tmp_path):
 
 def test_without_reasoning_no_tag_is_needed(ask):
     assert ask([("Final answer: 6", "stop")], [], thinking=False)["num_correct"] == 1
+
+
+def test_the_model_goes_on_with_a_reply_that_is_begun(monkeypatch):
+    sent = []
+
+    class Session:
+        def post(self, url, json):
+            sent.append(json)
+            raise ConnectionError
+
+    benchmark = Benchmark([], False, max_tokens=8, extract=extract_number, same=same_number)
+    for start in "", " The answer is":
+        with pytest.raises(ConnectionError):
+            asyncio.run(bench.solve(Session(), "", benchmark, Problem("0", "2 + 4?", "6", start)))
+    plain, begun = sent
+    assert [m["role"] for m in plain["messages"]] == ["user"] and "continue_final_message" not in plain
+    assert (
+        begun["messages"][-1] == {"role": "assistant", "content": " The answer is"} and begun["continue_final_message"]
+    )

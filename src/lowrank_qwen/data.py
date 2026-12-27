@@ -7,6 +7,8 @@ that are already cached are opened straight from their Arrow files instead.
 
 from __future__ import annotations
 
+import functools
+import json
 import os
 import random
 import re
@@ -108,6 +110,8 @@ class Problem:
     id: str
     prompt: str
     answer: str
+    start_of_reply: str = ""
+    """Text that the model's reply already begins with; it only writes the rest."""
 
 
 GREEDY = {"temperature": 0}
@@ -124,8 +128,8 @@ class Benchmark:
     max_tokens: int
     extract: Callable[[str], str | None]
     """Pulls the model's final answer out of its visible reply."""
-    same: Callable[[str, str], bool]
-    """Whether an extracted answer equals the reference answer."""
+    same: Callable[[str, str], bool | float]
+    """Whether an extracted answer equals the reference answer, or which share of it is right."""
     runs_programs: bool = False
     """Whether `same` runs the answer as a program, which can take minutes."""
 
@@ -134,8 +138,8 @@ class Benchmark:
         """Decoding parameters for the server."""
         return REASONING_SAMPLING if self.thinking else GREEDY
 
-    def grade(self, response: str, answer: str) -> tuple[str | None, bool]:
-        """The answer extracted from a raw completion, and whether it is correct."""
+    def grade(self, response: str, answer: str) -> tuple[str | None, bool | float]:
+        """The answer extracted from a raw completion, and whether it is correct (or how much of it)."""
         extracted = self.extract(visible_reply(response, self.thinking))
         return extracted, extracted is not None and self.same(extracted, answer)
 
@@ -274,6 +278,30 @@ def _livecodebench(limit: int) -> Benchmark:
     return Benchmark(problems, True, 81920, livecodebench.extract_code, livecodebench.solves, runs_programs=True)
 
 
+RULER_FOLDER = Path("artifacts/benchmarks/ruler")
+RULER_TASKS = {"niah_multikey_3": 128, "vt": 30, "cwe": 120, "fwe": 50}
+"""Names of the tasks, and how many tokens an answer may have; both are RULER's."""
+
+
+def share_found(reply: str, answers: str) -> float:
+    """RULER's score: which share of the answers, one per line, the reply contains."""
+    answers = answers.lower().split("\n")
+    return sum(answer in reply.lower() for answer in answers) / len(answers)
+
+
+def _ruler(limit: int, task: str, length: str, seed: int) -> Benchmark:
+    """A task of RULER (arXiv 2404.06654): facts to find, follow or count in a text of 32k or 64k tokens.
+
+    `scripts/fetch_ruler.sh` makes the questions. As in RULER, the model goes on with an answer that is already begun.
+    """
+    lines = (RULER_FOLDER / length / f"seed{seed}" / task / "validation.jsonl").read_text().splitlines()[:limit]
+    problems = [
+        Problem(str(row["index"]), row["input"], "\n".join(row["outputs"]), row["answer_prefix"])
+        for row in map(json.loads, lines)
+    ]
+    return Benchmark(problems, False, RULER_TASKS[task], str.strip, share_found)
+
+
 BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
     # 1319 test problems; the reply itself contains the step-by-step solution.
     "gsm8k": lambda limit: _gsm8k(limit, thinking=False),
@@ -288,6 +316,13 @@ BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
     "hmmt25": lambda limit: _hmmt(limit, 2025),
     # 131 programming contest problems, graded by running the program; very long reasoning chains.
     "livecodebench": _livecodebench,
+    # Long texts, up to 500 questions each; the second set of questions is a second run.
+    **{
+        f"ruler-{task}-{length}{end}": functools.partial(_ruler, task=task, length=length, seed=seed)
+        for task in RULER_TASKS
+        for length in ("32k", "64k")
+        for seed, end in ((42, ""), (43, "-seed43"))
+    },
 }
 
 
