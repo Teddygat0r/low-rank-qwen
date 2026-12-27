@@ -1,4 +1,4 @@
-"""Draw the figures of docs/blog.md into docs/images.
+"""Draw the figures of docs/writeup.md into docs/images.
 
     uv run --with matplotlib python scripts/blog_figures.py
 
@@ -21,7 +21,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import torch
-from matplotlib.patches import FancyArrowPatch, Rectangle
+from matplotlib.patches import ConnectionPatch, FancyArrowPatch, Rectangle
 
 from lowrank_qwen import uneven
 
@@ -246,6 +246,119 @@ def length(step) -> float:
     return max(start + duration for start, duration, *_ in step)
 
 
+# In the code our kernel is just called "decode", which says little next to the name of SGLang's.
+SHOWN_NAMES = {"decode": "low_rank_gated_delta_rule_decode_kernel"}
+
+
+def named_steps(trace: Path) -> list[list[tuple[float, float, str]]]:
+    """The kernels of every whole step as the profiler lists them: start and duration in ms, name."""
+    with gzip.open(trace) as file:
+        events = json.load(file)["traceEvents"]
+    steps = []
+    for e in sorted((e for e in events if e.get("cat") == "kernel" and "dur" in e), key=lambda e: e["ts"]):
+        if e["name"] == FIRST_KERNEL:
+            steps.append([])
+            start = e["ts"]
+        if steps:
+            steps[-1].append(((e["ts"] - start) / 1e3, e["dur"] / 1e3, e["name"]))
+    return steps[:-1]
+
+
+def profiler_view(traces: Path):
+    """One step of both versions as a profiler shows it: all kernels, and below them 0.65 ms with their names."""
+    window = 0.65
+    colors = (
+        ("gated_delta", BLUE),
+        ("decode", BLUE),
+        ("low_rank_int8", ORANGE),
+        ("rank_16_int8", ORANGE),
+        ("dense_int8", ORANGE),
+        ("flash::", "#8b6fc0"),
+        ("nvjet", "#8cc084"),
+        ("conv1d", "#e3c25b"),
+    )
+
+    def color(name):
+        if name == FIRST_KERNEL:
+            return "#c9c9c9"
+        return next((c for key, c in colors if (name == key if key == "decode" else key in name)), "#c9c9c9")
+
+    def is_cut(step):
+        return any(color(name) == ORANGE for *_, name in step)
+
+    before, after = (named_steps(traces / f"{name}.trace.json.gz") for name in (BEFORE, AFTER))
+    rows = (
+        ("SGLang as shipped", median_step(before), True),
+        ("ours, 7 of 8 steps", median_step([s for s in after if not is_cut(s)]), True),
+        ("ours, every 8th step", median_step([s for s in after if is_cut(s)]), False),
+    )
+    figure, axes = plt.subplots(5, 1, figsize=(11, 7.8), height_ratios=(1, 2.4, 1, 2.4, 1))
+    panels, overview = iter(axes), axes[0]
+    for title, step, zoomed in rows:
+        # The zoom starts at the second Gated DeltaNet layer: the matrix product before its convolution.
+        first = [start for start, _, name in step if "nvjet_sm90_tst_192x128" in name][1]
+        views = [(0.0, 13.0, False)] + ([(first, window, True)] if zoomed else [])
+        for left, width, names in views:
+            panel = next(panels)
+            for start, duration, name in step:
+                if start + duration <= left or start >= left + width:
+                    continue
+                x, right = max(start - left, 0), min(start + duration - left, width)
+                panel.barh(
+                    0, right - x, 1, x, color=color(name), edgecolor="white", linewidth=0.6 if names else 0, snap=False
+                )
+                narrow = right - x < 0.08 * width
+                room = 14 if narrow else int((right - x) / width * 125)  # letters that fit
+                if names and right - x > 0.013 * width:
+                    full = SHOWN_NAMES.get(name, name)
+                    shown = full if len(full) <= room else full[: room - 1] + "…"
+                    ink = "white" if color(name) in (BLUE, "#8b6fc0") else INK
+                    panel.text(x + (right - x) / 2, 0, shown, ha="center", va="center", family="monospace",
+                               fontsize=7.5, color=ink, rotation=90 if narrow else 0)  # fmt: skip
+            panel.set(xlim=(0, width), ylim=(-0.5, 0.5), yticks=[])
+            panel.xaxis.tick_top()
+            panel.tick_params(labelsize=8, pad=1)
+            panel.spines["bottom"].set_visible(False)
+            if names:
+                ticks = [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+                panel.set_xticks(ticks, [f"+{1000 * t:.0f} µs" for t in ticks])
+                panel.set_title(f"Zoom: {1000 * window:.0f} µs of {title.split(',')[0]}", fontsize=10, pad=15, x=0.25)
+                for text in panel.get_xticklabels():
+                    text.set_bbox({"facecolor": "white", "edgecolor": "none", "pad": 1})
+                for x, end in ((first, 0), (first + window, window)):
+                    figure.add_artist(ConnectionPatch((x, -0.5), (end, 0.5), "data", "data", axesA=overview, axesB=panel,
+                                                      color="#b0b0b0", linewidth=0.9, zorder=0))  # fmt: skip
+                ours = [
+                    start - left + duration / 2 for start, duration, name in step if name == "decode" and start > left
+                ]
+                if ours:
+                    panel.annotate(SHOWN_NAMES["decode"], (ours[0], -0.5), (14, -11), textcoords="offset points",
+                                   family="monospace", fontsize=8.5, color=BLUE, va="center",
+                                   arrowprops={"arrowstyle": "-", "color": BLUE, "shrinkA": 0, "shrinkB": 0})  # fmt: skip
+            else:
+                overview = panel
+                panel.set_xticks(range(0, 13, 2), [f"{t} ms" for t in range(0, 13, 2)])
+                panel.set_title(f"{title}: {length(step):.1f} ms", loc="left", fontsize=11, weight="bold", pad=16)
+                if zoomed:
+                    panel.add_patch(Rectangle((first, -0.5), window, 1, fill=False, edgecolor=INK, linewidth=1.6,
+                                              clip_on=False, zorder=5))  # fmt: skip
+        print(f"profiler, {title}: {length(step):.2f} ms, {len(step)} kernels")
+    legend = (
+        (BLUE, "states"),
+        (ORANGE, "cut"),
+        ("#8b6fc0", "attention"),
+        ("#8cc084", "matrix products"),
+        ("#e3c25b", "convolution"),
+        ("#c9c9c9", "other"),
+    )
+    figure.legend(
+        handles=[Rectangle((0, 0), 1, 1, color=c, label=label) for c, label in legend],
+        loc="lower center", ncols=6, frameon=False, handlelength=0.9, bbox_to_anchor=(0.5, 0.015),
+    )  # fmt: skip
+    figure.subplots_adjust(hspace=1.05)
+    return figure
+
+
 def has_cut(step) -> bool:
     return any(piece == "cut" for *_, piece in step)
 
@@ -408,6 +521,7 @@ def main() -> None:
         "step-timeline": step_timeline(before, after),
         "one-layer": one_layer(before, after),
         "flame": flame(before, after),
+        "profiler": profiler_view(args.traces),
     }
     for name, figure in figures.items():
         figure.savefig(args.out / f"{name}.png", dpi=200, bbox_inches="tight", pad_inches=0.12, facecolor="white")
