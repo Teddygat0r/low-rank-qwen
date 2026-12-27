@@ -1,6 +1,6 @@
 """How a state's strongest directions change over a very long text, and where per-token tracking loses them. (needs one GPU)
 
-    sbatch -p background --time=00:20:00 slurm/python.sbatch scripts/direction_drift.py --length 100000
+    sbatch --time=00:20:00 slurm/python.sbatch scripts/direction_drift.py --length 100000
 
 The dense model reads one long text once. Its layer inputs are then replayed into
 

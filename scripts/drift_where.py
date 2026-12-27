@@ -1,6 +1,6 @@
 """Where along a text, and from which states, does the drift from full-size states come? (needs one GPU)
 
-    sbatch -p background --time=00:10:00 slurm/python.sbatch scripts/drift_where.py --save FOLDER \\
+    sbatch --time=00:10:00 slurm/python.sbatch scripts/drift_where.py --save FOLDER \\
         adaptive-u16-rebasis-bf16-w8 adaptive-u16-rebasis-bf16-w8+full:size=8 adaptive-u16-rebasis-bf16+sizes:w8
 
 Like `scripts/kernel_fidelity.py`, but it keeps the numbers of every single token. The texts are HMMT answers of the

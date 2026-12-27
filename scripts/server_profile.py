@@ -127,6 +127,7 @@ def main() -> None:
     parser.add_argument("--new-tokens", type=int, default=800)
     parser.add_argument("--prompts", action="store_true", help="record reading the prompts, not generating")
     parser.add_argument("--cpu", action="store_true", help="record the CPU too and keep the trace; slower still")
+    parser.add_argument("--keep-trace", action="store_true", help="keep the trace: every kernel with its start time")
     parser.add_argument("--out-dir", default="results")
     args = parser.parse_args()
 
@@ -143,7 +144,7 @@ def main() -> None:
             else:
                 answers = asyncio.run(record(url, batch, folder, args.steps, wait, args.new_tokens, args.cpu))
             keep = Path(args.out_dir) / "server-profile" / f"{args.label}-{point}.trace.json.gz"
-            events = recorded_kernels(folder, keep if args.cpu else None)
+            events = recorded_kernels(folder, keep if args.cpu or args.keep_trace else None)
         name = args.label if len(args.points) == 1 else f"{args.label}-{point}"
         path = Path(args.out_dir) / "server-profile" / f"{name}{'-prompts' if args.prompts else ''}.json"
         if args.prompts:

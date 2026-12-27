@@ -1,7 +1,7 @@
 """How low-rank are the recurrent states of a model, and what does every state lose at every rank? (needs one GPU)
 
-    sbatch -p background --time=00:20:00 slurm/python.sbatch scripts/state_costs.py --save  # Kimi Linear
-    sbatch -p background --time=00:06:00 slurm/python.sbatch scripts/state_costs.py --model Qwen/Qwen3.5-4B
+    sbatch --time=00:20:00 slurm/python.sbatch scripts/state_costs.py --save  # Kimi Linear
+    sbatch --time=00:06:00 slurm/python.sbatch scripts/state_costs.py --model Qwen/Qwen3.5-4B
 
 Runs the dense model on three kinds of text that no benchmark uses: long chats, worked GSM8K answers (from the training
 split) and chats of 12,288 tokens. Every `--every` tokens it takes the states of all layers and measures the costs of

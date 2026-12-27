@@ -1,8 +1,8 @@
 """Were the tokens of saved benchmark answers drawn from the distribution that the sampling parameters promise?
 
-    sbatch -p background --time=00:15:00 slurm/python.sbatch scripts/sampling_check.py score DIR NAME=RESULT.json ...
+    sbatch --time=00:15:00 slurm/python.sbatch scripts/sampling_check.py score DIR NAME=RESULT.json ...
     python scripts/sampling_check.py report DIR NAME ...
-    sbatch -p background --time=00:15:00 slurm/serve.sbatch dense-mtp3 'scripts/sampling_check.py ask OUT.json'
+    sbatch --time=00:15:00 slurm/serve.sbatch dense-mtp3 'scripts/sampling_check.py ask OUT.json'
 
 `score` reads each answer once with the uncompressed Hugging Face model and rebuilds, for every token, the distribution
 that the server should have drawn it from: temperature, presence penalty over the tokens so far, top-k and top-p.

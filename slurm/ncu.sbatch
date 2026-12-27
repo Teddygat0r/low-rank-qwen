@@ -1,6 +1,6 @@
 #!/bin/bash
 # Profile the state kernels of one method with Nsight Compute: results/ncu/<LABEL>.csv.
-#   LABEL=ours-w8 sbatch -p background --time=00:08:00 slurm/ncu.sbatch --method ours --variant 1 --period 8
+#   LABEL=ours-w8 sbatch --time=00:08:00 slurm/ncu.sbatch --method ours --variant 1 --period 8
 #SBATCH --job-name=lrq-ncu
 #SBATCH --gres=gpu:1
 #SBATCH -o slurm-%x-%j.out

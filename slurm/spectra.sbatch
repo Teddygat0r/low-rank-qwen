@@ -1,6 +1,6 @@
 #!/bin/bash
 # Record how many directions a model's recurrent states need: artifacts/spectra/<model>.pt.
-#   sbatch -p background --time=00:15:00 slurm/spectra.sbatch Qwen/Qwen3.5-27B
+#   sbatch --time=00:15:00 slurm/spectra.sbatch Qwen/Qwen3.5-27B
 #SBATCH --job-name=lrq-spectra
 #SBATCH --gres=gpu:1
 #SBATCH -o slurm-%x-%j.out

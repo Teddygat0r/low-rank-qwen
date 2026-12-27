@@ -29,11 +29,11 @@ basis() { # basis NAME STATS make_basis.py-arguments...
 }
 
 bench() { # bench TIME CONFIG BENCHMARK:LIMIT...
-    sbatch --parsable -p background --time="$1" slurm/bench.sbatch "${@:2}"
+    sbatch --parsable --time="$1" slurm/bench.sbatch "${@:2}"
 }
 
 gpu() { # gpu TIME python-arguments...
-    sbatch --parsable -p background --time="$1" slurm/python.sbatch "${@:2}"
+    sbatch --parsable --time="$1" slurm/python.sbatch "${@:2}"
 }
 
 build_bases() {
@@ -77,7 +77,7 @@ long)
     ;;
 throughput)
     for config in dense state_pca-r32 state_pca-r16; do
-        sbatch --parsable -p background --time=00:06:00 slurm/throughput.sbatch "$config"
+        sbatch --parsable --time=00:06:00 slurm/throughput.sbatch "$config"
     done
     ;;
 speed)
@@ -88,7 +88,7 @@ speed)
     [ $# -gt 1 ] || configs=(dense{,-bf16,-flashinfer-bf16,-replay-bf16} vllm-replay-bf16 leapquant adaptive-u16-rebasis-bf16-w8)
     for config in "${configs[@]}"; do
         LABEL="$config${ATTENTION:++attention-$ATTENTION}" \
-            sbatch --parsable -p background --time=00:16:00 slurm/throughput.sbatch "$config" \
+            sbatch --parsable --time=00:16:00 slurm/throughput.sbatch "$config" \
             --repeats 2 --batch-sizes 1 8 32 128 256 512 --contexts 128 4096 16384 65536
     done
     echo "afterwards: python scripts/speed_table.py results/speed"
@@ -133,17 +133,17 @@ adaptive)
         LABEL="$config-rerun" bench 00:10:00 "$config" gsm8k-think:1000
     done
     for config in dense state_pca-r{16,32} adaptive-r{16,8}-{rotate,greedy}; do
-        sbatch --parsable -p background --time=00:06:00 slurm/throughput.sbatch "$config"
+        sbatch --parsable --time=00:06:00 slurm/throughput.sbatch "$config"
     done
     for config in adaptive-r16-{rotate,greedy}; do
-        sbatch --parsable -p background --time=00:10:00 slurm/check.sbatch "$config" --prompts 16 --max-new-tokens 96
+        sbatch --parsable --time=00:10:00 slurm/check.sbatch "$config" --prompts 16 --max-new-tokens 96
     done
     ;;
 chat)
     # 64 chats of 49 turns; a longer list of codes asks more of the memory.
     for facts in 32 256; do
         for config in dense dense-bf16 adaptive-r{16,8,4}-rotate adaptive-r{16,8}-rotate-bf16 adaptive-r8-greedy state_pca-r16; do
-            sbatch --parsable -p background --time=00:30:00 slurm/chat.sbatch "$config" --facts "$facts"
+            sbatch --parsable --time=00:30:00 slurm/chat.sbatch "$config" --facts "$facts"
         done
     done
     # Do errors build up? Drift from the dense model along texts of 8192 tokens.
@@ -154,16 +154,16 @@ chat)
     ;;
 spectra)
     for model in Qwen3.5-4B Qwen3.5-27B Qwen3.5-35B-A3B; do
-        MEM_FRACTION=0.8 sbatch --parsable -p background --time=00:20:00 slurm/spectra.sbatch "Qwen/$model"
+        MEM_FRACTION=0.8 sbatch --parsable --time=00:20:00 slurm/spectra.sbatch "Qwen/$model"
     done
     ;;
 compare)
     formats=(dense dense-bf16 sinkstate fastrebase leapquant adaptive-r{16,8}-rotate{,-bf16})
     for config in "${formats[@]}"; do
-        sbatch --parsable -p background --time=00:12:00 slurm/compare.sbatch Qwen/Qwen3.5-4B "$config"
+        sbatch --parsable --time=00:12:00 slurm/compare.sbatch Qwen/Qwen3.5-4B "$config"
         bench 00:15:00 "$config" gsm8k-think:1000 --out-dir results/compare/Qwen3.5-4B
         for model in Qwen3.5-27B Qwen3.5-35B-A3B; do  # reading the weights takes most of the time
-            MEM_FRACTION=0.78 sbatch --parsable -p background --time=00:25:00 slurm/compare.sbatch "Qwen/$model" "$config"
+            MEM_FRACTION=0.78 sbatch --parsable --time=00:25:00 slurm/compare.sbatch "Qwen/$model" "$config"
         done
     done
     # The state work alone, with the kernels of every method in one process.
@@ -198,7 +198,7 @@ uneven)
         exit
     fi
     for config in adaptive-u16-rebasis{,-bf16} adaptive-u{12,8}-rebasis-bf16; do
-        sbatch --parsable -p background --time=00:12:00 slurm/compare.sbatch Qwen/Qwen3.5-4B "$config"
+        sbatch --parsable --time=00:12:00 slurm/compare.sbatch Qwen/Qwen3.5-4B "$config"
     done
     for model in Qwen3.5-4B Qwen3.5-9B; do
         gpu 00:20:00 scripts/direction_drift.py --model "Qwen/$model"
@@ -226,7 +226,7 @@ code)
     grid() { # grid CONFIG MAX_BATCH CACHE_TOKENS GSM8K-problems throughput.py-arguments...
         LABEL="$1${ATTENTION:++attention-$ATTENTION}" MAX_BATCH=$2 GSM8K=$4 GRID=1 GRID_FOLDER=speed-27B \
             SGLANG_ARGS="$SGLANG_ARGS${ATTENTION:+ --decode-attention-backend $ATTENTION}" \
-            sbatch --parsable -p background --time=00:20:00 slurm/throughput.sbatch "$1" --repeats 2 --cache-tokens "$3" "${@:5}"
+            sbatch --parsable --time=00:20:00 slurm/throughput.sbatch "$1" --repeats 2 --cache-tokens "$3" "${@:5}"
     }
     case "${2:-}" in
     ranks)
@@ -254,7 +254,7 @@ code)
         ;;
     profile)
         for config in $ours dense-bf16; do
-            sbatch --parsable -p background --time=00:06:00 slurm/server_profile.sbatch $config --out-dir results/27B
+            sbatch --parsable --time=00:06:00 slurm/server_profile.sbatch $config --out-dir results/27B
         done
         ;;
     code)

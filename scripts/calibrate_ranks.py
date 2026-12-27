@@ -1,7 +1,7 @@
 """The calibration of `lowrank_qwen.calibrate` in parts, side by side on several GPUs, keeping the numbers of every text.
 
     for part in 0 1 2 3; do
-        sbatch -p background --time=00:12:00 slurm/python.sbatch scripts/calibrate_ranks.py --part $part/4
+        sbatch --time=00:12:00 slurm/python.sbatch scripts/calibrate_ranks.py --part $part/4
     done
     python scripts/calibrate_ranks.py --merge  # when all have ended; needs no GPU
 

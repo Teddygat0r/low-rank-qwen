@@ -5,3 +5,6 @@ __pycache__/
 # Calibration statistics, basis files and raw benchmark outputs are large; docs/results.md has the tables.
 artifacts/
 results/
+# Logs of the batch jobs, and the settings of your own cluster.
+slurm-*.out
+slurm/local.sh

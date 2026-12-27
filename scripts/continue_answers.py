@@ -1,6 +1,6 @@
 """Hand half-finished HMMT answers to a running SGLang server and see how many end right.
 
-    sbatch -p background --time=00:40:00 slurm/continue.sbatch CONFIG OUT --problems 8 9 --after 32768 NAME=RESULT.json ...
+    sbatch --time=00:40:00 slurm/continue.sbatch CONFIG OUT --problems 8 9 --after 32768 NAME=RESULT.json ...
 
 Is it the state or the text that goes wrong when a compressed model fails? Each `NAME=RESULT.json` is a result of
 `scripts/bench.py`. Of its answers that go on after `--after` tokens, the text up to there (to the end of a line) becomes

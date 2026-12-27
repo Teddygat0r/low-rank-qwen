@@ -1,8 +1,8 @@
 #!/bin/bash
 # Serve one configuration with SGLang and check it against the PyTorch reference.
-#   sbatch -p background --time=00:15:00 slurm/check.sbatch state_pca-r16
-#   sbatch -p background --time=00:15:00 slurm/check.sbatch adaptive-r16-greedy
-#   sbatch -p background --time=00:15:00 slurm/check.sbatch dense --other artifacts/bases/state_pca-r16.safetensors
+#   sbatch --time=00:15:00 slurm/check.sbatch state_pca-r16
+#   sbatch --time=00:15:00 slurm/check.sbatch adaptive-r16-greedy
+#   sbatch --time=00:15:00 slurm/check.sbatch dense --other artifacts/bases/state_pca-r16.safetensors
 #SBATCH --job-name=lrq-check
 #SBATCH --gres=gpu:1
 #SBATCH -o slurm-%x-%j.out

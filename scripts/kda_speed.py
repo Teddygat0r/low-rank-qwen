@@ -1,6 +1,6 @@
 """Time the kernels for one token of Kimi Linear's 20 KDA layers: SGLang's and ours. (needs one GPU)
 
-    LOWRANK_QWEN_CUDA=decode,fold sbatch -p background --time=00:05:00 slurm/python.sbatch scripts/kda_speed.py
+    LOWRANK_QWEN_CUDA=decode,fold sbatch --time=00:05:00 slurm/python.sbatch scripts/kda_speed.py
 
 Random inputs, a recorded CUDA graph. Ours is timed over whole periods, so the write-backs are included, and shown apart as
 well. The states of ours have the sizes that `scripts/state_costs.py` chose. Without LOWRANK_QWEN_CUDA ours runs in Triton.

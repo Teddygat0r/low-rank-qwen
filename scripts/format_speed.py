@@ -1,6 +1,6 @@
 """Time a whole decode step's recurrent-state work for every state format, outside any server. (needs one GPU)
 
-    VENV=.venv-leapquant sbatch -p background --time=00:10:00 slurm/python.sbatch \
+    VENV=.venv-leapquant sbatch --time=00:10:00 slurm/python.sbatch \
         scripts/format_speed.py artifacts/spectra/Qwen3.5-4B.pt
 
 Runs the same kernels the server runs, for all layers and heads of the model the spectra file
