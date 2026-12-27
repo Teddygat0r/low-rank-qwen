@@ -166,6 +166,19 @@ Be careful with the second row. Storing the *uncompressed* states in 16 bits tak
 
 The 9B has the same state size, and on it the original solves 93 / 91 of 132 and ours 94 / 92. Over all our HMMT runs of this design, the difference from the original is -1.2 ± 2.9 points on the 4B (including runs in 16 bits, and runs where the model guesses several tokens ahead) and +0.6 ± 3.7 on the 9B.
 
+### Long prompts
+
+HMMT has short questions and long answers. For the opposite case we ran four tasks of [RULER](https://arxiv.org/abs/2404.06654) on the 4B, which hide facts in a long text or ask what occurs most often in it. Each score covers 200 questions:
+
+| | original, 32k tokens | ours, 32k | original, 64k tokens | ours, 64k |
+|---|---:|---:|---:|---:|
+| find one random key among hundreds of lookalikes | 99.5% | 99.5% | 100.0% | 100.0% |
+| follow a chain of variables | 100.0% | 100.0% | 100.0% | 100.0% |
+| name the 10 most common words | 100.0% | 99.8% | 99.8% | 99.8% |
+| name the 3 most frequent codes | 100.0% | 99.8% | 99.7% | 99.3% |
+
+Over all 1,600 questions, ours scores 0.09 ± 0.08 points lower. Most of its few extra misses are slightly wrong copies, such as "sustainance" for "sustenance" or "dress" for "dressing". The original is close to 100% on every task, so this shows that compressed states do not break lookups in long prompts, but not how well the model understands a long document.
+
 ### Speed
 
 With a single chat there is little to gain: 324 tokens per second against 320. The gain grows with the number of chats, because their states cannot share any work:
