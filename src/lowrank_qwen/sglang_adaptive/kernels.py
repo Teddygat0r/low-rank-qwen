@@ -153,7 +153,7 @@ def _step_kernel(
     V: tl.constexpr,
     R: tl.constexpr,
     ROTATE: tl.constexpr,
-    REBASIS: tl.constexpr,
+    WEAKEST: tl.constexpr,
     REPAIR: tl.constexpr,
     SPARE: tl.constexpr,
     BF16: tl.constexpr,
@@ -243,7 +243,7 @@ def _step_kernel(
             right_column = right_column * (1.5 - 0.5 * size) - tl.sum(right * overlap[None, :], axis=1)
             right = tl.where(chosen[None, :], right_column[:, None], right)
 
-        if REBASIS:
+        if WEAKEST:
             # `adaptive._reflect_weakest_out`. The extra column exists only here, not in the pool.
             normal, normal_last = _mirror_of_weakest(left, new_left, R, SPARE)
             left -= 2.0 * (tl.sum(left * normal[None, :], axis=1) + new_left * normal_last)[:, None] * normal[None, :]
@@ -354,7 +354,7 @@ class GroupPlaces(NamedTuple):
 
 
 def step_group(mixed, a, b, A_log, dt_bias, pool, slots, out, key_heads: int, group: GroupPlaces, turn=None) -> None:
-    """`step` with the rule `rebasis`, or a dense step, for some heads of a layer, whose states lie anywhere in `pool`."""
+    """`step` with the rule `weakest`, or a dense step, for some heads of a layer, whose states lie anywhere in `pool`."""
     requests, heads, value_dim = out.shape
     key_dim = value_dim  # what makes a dense state as large as 64 columns
     assert mixed.shape == (requests, 2 * key_heads * key_dim + heads * value_dim)
@@ -374,18 +374,18 @@ def step_group(mixed, a, b, A_log, dt_bias, pool, slots, out, key_heads: int, gr
         **sizes,
         R=group.columns,
         ROTATE=False,
-        REBASIS=True,
+        WEAKEST=True,
         REPAIR=turn is not None,
         SPARE=False,
         BF16=bf16,
-        num_warps=_step_warps("rebasis", group.columns, pool.dtype),
+        num_warps=_step_warps("weakest", group.columns, pool.dtype),
     )
 
 
 def _step_warps(rule: str, rank: int, dtype: torch.dtype) -> int:
-    # Float32 `rebasis` at rank 16 seems to run out of registers with 32 threads: 6.0 ms per step of the
+    # Float32 `weakest` at rank 16 seems to run out of registers with 32 threads: 6.0 ms per step of the
     # 4B at batch 256, against 4.2 ms with 64. Bfloat16 is faster with 32 (2.9 ms against 4.3).
-    crowded = rule == "rebasis" and rank >= 16 and dtype == torch.float32
+    crowded = rule == "weakest" and rank >= 16 and dtype == torch.float32
     return 2 * STEP_WARPS if crowded else STEP_WARPS
 
 
@@ -400,8 +400,8 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
     that a recorded CUDA graph sees it change. With `spare` the last column stays empty, which
     makes the rank one less than the number of columns (see `AdaptiveState.columns`).
     """
-    assert rule in ("greedy", "rotate", "rebasis"), f"no fused kernel for rule {rule!r}"
-    assert not spare or (rule == "rebasis" and turn is None), "only float32 `rebasis` can leave a column empty"
+    assert rule in ("greedy", "rotate", "weakest"), f"no fused kernel for rule {rule!r}"
+    assert not spare or (rule == "weakest" and turn is None), "only float32 `weakest` can leave a column empty"
     requests, heads, value_dim = out.shape
     rank, key_dim = states.shape[-1], states.shape[-2] - value_dim
     sizes = (key_dim, value_dim, rank)
@@ -432,7 +432,7 @@ def step(mixed, a, b, A_log, dt_bias, states, slots, out, key_heads: int, rule: 
         V=value_dim,
         R=rank,
         ROTATE=rule == "rotate",
-        REBASIS=rule == "rebasis",
+        WEAKEST=rule == "weakest",
         REPAIR=turn is not None,
         SPARE=spare,
         BF16=states.dtype == torch.bfloat16,

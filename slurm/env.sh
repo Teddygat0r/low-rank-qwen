@@ -48,10 +48,10 @@ EOF
 # until it answers. CONFIG is `dense` (stock SGLang; `dense-bf16` with states
 # in bfloat16 instead of float32; `dense-replay[-bf16]` with SGLang's ReplaySSM, which writes the
 # states back only every few tokens), `adaptive-r<rank>-<rule>[-bf16]` (per-request
-# low-rank factors; `adaptive-u16-rebasis[-bf16]` with uneven ranks that average 16), a published method (`record-spectra` only records dense states; see
+# low-rank factors; `adaptive-u16[-bf16]` with uneven ranks that average 16), a published method (`record-spectra` only records dense states; see
 # sglang_baselines/plugin.py), or the name of a basis in artifacts/bases/ (one fixed basis).
 # `dense-flashinfer[-bf16]` and `dense-cutedsl[-bf16]` are stock SGLang with one of its other decode kernels.
-# `-mtp<n>` guesses n tokens ahead with the model's extra head: `dense-mtp3[-bf16]`, `adaptive-u16-rebasis-int8-w8-r16-mtp3`
+# `-mtp<n>` guesses n tokens ahead with the model's extra head: `dense-mtp3[-bf16]`, `adaptive-u16-int8-w8-r16-mtp3`
 # (only for states that are cut back every few tokens, n = 1 or 3; int8 needs LOWRANK_QWEN_CUDA=decode,fold). It needs more
 # memory outside the cache, so use at most MAX_BATCH=256 MEM_FRACTION=0.65, or 512 and 0.6.
 # Other engines, installed by scripts/setup_engines.sh: `vllm[-bf16]`, `vllm-replay[-bf16]` (with ReplaySSM) and

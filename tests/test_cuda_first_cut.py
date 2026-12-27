@@ -30,7 +30,7 @@ def test_first_cut_loses_no_more_than_the_one_in_pytorch(case, HEADS, int8, monk
     shape = (INT8_ROW, 16 + 8 + 1) if int8 else (2 * DIM, 16 + 8)
     pool = torch.zeros(LAYERS, SLOTS, HEADS, *shape, dtype=torch.bfloat16, device="cuda")
     columns = torch.stack([sizes.roll(layer) for layer in range(LAYERS)])
-    store = DelayedStore(pool, 16, DIM, DIM, columns, 8, "rebasis", int8)
+    store = DelayedStore(pool, 16, DIM, DIM, columns, 8, "weakest", int8)
     assert store.first_cut
     slots = torch.tensor([5, 0, 7, 2, 3], dtype=torch.int32, device="cuda")
     batch = (LAYERS, len(slots), HEADS)

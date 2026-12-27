@@ -18,13 +18,13 @@ GSM8K problems waiting that gave only 3,194 and 5,428 tokens per second (job 258
 
 - **Guessing does not hurt accuracy by itself.** With float32 states the dense 4B solves as many HMMT problems with it as without.
 - **Our states need a buffer of 12 rows with it**, not 8 ([why](#8-or-12-rows)). `serve` picks that format,
-  `adaptive-u16-rebasis-int8-w12-r16`, by itself when guessing is on, unless you give a `--state`. It takes 5.8 MiB per request.
+  `adaptive-u16-int8-w12-r16`, by itself when guessing is on, unless you give a `--state`. It takes 5.8 MiB per request.
 - **Speed with 12 rows**, against ours without guessing: about 2x as fast up to 32 requests, 1.15x at 128, and 7% slower at 256 (short
   prompts). It is level with dense bf16 with MTP up to 32 requests and about 5% faster from 128 on. Dense bf16 loses points on HMMT, though.
   Against dense float32 with MTP it is 1.3x at 32 and about 1.6x from 128 on. (The other setups ran in earlier jobs with other server
   limits, so take a few percent either way as a tie.)
 - **8 rows are faster, by 10% to 17% from 32 requests on**, but more HMMT answers stay unfinished. The tables under "Speed" are for 8 rows,
-  `adaptive-u16-rebasis-int8-w8-r16-mtp3` in our scripts.
+  `adaptive-u16-int8-w8-r16-mtp3` in our scripts.
 
 ## 8 or 12 rows
 
@@ -96,7 +96,7 @@ the same time on other GPUs of the node. The points with 1, 8 and 32 requests, r
 jobs running, agree within 1.5%: 747, 5519 and 17609 for ours (25598), 741, 5274 and 15962 for dense (25599). Command:
 
     GRID=1 GRID_FOLDER=mtp MAX_BATCH=512 MEM_FRACTION=0.6 LOWRANK_QWEN_CUDA=decode,fold LABEL=ours-mtp3 \
-        sbatch --time=00:12:00 slurm/throughput.sbatch adaptive-u16-rebasis-int8-w8-r16-mtp3 \
+        sbatch --time=00:12:00 slurm/throughput.sbatch adaptive-u16-int8-w8-r16-mtp3 \
         --text aime --window 1024 --repeats 2 --cache-tokens 1500000 \
         --batch-sizes 1 8 32 128 256 512 --contexts 128 4096 16384
 
@@ -263,7 +263,7 @@ write-backs stops the server with an error. No run hit it.
 
 ### The first version
 
-`adaptive-u16-rebasis-w8-mtp3`: fp32, ranks 4, 8 and full, a check kernel in Triton. It was built to be right, not fast.
+`adaptive-u16-w8-mtp3`: fp32, ranks 4, 8 and full, a check kernel in Triton. It was built to be right, not fast.
 1024-token prompts, all fp32: 13758 tokens per second at 32 requests and 24927 at 256, against 12891 and 19434 for dense
 with MTP. GSM8K, two runs each: 914 and 915 with guessing, 919 and 916 without; dense 921 and 919 with, 922 and 922
 without. Jobs 25340 to 25366.

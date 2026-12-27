@@ -112,7 +112,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[8, 32, 128, 256])
     parser.add_argument("--dense", nargs="*", default=["default float32", "default bfloat16", "helion float32", "cutedsl float32", "cutedsl bfloat16"])
-    parser.add_argument("--ours", nargs="*", default=["adaptive-u16-rebasis-bf16-w8-r16"])
+    parser.add_argument("--ours", nargs="*", default=["adaptive-u16-bf16-w8-r16"])
     args = parser.parse_args()
     print(f"ms per token for {LAYERS} layers; ours in CUDA: {sorted(cuda.ENABLED) or 'nothing'}")
     for batch in args.batch_sizes:

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Record the GPU kernels of a decode step inside the server.
-#   sbatch --time=00:07:00 slurm/server_profile.sbatch adaptive-u12-rebasis-bf16-w8
+#   sbatch --time=00:07:00 slurm/server_profile.sbatch adaptive-u12-bf16-w8
 #SBATCH --job-name=lrq-profile
 #SBATCH --gres=gpu:1
 #SBATCH -o slurm-%x-%j.out

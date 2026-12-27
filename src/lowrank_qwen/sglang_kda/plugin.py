@@ -3,7 +3,7 @@
 Start the server with
 
     SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_kda
-    LOWRANK_QWEN_ADAPTIVE=adaptive-u16-rebasis-bf16-w8-r16
+    LOWRANK_QWEN_ADAPTIVE=adaptive-u16-bf16-w8-r16
     LOWRANK_QWEN_RANKS=artifacts/ranks/Kimi-Linear-48B-A3B-Instruct.pt
     ... --disable-radix-cache
 
@@ -12,8 +12,8 @@ With LOWRANK_QWEN_WEIGHTED=1 the cuts keep what will be read most later on, by t
 uneven ranks are chosen for such cuts; their write-back always runs in Triton.
 
 The counterpart of `sglang_adaptive.gdn_adaptive` for Qwen3.5, with the same names of configurations. Built are the
-`rebasis` rule in float32 and bfloat16, cut back every 4 or 8 tokens (`-w4`, `-w8`): ranks 4, 8 and 16 or
-uneven ones (`store`). `adaptive-r128-rebasis-w8` cuts nothing off, and `adaptive-r64-...` keeps every state dense
+`weakest` rule in float32 and bfloat16, cut back every 4 or 8 tokens (`-w4`, `-w8`): ranks 4, 8 and 16 or
+uneven ones (`store`). `adaptive-r128-w8` cuts nothing off, and `adaptive-r64-...` keeps every state dense
 next to its buffer: both must answer like the dense model.
 
 Kimi K3 has more heads and a lower bound on its gates. Both are read from the model's configuration, but only Kimi
@@ -40,7 +40,7 @@ from lowrank_qwen.sglang_kda.store import KdaStore, layout
 CONFIG_ENV, RANKS_ENV, WEIGHTED_ENV = "LOWRANK_QWEN_ADAPTIVE", "LOWRANK_QWEN_RANKS", "LOWRANK_QWEN_WEIGHTED"
 
 CONFIG = AdaptiveState.parse(os.environ.get(CONFIG_ENV, ""))
-if CONFIG is None or CONFIG.rule != "rebasis" or CONFIG.period not in (4, 8) or CONFIG.dtype == torch.int8:
+if CONFIG is None or CONFIG.rule != "weakest" or CONFIG.period not in (4, 8) or CONFIG.dtype == torch.int8:
     raise RuntimeError(f"{CONFIG_ENV}={os.environ.get(CONFIG_ENV)!r} is not built for KDA, see {__name__}")
 WEIGHTED = os.environ.get(WEIGHTED_ENV, "0") == "1"
 

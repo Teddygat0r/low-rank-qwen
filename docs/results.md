@@ -29,7 +29,7 @@ and it needs no SVD while decoding. For very long answers it has to drop the wea
 almost exactly, as ReBasis does; our own cheaper rule fails there. Giving every state the rank it needs,
 16 on average, closes what gap was left to the dense model.**
 
-**The setup to use on the 4B and 9B, which `python -m lowrank_qwen.serve` starts: `adaptive-u16-rebasis-int8-w8-r16` with our
+**The setup to use on the 4B and 9B, which `python -m lowrank_qwen.serve` starts: `adaptive-u16-int8-w8-r16` with our
 CUDA kernels** (uneven ranks, average 16, int8, cut back every 8 tokens). It takes 5.0 MiB per request instead of 48. We see no loss
 against dense that is larger than chance on HMMT (9B, two years: +0.6 ± 3.7 points; 4B, one year: -1.2 ± 2.9), LiveCodeBench (9B:
 0.0 ± 3.7) and GSM8K (4B: 91.9% to 93.3% in several runs, dense 91.9% to 92.2%; 9B: 94.6% against 95.2%). These tests cannot rule out a
@@ -52,7 +52,7 @@ and on the 9B alike, with almost three times as many unfinished answers. GSM8K d
 | per-request, rank 8 | 6 MiB | 91.6% | 84.8% | 1.67x |
 | per-request, rank 16, bf16 | 6 MiB | 92.5% | 84.7% | 1.54x |
 | per-request, rank 8, bf16 | 3 MiB | 91.5% | 85.3% | 1.68x |
-| per-request, uneven ranks (16 on average), `rebasis`, bf16 | 6 MiB | 92.1% | not run | 1.42x |
+| per-request, uneven ranks (16 on average), `weakest`, bf16 | 6 MiB | 92.1% | not run | 1.42x |
 
 (The other per-request rows use the `rotate` rule; states are float32 unless marked bf16. Reasoning mode
 samples its tokens; these are the first of two runs each, and single runs for bf16, see
@@ -66,7 +66,7 @@ Per-request state (our follow-up):
 - **On answers of up to 81,920 tokens our `rotate` rule fails and ReBasis's rule holds.** On HMMT
   2026, `rotate` loses 11 to 13 points at rank 16 and far more at rank 8, because many answers never
   end. Our rebuild of ReBasis's rule in the same server loses 2 to 3 points at rank 16 and 7 at rank 8:
-  [details](#very-long-answers-hmmt). **Use `rebasis` for long reasoning.**
+  [details](#very-long-answers-hmmt). In our formats this rule is called `weakest`. **Use it for long reasoning**; it is the default.
 - **ReBasis's rule also works in bfloat16, with a repair step we added.** Rank 16 then takes 6 MiB per
   request, 8x less than dense, and scores 2.4 ± 3.5 points below dense on HMMT (4B and 9B together).
   Rank 8 takes 3 MiB but loses 8.9 ± 4.9 points, mostly because of the rank and not of bfloat16.
@@ -137,11 +137,11 @@ speed of Qwen3.5-4B on one H200, tokens per second, one run each:
 | dense, bf16 | 24 MiB | 7913 | 19400 | 24297 | |
 | dense, buffered | 48 MiB + buffer | 6818 | 17307 | 21769 | |
 | dense, bf16, buffered | 24 MiB + buffer | 7209 | 19241 | 25319 | |
-| uneven, average 16, `rebasis`, bf16 | 6 MiB | 7100 | 20516 | 28116 | 92.8% |
-| uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 7253 | 21142 | 29087 | 92.5% |
+| uneven, average 16, `weakest`, bf16 | 6 MiB | 7100 | 20516 | 28116 | 92.8% |
+| uneven, average 12, `weakest`, bf16 | 4.5 MiB | 7253 | 21142 | 29087 | 92.5% |
 | the same, cut back every 8 tokens (`-w8`) | 7.5 MiB | 8539 | 23587 | 30993 | 92.1% |
 | the same, cut back every 16 tokens (`-w16`) | 10.5 MiB | 8341 | 22445 | 28823 | 92.5% |
-| uneven, average 16, cut back every 8 tokens (`adaptive-u16-rebasis-bf16-w8`) | 9 MiB | 8483 | 23306 | 30612 | 91.0% |
+| uneven, average 16, cut back every 8 tokens (`adaptive-u16-bf16-w8`) | 9 MiB | 8483 | 23306 | 30612 | 91.0% |
 | the same with FastRebase's update (`adaptive-u12-fastrebase-bf16-w8`) | 7.5 MiB | **8603** | **23817** | 31404 | 92.1% |
 | the same with FastRebase's update, every 16 tokens | 10.5 MiB | 8546 | 23898 | **31531** | 91.8% |
 | LeapQuant | 20 MiB used, 54 reserved | 8149 | 21998 | 28737 | 92.2% |
@@ -300,7 +300,7 @@ faster prompts, and are not in these differences; with them all four models give
   1 or 2 points would look just like this.
 - **On the 4B about 4 points more answers stay unfinished.** That is small, but more than chance. Average 20 does not remove it. On the 9B we
   measure no difference.
-- **Average 20 is not measurably better** (`--state adaptive-u20-rebasis-int8-w8-r16`, 5.8 MiB per request). It only drifts less from
+- **Average 20 is not measurably better** (`--state adaptive-u20-int8-w8-r16`, 5.8 MiB per request). It only drifts less from
   dense: 0.0026 instead of 0.0047 on the 4B in bf16 ([hmmt-analysis.md](hmmt-analysis.md), section 5).
 - **Dense bf16 loses about 15 points on the 4B and 9B and about 10 on the 27B, and GSM8K does not show it** (92.0% against 92.2% on the 4B). The likely reason is that the
   whole state is rounded at every token, over tens of thousands of tokens; with MTP it is rounded less often, about every 3.5 tokens, and loses
@@ -350,7 +350,7 @@ that is not writing back in brackets:
 
 | | every 4 | every 8 | every 16 |
 |---|---:|---:|---:|
-| ours (`rebasis`), average 12, bf16 | 1.66 (0.67) | 1.51 (0.76) | 2.14 (0.87) |
+| ours (`weakest`), average 12, bf16 | 1.66 (0.67) | 1.51 (0.76) | 2.14 (0.87) |
 | **FastRebase's update at our ranks, bf16** | 1.59 | 1.38 | **1.34** (ranks 4, 8) or 1.38 (4, 8, 16) |
 | FastRebase at its own ranks, float32 | 5.52 (1.75) | 3.92 (1.88) | 3.59 (2.16) |
 | FastRebase at its own ranks, bf16 | 4.57 (1.13) | 3.16 (1.25) | 2.49 (1.44) |
@@ -393,7 +393,7 @@ GPU can sustain:
 | dense, bf16 | 2.1 | 69% | 31% | 12% | main memory |
 | LeapQuant, step | 1.1 | 76% | 62% | 7% | main memory |
 | LeapQuant, flush | 4.7 | 25% | 64% | 9% | mixed |
-| ours, every token (`rebasis` step) | 16.7 | 11% | 35% | 14% | scratch and main memory |
+| ours, every token (`weakest` step) | 16.7 | 11% | 35% | 14% | scratch and main memory |
 | `-w8`, read and append | 3.3 | 50% | 39% | 13% | main memory |
 | `-w8`, fold of low-rank states | 40 | 5% | **79%** | 17% | scratch memory |
 | `-w8`, fold of dense states | 4.1 | 69% | 46% | 22% | main memory |
@@ -518,7 +518,7 @@ The rows with `-r16` use our CUDA kernels, the row `-w8` still the Triton ones. 
     each (job 26105).
   - Temporary memory on the 4B: 48 MiB per new prompt. Reading back the states of prompts that continue takes 112 MiB for
     one (105 before) and 1392 MiB for 16 (1536 before), jobs 25997 and 26103.
-  - Without our CUDA kernels only the first change counts: `adaptive-u16-rebasis-bf16` reads 256 x 128 in 0.78 s (job 26107).
+  - Without our CUDA kernels only the first change counts: `adaptive-u16-bf16` reads 256 x 128 in 0.78 s (job 26107).
 - GSM8K, 200 problems: every row solves 182 to 190, which is within chance. LeapQuant's answers begin like the dense ones in
   88 to 100% of the cases from 32 requests on, ours in 77 to 87%.
 - Slower at every batch size tried: TensorRT-LLM 1.3.0 (22329 at 256 requests), LMDeploy 0.18.0 (6376 at 32), and
@@ -534,8 +534,8 @@ up to 32 requests, and from 128 on SGLang with its buffer (`--enable-linear-repl
 ```bash
 scripts/setup_engines.sh                                             # once, for the vLLM rows
 scripts/experiments.sh speed                                         # the table, about 10 minutes per row
-LOWRANK_QWEN_CUDA=decode,fold scripts/experiments.sh speed adaptive-u16-rebasis-int8-w8-r16    # one row
-ATTENTION=flashinfer scripts/experiments.sh speed dense-flashinfer-bf16 adaptive-u16-rebasis-bf16-w8
+LOWRANK_QWEN_CUDA=decode,fold scripts/experiments.sh speed adaptive-u16-int8-w8-r16    # one row
+ATTENTION=flashinfer scripts/experiments.sh speed dense-flashinfer-bf16 adaptive-u16-bf16-w8
 ```
 
 ### The published kernels, one by one
@@ -650,7 +650,8 @@ SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_ext LOWRANK_QWEN_BASIS=/path/t
 ```
 
 The per-request state needs no statistics and no basis file; the configuration name carries
-the rank and the rule (`greedy`, `rotate`, `rebasis` or `svd`, see below):
+the rank and the rule (`greedy`, `rotate`, `weakest` or `svd`, see below). `weakest` is the default, and names leave it out:
+`adaptive-r16-bf16`.
 
 ```bash
 scripts/experiments.sh adaptive     # everything in the per-request section below
@@ -785,15 +786,18 @@ a fixed basis. So the basis is kept per request (`src/lowrank_qwen/adaptive.py`)
   - `rotate`: `greedy`, after one round of rotations between 8 pairs of columns (the Jacobi
     SVD method, spread over tokens: after 15 tokens every column has met every other). The
     columns keep turning towards the state's strongest directions. Still no decomposition.
-  - `rebasis`: the rule of ReBasis (arXiv 2612.27979), rebuilt from the paper's text. Three inverse
+  - `weakest`: the rule of ReBasis (arXiv 2612.27979), rebuilt from the paper's text. Three inverse
     iterations find the weakest direction almost exactly, and a reflection moves it into a column
     of its own, which is dropped. Needs a small matrix inverse per head and token. The bfloat16
-    version is ours: the paper keeps float32 factors ([details](#the-rebasis-rule-in-bfloat16)).
+    version is ours: the paper keeps float32 factors ([details](#the-weakest-rule-in-bfloat16)). States that are cut back
+    every few tokens (`-w8`) have to drop several directions at once. Our CUDA kernels, which the default setup uses, do
+    not drop them one by one: they choose the strongest directions by elimination and subspace iteration
+    (`src/lowrank_qwen/sglang_adaptive/cuda/cut.h`).
 - A prompt is processed by SGLang's stock kernel on a dense state that exists only during
   that forward pass. The result is compressed by two rounds of subspace iteration with
   Gram-Schmidt, for all layers together. SGLang reads at most 8,192 prompt tokens per step, so longer
   prompts, and those at the border of two steps, are compressed after each of their pieces.
-- In SGLang the token step (`greedy`, `rotate`, `rebasis`) and the Gram-Schmidt pass are single fused
+- In SGLang the token step (`greedy`, `rotate`, `weakest`) and the Gram-Schmidt pass are single fused
   Triton kernels (`src/lowrank_qwen/sglang_adaptive/kernels.py`). Nothing is calibrated.
 
 **Accuracy**
@@ -831,8 +835,8 @@ saves no memory).
 |---|---:|---:|
 | fixed basis, rank 16 | 6 MiB | 0.324 |
 | fixed basis, rank 32 | 12 MiB | 0.195 |
-| per-request rank 16, `greedy` / `rotate` / `rebasis` / `svd` | 12 MiB | 0.118 / 0.081 / 0.058 / 0.058 |
-| per-request rank 8, `greedy` / `rotate` / `rebasis` / `svd` | 6 MiB | 0.211 / 0.128 / 0.094 / 0.092 |
+| per-request rank 16, `greedy` / `rotate` / `weakest` / `svd` | 12 MiB | 0.118 / 0.081 / 0.058 / 0.058 |
+| per-request rank 8, `greedy` / `rotate` / `weakest` / `svd` | 6 MiB | 0.211 / 0.128 / 0.094 / 0.092 |
 | per-request rank 4, `greedy` / `rotate` | 3 MiB | 0.338 / 0.215 |
 | dense, truncated to rank 16 every 256 / 64 / 16 tokens | 48 MiB | 0.029 / 0.044 / 0.055 |
 
@@ -1005,9 +1009,9 @@ were measured before it and agree within noise.)
 - The acceptance rule costs the rank-8 bf16 kernel 11% (2.69 to 2.99 ms on the 27B, about 1% of a
   whole step) and the other kernels nothing measurable. We did not find out why.
 
-### The `rebasis` rule in bfloat16
+### The `weakest` rule in bfloat16
 
-`rebasis` has no repair step of its own. In float32 it does not need one: over 8,192 tokens of 16 real
+`weakest` has no repair step of its own. In float32 it does not need one: over 8,192 tokens of 16 real
 chats the largest basis error is 1e-5. In bfloat16 it does. We compared four repairs on those chats
 (rank 16, 12,288 states, a PyTorch prototype; time of the state work on the 4B at batch 256):
 
@@ -1026,11 +1030,11 @@ chats the largest basis error is 1e-5. In bfloat16 it does. We compared four rep
   columns along by one place, takes 14 ms with 32 GPU threads per head at rank 16 and 4.5 ms with 64.
   Probably the 32 threads run out of registers; we did not check.
 - At rank 8 the repair costs more time than the smaller state saves: 1.6 ms against 1.4 ms in float32.
-- Float32 `rebasis` at rank 16 is also faster with 64 threads (4.2 ms instead of 6.0 ms), so it uses them.
+- Float32 `weakest` at rank 16 is also faster with 64 threads (4.2 ms instead of 6.0 ms), so it uses them.
 - In the whole server on the 4B (one run each, `slurm/compare.sbatch`; dense: 19,372 tokens per second at
   batch 256, 92.3% on GSM8K; LeapQuant: 1.42x, 92.3%):
 
-  | `rebasis` | per request | batch 32 | batch 128 | batch 256 | GSM8K |
+  | `weakest` | per request | batch 32 | batch 128 | batch 256 | GSM8K |
   |---|---:|---:|---:|---:|---:|
   | rank 16 | 12 MiB | 1.08x | 1.14x | 1.24x | 92.1% |
   | rank 16, bf16 | 6 MiB | 1.08x | 1.23x | 1.37x | 92.4% |
@@ -1046,20 +1050,20 @@ chats the largest basis error is 1e-5. In bfloat16 it does. We compared four rep
 The test of the ReBasis paper: the 33 problems of HMMT February 2026, 4 answers each, reasoning mode, up to
 81,920 tokens per answer, same sampling settings. We added the 30 problems of 2025. Scores of 2026 are the mean
 of two runs with different random seeds, those marked ¹ and all of 2025 are one run. The difference from dense is
-paired by problem over both years, with a 95% interval.
+paired by problem over both years, with a 95% interval. `weakest` is our rebuild of ReBasis's rule.
 
 | state | per request | 4B, 2026 | 4B, 2025 | against dense | 9B, 2026 | 9B, 2025 | against dense | both models |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | dense | 48 MiB | 61.4% | 69.2% | | 72.7% | 80.0% | | |
-| **uneven, average 16, `rebasis`, bf16** | 6 MiB | 66.7% | 70.8% | +3.6 ± 5.3 | 69.7% | 82.5% | -0.4 ± 2.9 | **+1.6 ± 3.1** |
-| uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 64.0% | 72.5% | +3.0 ± 6.4 | 67.4% | 80.0% | -2.8 ± 4.5 | +0.1 ± 4.3 |
-| rank 16, `rebasis`, bf16 | 6 MiB | 61.0% | 65.8% | -1.8 ± 5.6 | 66.3% | 80.8% | -3.0 ± 4.8 | -2.4 ± 3.5 |
-| rank 16, `rebasis` | 12 MiB | 62.1%¹ | | +0.8 ± 4.9 | 65.2%¹ | | -7.6 ± 6.5 | -3.4 ± 3.0 |
-| rank 15, `rebasis` (the paper's) | 12 MiB | 61.4% | 62.5% | -3.2 ± 5.0 | 64.4% | 75.8% | -6.3 ± 3.3 | -4.8 ± 3.2 |
-| uneven, average 8, `rebasis`, bf16 | 3 MiB | 54.5% | | -6.8 ± 5.2 | 59.5% | | -13.3 ± 7.1 | -10.0 ± 4.6 |
-| rank 8, `rebasis`, bf16 | 3 MiB | 55.7% | | -5.7 ± 4.6 | 60.6% | | -12.1 ± 6.8 | -8.9 ± 4.9 |
-| rank 8, `rebasis` | 6 MiB | 58.7% | | -2.7 ± 5.4 | 61.7% | | -11.0 ± 6.7 | -6.8 ± 5.3 |
-| rank 7, `rebasis` (the paper's) | 6 MiB | | | | 57.6%¹ | 58.3% | -18.3 ± 6.6 | |
+| **uneven, average 16, `weakest`, bf16** | 6 MiB | 66.7% | 70.8% | +3.6 ± 5.3 | 69.7% | 82.5% | -0.4 ± 2.9 | **+1.6 ± 3.1** |
+| uneven, average 12, `weakest`, bf16 | 4.5 MiB | 64.0% | 72.5% | +3.0 ± 6.4 | 67.4% | 80.0% | -2.8 ± 4.5 | +0.1 ± 4.3 |
+| rank 16, `weakest`, bf16 | 6 MiB | 61.0% | 65.8% | -1.8 ± 5.6 | 66.3% | 80.8% | -3.0 ± 4.8 | -2.4 ± 3.5 |
+| rank 16, `weakest` | 12 MiB | 62.1%¹ | | +0.8 ± 4.9 | 65.2%¹ | | -7.6 ± 6.5 | -3.4 ± 3.0 |
+| rank 15, `weakest` (the paper's) | 12 MiB | 61.4% | 62.5% | -3.2 ± 5.0 | 64.4% | 75.8% | -6.3 ± 3.3 | -4.8 ± 3.2 |
+| uneven, average 8, `weakest`, bf16 | 3 MiB | 54.5% | | -6.8 ± 5.2 | 59.5% | | -13.3 ± 7.1 | -10.0 ± 4.6 |
+| rank 8, `weakest`, bf16 | 3 MiB | 55.7% | | -5.7 ± 4.6 | 60.6% | | -12.1 ± 6.8 | -8.9 ± 4.9 |
+| rank 8, `weakest` | 6 MiB | 58.7% | | -2.7 ± 5.4 | 61.7% | | -11.0 ± 6.7 | -6.8 ± 5.3 |
+| rank 7, `weakest` (the paper's) | 6 MiB | | | | 57.6%¹ | 58.3% | -18.3 ± 6.6 | |
 | rank 16, `rotate` | 12 MiB | | | | 59.8%¹ | | -12.9 ± 7.1 | |
 | rank 16, `rotate`, bf16 | 6 MiB | 50.0%¹ | | -11.4 ± 7.9 | 61.4%¹ | | -11.4 ± 6.6 | -11.4 ± 6.2 |
 | rank 8, `rotate` | 6 MiB | | | | 37.1%¹* | | -35.6 ± 12.8 | |
@@ -1074,21 +1078,21 @@ of the table: 9B float32, 4B bf16, 9B bf16). They count as wrong.
   nothing that the dense one does not.
 - **What fails with `rotate` is stopping, not arithmetic.** The text stays coherent, but it keeps checking
   itself and never ends: at rank 16, 38 to 57 of 132 answers reach the token limit (dense: 12 to 22).
-- **The drop rule is the cause, not bfloat16.** On the 9B at rank 8 `rebasis` scores 24.6 ± 11.1 points more than
-  `rotate`. And `rebasis` in bf16 is level with float32 at rank 16 (0.0 ± 3.2) and near it at rank 8 (-2.1 ± 3.3).
+- **The drop rule is the cause, not bfloat16.** On the 9B at rank 8 `weakest` scores 24.6 ± 11.1 points more than
+  `rotate`. And `weakest` in bf16 is level with float32 at rank 16 (0.0 ± 3.2) and near it at rank 8 (-2.1 ± 3.3).
 - **Against the paper's own numbers.** At rank 7 its 9B falls from 71.2% to 53.8%, ours by 18.3 ± 6.6 points: the
   same. At rank 15 it reports -0.8 (-6.4 to +4.9) on the 4B and 0.0 (-7.0 to +7.0) on the 9B, where we lose 6.3 ±
   3.3. With its 33 problems such a loss is easy to miss. On LiveCodeBench, with 131 problems, its
   9B at rank 15 does lose: 4.4 points (1.1 to 7.7).
 - **One run says little.** Repeating a run with other random seeds moved its score by up to 4 points.
-- `rebasis` here is a rebuild. The paper counts its workspace column in the memory but not in the rank,
+- The rows with `weakest` are a rebuild of the paper's method. The paper counts its workspace column in the memory but not in the rank,
   so its r15 has the size of our rank 16 and one direction less. It does not say where its inverse
   iteration starts or how it accepts a new direction; we start from the column that is weakest given
   the others, and accept as in the section above.
 - The 4B run at rank 16 used an earlier version of the kernel, with larger rounding errors. On the 9B
   the earlier version scored 66.7% and the final one 65.2%.
 
-**Three traps in the `rebasis` kernel**, all found by tests or by reading the answers:
+**Three traps in the `weakest` kernel**, all found by tests or by reading the answers:
 
 - `tl.dot` multiplies float32 matrices in TF32 by default, with about three digits. The rule needs
   `input_precision="ieee"`.
@@ -1108,10 +1112,10 @@ the errors by head. One text per model.
 | error of the state, whole text | 4B | 9B |
 |---|---:|---:|
 | best possible at rank 16 | 7.1% | 8.0% |
-| `rebasis`, rank 16 | 8.0% | 9.1% |
-| `rebasis`, rank 16, bf16 | 9.2% | 10.3% |
+| `weakest`, rank 16 | 8.0% | 9.1% |
+| `weakest`, rank 16, bf16 | 9.2% | 10.3% |
 | best possible at rank 8 | 12.8% | 14.3% |
-| `rebasis`, rank 8 | 14.1% | 15.8% |
+| `weakest`, rank 8 | 14.1% | 15.8% |
 
 - **The directions change a lot**: in the median head, half of the strongest 16 are others after 512 tokens.
 - **Errors build up only at first.** One token after an exact reset the error is that of the best rank-16
@@ -1125,7 +1129,7 @@ the errors by head. One text per model.
 
 ### Uneven ranks
 
-`adaptive-u16-rebasis[-bf16]` takes the memory of rank 16, but gives every state rank 4, 8 or 16, or keeps it
+`adaptive-u16[-bf16]` takes the memory of rank 16, but gives every state rank 4, 8 or 16, or keeps it
 dense (`src/lowrank_qwen/uneven.py`). A dense 128 x 128 matrix is as large as the factors of rank 64, so there is no point
 in ranks above that, and the fused kernel is slow above 16.
 
@@ -1235,10 +1239,10 @@ uneven ranks answered each problem twice, the others once; "/" separates the two
 | | per request | solved | against dense | easy (31) | medium (39) | hard (61) | cut off |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | dense | 48 MiB | 64.9% | | 31 / 31 | 29 / 30 | 24 / 25 | 19 / 17 |
-| rank 15 everywhere, `rebasis`, float32 | 12 MiB | 61.8% | -3.1 ± 5.2 | 31 | 25 | 25 | 22 |
-| rank 16 everywhere, `rebasis`, bf16 | 6 MiB | 65.6% | +0.8 ± 5.7 | 31 | 31 | 24 | 13 |
-| uneven, average 16, `rebasis`, bf16 | 6 MiB | 64.9% | +0.0 ± 4.8 | 31 / 31 | 31 / 30 | 24 / 23 | 14 / 17 |
-| uneven, average 12, `rebasis`, bf16 | 4.5 MiB | 64.9% | +0.0 ± 5.1 | 31 / 30 | 31 / 26 | 24 / 28 | 14 / 20 |
+| rank 15 everywhere, `weakest`, float32 | 12 MiB | 61.8% | -3.1 ± 5.2 | 31 | 25 | 25 | 22 |
+| rank 16 everywhere, `weakest`, bf16 | 6 MiB | 65.6% | +0.8 ± 5.7 | 31 | 31 | 24 | 13 |
+| uneven, average 16, `weakest`, bf16 | 6 MiB | 64.9% | +0.0 ± 4.8 | 31 / 31 | 31 / 30 | 24 / 23 | 14 / 17 |
+| uneven, average 12, `weakest`, bf16 | 4.5 MiB | 64.9% | +0.0 ± 5.1 | 31 / 30 | 31 / 26 | 24 / 28 | 14 / 20 |
 
 Later, on SGLang 1.0 with the CUDA kernels, cutting back every 8 tokens. Dense got two more runs (four in all: 84, 86, 82, 90 of 131):
 
@@ -1260,8 +1264,8 @@ Later, on SGLang 1.0 with the CUDA kernels, cutting back every 8 tokens. Dense g
 ### The CUDA kernels on Qwen3.5-27B
 
 The 27B has 48 linear-attention layers with 48 heads, three times as many states as the 4B and 9B (24 x 32).
-`adaptive-u16-rebasis-int8-w8` (uneven ranks 4, 8 or dense, average 16, written back every 8 tokens) with the kernels
-in CUDA runs there without a change to the kernels. **Its successor is `adaptive-u16-rebasis-int8-w8-r16`,** which may
+`adaptive-u16-int8-w8` (uneven ranks 4, 8 or dense, average 16, written back every 8 tokens) with the kernels
+in CUDA runs there without a change to the kernels. **Its successor is `adaptive-u16-int8-w8-r16`,** which may
 also give a state rank 16: without that it loses points on HMMT on the 4B and 9B, which GSM8K is too easy to show. The
 successor is as fast (second table). On HMMT 2026 it solves 109 of 132 problems, dense 112, with 11 against 7 unfinished answers: one run
 each, so -2.3 ± 7.1 points ([table](#the-default-setup-on-hmmt)).
@@ -1382,7 +1386,7 @@ difference of their log-probabilities:
 | server | reference in the same format | dense reference |
 |---|---:|---:|
 | dense | | 97.9%, 0.031 |
-| every state stored dense (`adaptive-u64-rebasis-bf16-w8`) | 97.9%, 0.033 | 97.8%, 0.031 |
+| every state stored dense (`adaptive-u64-bf16-w8`) | 97.9%, 0.033 | 97.8%, 0.031 |
 | bf16, average 16 | 97.6%, 0.040 | 98.0%, 0.039 |
 | int8, average 16 (reference in bf16) | 97.7%, 0.038 | 97.7%, 0.038 |
 | bf16, every state at rank 4 | **97.4%, 0.041** | 96.0%, 0.072 |
@@ -1397,19 +1401,19 @@ error, so more texts could give better ranks.
 
     export MODEL=/path/to/Qwen4-35B-A3B MEM_FRACTION=0.85 LOWRANK_QWEN_CUDA=decode,fold SGLANG_ARGS="--qsa-indexer-dtype fp8_e4m3"
     sbatch --time=00:10:00 slurm/python.sbatch scripts/calibrate_ranks.py --model $MODEL --part 0/1  # then --merge
-    GSM8K=1000 sbatch --time=00:15:00 slurm/throughput.sbatch adaptive-u16-rebasis-int8-w8-r16
+    GSM8K=1000 sbatch --time=00:15:00 slurm/throughput.sbatch adaptive-u16-int8-w8-r16
 
 `$MODEL` is a folder with the weights and `tokenizer-compat/`; nothing in it is run as code. Images are switched off, and guessing
 ahead (MTP) is not supported.
 
 ### Limits
 
-- `rotate` and `greedy` are not safe for very long answers (section above). `rebasis` is much better. That uneven
+- `rotate` and `greedy` are not safe for very long answers (section above). `weakest` is much better. That uneven
   ranks lose nothing on HMMT holds to about 2 points at average 16 and 4 points at average 12 when states are cut
   at every token: 63 problems and 3 runs per model cannot show less. For the default, cut every 8 tokens, it holds to about 3
   points on the 9B and 4 on the 4B, where about 4 points more answers also stay unfinished.
 - Kimi Linear was tested only on short math.
-- Uneven ranks are calibrated per model, on the 4B, 9B, 27B and Qwen4-35B-A3B so far, and only built for `rebasis`.
+- Uneven ranks are calibrated per model, on the 4B, 9B, 27B and Qwen4-35B-A3B so far, and only built for `weakest`.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
   the price of the extra prompt work.
@@ -1587,7 +1591,7 @@ Things that differ from the paper and may explain part of the gap:
   - bfloat16: random rounding is right on average and slow forgetting survives it; the basis stays
     orthonormal when keys hardly leave it; a step does not amplify errors of the basis (this one
     fails with either fixed limit we used before).
-  - `rebasis`: loses at most 5% more than exact truncation; extremely small and large states stay finite;
+  - `weakest`: loses at most 5% more than exact truncation; extremely small and large states stay finite;
     its fused kernel matches the PyTorch rule on random tokens and on repeating tokens (the second
     one fails with the kernel that broke on real states). In bfloat16, repairing the columns in turn
     restores the basis and keeps the state.
@@ -1606,17 +1610,17 @@ Things that differ from the paper and may explain part of the gap:
   | per-request rank 16, `rotate`, with the basis repair | 98.7%, 0.014 | 98.2%, 0.024 |
   | per-request rank 16, `rotate`, bf16 | 98.8%, 0.015 | 98.2%, 0.025 |
   | per-request rank 8, `rotate`, bf16 | 98.8%, 0.016 | 97.1%, 0.043 |
-  | Qwen3.5-9B, per-request rank 16, `rebasis` (earlier kernel) | 99.9%, 0.005 | 99.3%, 0.016 |
-  | Qwen3.5-9B, per-request rank 8, `rebasis` | 99.7%, 0.006 | 97.7%, 0.033 |
-  | Qwen3.5-9B, per-request rank 16, `rebasis`, bf16 | 100.0%, 0.005 | 99.4%, 0.016 |
-  | Qwen3.5-9B, per-request rank 8, `rebasis`, bf16 | 99.5%, 0.006 | 97.6%, 0.034 |
-  | uneven, average 16, `rebasis` (4B) | 99.2%, 0.006 | 98.6%, 0.016 |
-  | uneven, average 16, `rebasis`, bf16 (4B) | 99.5%, 0.006 | 98.2%, 0.018 |
-  | uneven, average 12, `rebasis`, bf16 (4B) | 99.5%, 0.007 | 97.9%, 0.022 |
-  | uneven, average 8, `rebasis`, bf16 (4B) | 99.5%, 0.006 | 96.8%, 0.039 |
-  | Qwen3.5-9B, uneven, average 16, `rebasis`, bf16 | 99.8%, 0.006 | 98.8%, 0.015 |
-  | Qwen3.5-9B, uneven, average 12, `rebasis`, bf16 | 99.6%, 0.005 | 98.4%, 0.019 |
-  | Qwen3.5-9B, uneven, average 8, `rebasis`, bf16 | 99.6%, 0.006 | 97.1%, 0.034 |
+  | Qwen3.5-9B, per-request rank 16, `weakest` (earlier kernel) | 99.9%, 0.005 | 99.3%, 0.016 |
+  | Qwen3.5-9B, per-request rank 8, `weakest` | 99.7%, 0.006 | 97.7%, 0.033 |
+  | Qwen3.5-9B, per-request rank 16, `weakest`, bf16 | 100.0%, 0.005 | 99.4%, 0.016 |
+  | Qwen3.5-9B, per-request rank 8, `weakest`, bf16 | 99.5%, 0.006 | 97.6%, 0.034 |
+  | uneven, average 16, `weakest` (4B) | 99.2%, 0.006 | 98.6%, 0.016 |
+  | uneven, average 16, `weakest`, bf16 (4B) | 99.5%, 0.006 | 98.2%, 0.018 |
+  | uneven, average 12, `weakest`, bf16 (4B) | 99.5%, 0.007 | 97.9%, 0.022 |
+  | uneven, average 8, `weakest`, bf16 (4B) | 99.5%, 0.006 | 96.8%, 0.039 |
+  | Qwen3.5-9B, uneven, average 16, `weakest`, bf16 | 99.8%, 0.006 | 98.8%, 0.015 |
+  | Qwen3.5-9B, uneven, average 12, `weakest`, bf16 | 99.6%, 0.005 | 98.4%, 0.019 |
+  | Qwen3.5-9B, uneven, average 8, `weakest`, bf16 | 99.6%, 0.006 | 97.1%, 0.034 |
 
   The last column also shows how close each server stays to the dense model.
 - Long chats: the client checks on every turn that the server saw exactly the expected tokens

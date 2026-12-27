@@ -16,7 +16,7 @@ import time
 
 import torch
 
-os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis-bf16")  # the plug-in insists on a configuration
+os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-bf16")  # the plug-in insists on a configuration
 
 from delay_speed import DIM, HEADS, KEY_HEADS, LAYERS, RANKS, Bench, recorded
 
@@ -71,14 +71,14 @@ def stores(method: str, batch: int, periods: list[int]):
         if method == "ours":
             yield (
                 f"ours, bf16, every {period}",
-                delayed_store(batch, uneven_ranks(12, uneven.ranks_for(period)), period, "rebasis"),
+                delayed_store(batch, uneven_ranks(12, uneven.ranks_for(period)), period, "weakest"),
             )
         elif method.startswith("average-") and period <= 8:
             average, more = int(method.split("-")[1]), method.endswith("-r16")
             ranks, name = uneven.ranks_for(period, more), f"average {average}{' with rank 16' * more}"
             yield (
                 f"{name}, bf16, every {period}",
-                delayed_store(batch, uneven_ranks(average, ranks), period, "rebasis"),
+                delayed_store(batch, uneven_ranks(average, ranks), period, "weakest"),
             )
             yield f"{name}, int8, every {period}", int8_store(batch, average, period, ranks)
         elif method == "fastrebase":

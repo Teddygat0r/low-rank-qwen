@@ -42,7 +42,7 @@ def fastrebase(M, W, loading=1e-4):
 
 @pytest.mark.parametrize("period", [4, 8, 16])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int8])
-@pytest.mark.parametrize("rule", ["rebasis", "fastrebase"])
+@pytest.mark.parametrize("rule", ["weakest", "fastrebase"])
 @pytest.mark.parametrize("HEADS", [32, 48])  # of Qwen3.5-4B and 9B, and of the 27B
 def test_delayed_states_against_exact_arithmetic(HEADS, rule, period, dtype):
     """Tokens from a small vocabulary, in heads that forget and write from almost nothing to almost everything.

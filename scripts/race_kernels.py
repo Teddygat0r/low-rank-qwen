@@ -978,11 +978,11 @@ class Stored(Kernel):
 
 
 def ours(x, layers, dtype, average, period=8):
-    os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis-bf16")
+    os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-bf16")
     import buffer_speed
 
     if dtype is bf16:
-        store = buffer_speed.delayed_store(x.batch, buffer_speed.uneven_ranks(average, (4, 8)), period, "rebasis")
+        store = buffer_speed.delayed_store(x.batch, buffer_speed.uneven_ranks(average, (4, 8)), period, "weakest")
     else:
         store = buffer_speed.int8_store(x.batch, average, period)
     return Stored(x, layers, store, period)
@@ -995,7 +995,7 @@ for average in (16, 12):
 
 @kernel("LeapQuant, int8", "leapquant")
 def leapquant(x, layers):
-    os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis-bf16")
+    os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-bf16")
     from lowrank_qwen.sglang_baselines.leapquant_store import LeapQuantStore
 
     pool = torch.zeros(LAYERS, x.batch + 1, HEADS, DIM, DIM, device="cuda")

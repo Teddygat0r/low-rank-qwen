@@ -2,8 +2,8 @@
 
     python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
     python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ranks.pt
-    python -m lowrank_qwen.serve --state adaptive-u16-rebasis-bf16 --model-path Qwen/Qwen3.5-4B
-    python -m lowrank_qwen.serve --state adaptive-r16-rebasis-bf16 --model-path Qwen/Qwen3.5-27B
+    python -m lowrank_qwen.serve --state adaptive-u16-bf16 --model-path Qwen/Qwen3.5-4B
+    python -m lowrank_qwen.serve --state adaptive-r16-bf16 --model-path Qwen/Qwen3.5-27B
 
 `--state` names the state format (`lowrank_qwen.adaptive.AdaptiveState`). `--ranks` is a file that
 `lowrank_qwen.calibrate` wrote; Qwen3.5-4B and 9B come with theirs. Everything else goes to
@@ -24,11 +24,11 @@ import torch
 from lowrank_qwen import uneven
 from lowrank_qwen.adaptive import AdaptiveState
 
-DEFAULT_STATE = "adaptive-u16-rebasis-int8-w8-r16"
-WITH_GUESSING = "adaptive-u16-rebasis-int8-w12-r16"
+DEFAULT_STATE = "adaptive-u16-int8-w8-r16"
+WITH_GUESSING = "adaptive-u16-int8-w12-r16"
 """The default if the server guesses tokens ahead (MTP) and checks 4 at a time. Every write-back costs accuracy: a buffer of
 12 rows is written back every third check, after about 9 accepted tokens, one of 8 rows every second, after about 6."""
-WITHOUT_CUDA = "adaptive-u16-rebasis-bf16"
+WITHOUT_CUDA = "adaptive-u16-bf16"
 """Average rank 16 too, but written back at every token, by Triton kernels, which are compiled for the GPU at hand."""
 
 PLUGIN = "lowrank_qwen.sglang_adaptive"
@@ -62,7 +62,7 @@ given, and -1 for no limit)."""
 
 def cuda_kernels(config: AdaptiveState, guessing: bool) -> str:
     """Which steps run on the kernels in `sglang_adaptive/cuda/`; the others, and all other formats, run on Triton's."""
-    if config.rule != "rebasis" or config.dtype == torch.float32:
+    if config.rule != "weakest" or config.dtype == torch.float32:
         return ""
     if config.period == 12:  # only the kernel that checks guesses can read 12 rows
         return "decode" if guessing else ""

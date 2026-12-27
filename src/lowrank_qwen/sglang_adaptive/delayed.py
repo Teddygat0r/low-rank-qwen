@@ -542,7 +542,7 @@ class DelayedStore(StateStore):
     `pool` is `[layers, slots, ...]` with room for `columns.mean() + period` rows per state. All requests
     share one schedule. The buffer of one that joins halfway starts with empty rows.
 
-    `rule` is how a fold chooses what to keep: `rebasis` drops the weakest directions, `fastrebase` turns the
+    `rule` is how a fold chooses what to keep: `weakest` drops the weakest directions, `fastrebase` turns the
     stored ones towards the new tokens by one step of FastRebase.
     """
 
@@ -554,13 +554,13 @@ class DelayedStore(StateStore):
         key_dim: int,
         columns,
         period: int,
-        rule="rebasis",
+        rule="weakest",
         int8=False,
     ):
         super().__init__(pool, key_heads)
-        assert rule in ("rebasis", "fastrebase"), rule
+        assert rule in ("weakest", "fastrebase"), rule
         self.rule, self.int8 = rule, int8
-        assert not int8 or (pool.dtype == torch.bfloat16 and rule == "rebasis" and period <= 12)
+        assert not int8 or (pool.dtype == torch.bfloat16 and rule == "weakest" and period <= 12)
         assert value_dim * key_dim == uneven.DENSE * (value_dim + key_dim) and value_dim == key_dim
         assert period in (4, 8, 12, 16), period
         self.value_dim, self.key_dim, self.columns, self.period = value_dim, key_dim, columns.cpu(), period

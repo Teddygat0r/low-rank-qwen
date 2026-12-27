@@ -8,7 +8,7 @@ from lowrank_qwen.sglang_adaptive.cuda import launch
 def test_default_state_needs_no_files_of_the_user(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     environment, command = server_command(None, "Qwen/Qwen3.5-4B", ["--port", "1234"])
-    assert environment["LOWRANK_QWEN_ADAPTIVE"] == DEFAULT_STATE == "adaptive-u16-rebasis-int8-w8-r16"
+    assert environment["LOWRANK_QWEN_ADAPTIVE"] == DEFAULT_STATE == "adaptive-u16-int8-w8-r16"
     assert environment["LOWRANK_QWEN_RANKS"].endswith("lowrank_qwen/ranks/Qwen3.5-4B.pt")
     assert environment["LOWRANK_QWEN_CUDA"] == "decode,fold"
     assert "--disable-radix-cache" in command and command[-2:] == ["--port", "1234"]
@@ -20,13 +20,13 @@ def test_only_formats_with_cuda_kernels_ask_for_them(monkeypatch):
     monkeypatch.setenv("LOWRANK_QWEN_CUDA", "decode,fold")  # left over in the user's shell
     for state, kernels in {
         WITHOUT_CUDA: "",
-        "adaptive-r16-rebasis-bf16": "",
-        "adaptive-u12-rebasis-w8": "",
-        "adaptive-u12-rebasis-bf16-w16": "",
+        "adaptive-r16-bf16": "",
+        "adaptive-u12-w8": "",
+        "adaptive-u12-bf16-w16": "",
         "adaptive-u12-fastrebase-bf16-w8": "",
         WITH_GUESSING: "",  # built only for checks of several tokens
-        "adaptive-u16-rebasis-bf16-w8-r16": "decode,fold",
-        "adaptive-u20-rebasis-int8-w8-r16": "decode,fold",
+        "adaptive-u16-bf16-w8-r16": "decode,fold",
+        "adaptive-u20-int8-w8-r16": "decode,fold",
     }.items():
         assert server_command(state, "Qwen/Qwen3.5-9B", [])[0]["LOWRANK_QWEN_CUDA"] == kernels, state
 
@@ -98,7 +98,7 @@ MTP = ["--speculative-algorithm", "NEXTN"]
 def test_the_default_state_with_guessing(extra, state, kernels):
     environment, _ = server_command(None, "Qwen/Qwen3.5-4B", extra)
     assert (environment["LOWRANK_QWEN_ADAPTIVE"], environment["LOWRANK_QWEN_CUDA"]) == (state, kernels)
-    for chosen in DEFAULT_STATE, "adaptive-u20-rebasis-int8-w8-r16", WITHOUT_CUDA:  # what the user asks for wins
+    for chosen in DEFAULT_STATE, "adaptive-u20-int8-w8-r16", WITHOUT_CUDA:  # what the user asks for wins
         assert server_command(chosen, "Qwen/Qwen3.5-4B", extra)[0]["LOWRANK_QWEN_ADAPTIVE"] == chosen
 
 
@@ -128,7 +128,7 @@ def test_unknown_formats_and_uncalibrated_models_are_refused(tmp_path, monkeypat
     with pytest.raises(FileNotFoundError, match="lowrank_qwen.calibrate"):
         server_command(DEFAULT_STATE, "Qwen/Qwen3.5-27B", [])
     with pytest.raises(ValueError, match="another plug-in"):
-        server_command("adaptive-r16-rebasis-bf16", "moonshotai/Kimi-Linear-48B-A3B-Instruct", [])
+        server_command("adaptive-r16-bf16", "moonshotai/Kimi-Linear-48B-A3B-Instruct", [])
 
 
 def test_ranks_of_the_user(tmp_path):
@@ -139,4 +139,4 @@ def test_ranks_of_the_user(tmp_path):
     environment, _ = server_command(DEFAULT_STATE, "my-org/my-model", [], ranks)
     assert environment["LOWRANK_QWEN_RANKS"] == str(ranks)
     with pytest.raises(ValueError, match="same rank"):
-        server_command("adaptive-r16-rebasis-bf16", "my-org/my-model", [], ranks)
+        server_command("adaptive-r16-bf16", "my-org/my-model", [], ranks)

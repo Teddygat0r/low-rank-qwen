@@ -1,6 +1,6 @@
 """Folds in plain CUDA (`sglang_adaptive.cuda.fold`) of unusual states, and what Triton's lose there. Needs a GPU.
 
-`LOWRANK_QWEN_CUDA=fold pytest tests/test_delayed.py -k rebasis` tests the same kernels on states like real ones.
+`LOWRANK_QWEN_CUDA=fold pytest tests/test_delayed.py -k weakest` tests the same kernels on states like real ones.
 """
 
 import itertools
@@ -41,7 +41,7 @@ def test_fold_of_unusual_states(case, HEADS, int8, period):
     sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
     shape = (INT8_ROW, 16 + period + 1) if int8 else (2 * DIM, 16 + period)
     pool = torch.full((LAYERS, SLOTS, HEADS, *shape), float("nan"), dtype=torch.bfloat16, device="cuda")
-    store = DelayedStore(pool, 16, DIM, DIM, torch.stack([sizes, sizes.flip(0)]), period, "rebasis", int8)
+    store = DelayedStore(pool, 16, DIM, DIM, torch.stack([sizes, sizes.flip(0)]), period, "weakest", int8)
     slots = torch.tensor([5, 0, 7, 2, 3], dtype=torch.int32, device="cuda")
     batch, everything = (LAYERS, len(slots), HEADS), slice(0, LAYERS)
 
@@ -138,7 +138,7 @@ def test_rows_gigabytes_apart(HEADS, LAYERS, many, int8, period, monkeypatch):
         monkeypatch.setattr(fold, "_seeds", itertools.count(1))
         pool = torch.zeros(LAYERS, slots_in_pool, HEADS, *shape, dtype=torch.bfloat16, device="cuda")
         columns = torch.stack([sizes, sizes.flip(0)] * (LAYERS // 2))
-        store = DelayedStore(pool, 16, DIM, DIM, columns, period, "rebasis", int8)
+        store = DelayedStore(pool, 16, DIM, DIM, columns, period, "weakest", int8)
         state = torch.randn(LAYERS, len(slots), HEADS, DIM, DIM, device="cuda")
         store.compress(everything, slots, state * 0.7 ** torch.arange(DIM, device="cuda"))
         tokens = torch.randn(LAYERS, HEADS, len(slots), period, 2 * DIM, device="cuda")
@@ -183,7 +183,7 @@ def test_nearly_dependent_keys(case, HEADS, int8, period):
 
     shape = (INT8_ROW, rank + period + 1) if int8 else (2 * DIM, rank + period)
     pool = torch.zeros(LAYERS, len(slots), HEADS, *shape, dtype=torch.bfloat16, device="cuda")
-    store = DelayedStore(pool, 16, DIM, DIM, torch.full((LAYERS, HEADS), rank), period, "rebasis", int8)
+    store = DelayedStore(pool, 16, DIM, DIM, torch.full((LAYERS, HEADS), rank), period, "weakest", int8)
     everything = slice(0, LAYERS)
     store.compress(everything, slots, (rows[..., :rank, :DIM].mT @ rows[..., :rank, DIM:]).transpose(1, 2))
     for first_rows, layer in zip(store.buffer_rows, rows[..., rank:, :], strict=True):

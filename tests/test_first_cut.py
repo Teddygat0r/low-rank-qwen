@@ -60,7 +60,7 @@ def test_a_store_keeps_the_same_states(monkeypatch, caplog, tokens):
     for solver in (solve, gives_up_on_the_gpu):
         monkeypatch.setattr(torch.linalg, "eigh", solver)
         pool = torch.zeros(2, 4, heads, delayed.INT8_ROW, 16 + period + 1, dtype=torch.bfloat16, device="cuda")
-        table = (pool, 16, 128, 128, torch.tensor([[4, 8, 16, 16] * (heads // 4)] * 2), period, "rebasis", True)
+        table = (pool, 16, 128, 128, torch.tensor([[4, 8, 16, 16] * (heads // 4)] * 2), period, "weakest", True)
         store = delayed.DelayedStore(*table) if tokens == 1 else GuessingStore(*table, tokens=tokens)
         store.first_cut = None  # the kernel in plain CUDA needs no solver
         store.compress(everything, slots, prompt.clone())

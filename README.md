@@ -42,7 +42,7 @@ uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
 
 This is a normal SGLang server, also for `Qwen/Qwen3.5-9B`. Options it does not know go to `sglang.launch_server`. It is
 ready after about 2 minutes; the first start also compiles our kernels, which takes a few seconds of that. The log then
-says `Kernels in plain CUDA: decode, fold` and `Gated DeltaNet state format active: adaptive-u16-rebasis-int8-w8-r16`.
+says `Kernels in plain CUDA: decode, fold` and `Gated DeltaNet state format active: adaptive-u16-int8-w8-r16`.
 
 - **For more than 512 chats at once, add `--cuda-graph-max-bs-decode` with your number.** SGLang records its decoding steps in
   advance, and with more chats than recorded ours falls to less than half of its speed. The launcher has it record up to 512
@@ -55,11 +55,11 @@ says `Kernels in plain CUDA: decode, fold` and `Gated DeltaNet state format acti
 
 | `--state` | what it does | state per chat (4B, 9B) | models | GPU |
 |---|---|---:|---|---|
-| `adaptive-u16-rebasis-int8-w8-r16` | **default**: rank 16 on average, 8-bit numbers, written back every 8 tokens | 5.0 MiB | 4B, 9B, [your own](#your-own-model) | H100, H200 |
-| `adaptive-u20-rebasis-int8-w8-r16` | the same with rank 20 on average: not measurably better on HMMT | 5.8 MiB | the same | H100, H200 |
-| `adaptive-u16-rebasis-int8-w12-r16` | the default if you turn on [MTP](#limits): written back about every 9 tokens | 5.8 MiB | the same | H100, H200 |
-| `adaptive-u16-rebasis-bf16` | rank 16 on average, 16-bit numbers, written back at every token: slower (28,116 tokens/s at 256 chats) | 6 MiB | the same | any, tested on H200 |
-| `adaptive-r16-rebasis-bf16` | rank 16 for every state, needs no measured ranks; 2.4 ± 3.5 points below uncompressed on HMMT | 6 MiB | any Qwen3.5 with Gated DeltaNet layers | any, tested on H200 |
+| `adaptive-u16-int8-w8-r16` | **default**: rank 16 on average, 8-bit numbers, written back every 8 tokens | 5.0 MiB | 4B, 9B, [your own](#your-own-model) | H100, H200 |
+| `adaptive-u20-int8-w8-r16` | the same with rank 20 on average: not measurably better on HMMT | 5.8 MiB | the same | H100, H200 |
+| `adaptive-u16-int8-w12-r16` | the default if you turn on [MTP](#limits): written back about every 9 tokens | 5.8 MiB | the same | H100, H200 |
+| `adaptive-u16-bf16` | rank 16 on average, 16-bit numbers, written back at every token: slower (28,116 tokens/s at 256 chats) | 6 MiB | the same | any, tested on H200 |
+| `adaptive-r16-bf16` | rank 16 for every state, needs no measured ranks; 2.4 ± 3.5 points below uncompressed on HMMT | 6 MiB | any Qwen3.5 with Gated DeltaNet layers | any, tested on H200 |
 
 *Rank 16 on average* means that every state gets the rank it needs: 4, 8 or 16, and the most demanding ones stay
 uncompressed. The ranks for the 4B and the 9B come with the package.
@@ -87,8 +87,9 @@ uv run python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ra
 
 - A 128 x 128 state is kept as `L R^T`, with `L` and `R` 128 x `r` and the columns of `R` orthonormal (at right angles and of
   length 1).
-- Reading the state is exact. New tokens wait in a small buffer. Every 8 tokens they are added to the state, and its
-  weakest directions are dropped until the rank is `r` again. The rule for that is the one of ReBasis, rebuilt from the paper.
+- Reading the state is exact. New tokens wait in a small buffer. Every 8 tokens they are added to the state, which is
+  then cut back to about its `r` strongest directions in one go, by elimination and a few rounds of subspace iteration. The formats
+  written back at every token drop the one weakest direction instead, as [ReBasis](#related-work) does.
 - A prompt runs on uncompressed states, which are compressed at its end, or after every 8,192 tokens if it is longer.
 
 [docs/writeup.md](docs/writeup.md) explains the idea step by step, with figures.
@@ -149,9 +150,10 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
 ## Related work
 
 **The core idea is not new.** [ReBasis](https://arxiv.org/abs/2612.27979) (December 2026) published it before us: it also
-keeps a low-rank state per request and updates it at every token, and we use its rule for what to drop. Its authors have
-released no code that we know of. New here are, as far as we know, choosing uneven ranks by their effect on the model's
-output, and the repair that makes its rule work in 16-bit numbers. Also compared: [SPARE](https://arxiv.org/abs/2611.07552) (one fixed basis),
+keeps a low-rank state per request and updates it at every token. Its authors have released no code that we know of. We found
+it after building our first version, and rebuilt its rule for which direction to drop at every token. The default format does
+not use that rule: it cuts 8 tokens at once, in its own way. New here are, as far as we know, choosing uneven ranks by their effect on
+the model's output, and the repair that makes the rule of ReBasis work in 16-bit numbers. Also compared: [SPARE](https://arxiv.org/abs/2611.07552) (one fixed basis),
 [SinkState](https://arxiv.org/abs/2611.14246), [FastRebase](https://arxiv.org/abs/2612.28739) (both rebuilt from their
 papers; they collect tokens in a buffer too) and [LeapQuant](https://arxiv.org/abs/2609.38166) (its authors' kernels).
 

@@ -1,4 +1,4 @@
-// The cut of full states after a prompt in plain CUDA: `DelayedStore.compress` (rule `rebasis`), for bfloat16 and int8.
+// The cut of full states after a prompt in plain CUDA: `DelayedStore.compress` (rule `weakest`), for bfloat16 and int8.
 // The layout of the pool is described in `delayed.py`.
 //
 // `cut_state` takes the steps of `adaptive.factor`, one state per block of four warps: start from random mixtures of

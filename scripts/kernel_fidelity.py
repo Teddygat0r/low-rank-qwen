@@ -1,7 +1,7 @@
 """How far does the model drift from full-size states with the kernels that the server runs? (needs one GPU)
 
     sbatch --time=00:05:00 slurm/python.sbatch scripts/kernel_fidelity.py \\
-        adaptive-u12-rebasis-int8-w8 adaptive-u12-rebasis-int8-w8-r16@decode,fold
+        adaptive-u12-int8-w8 adaptive-u12-int8-w8-r16@decode,fold
 
 `scripts/fidelity.py` asks the same of the PyTorch reference, which has no int8 and takes minutes per
 configuration. Here the PyTorch model reads whole texts, and its recurrent states go through the server's
@@ -24,7 +24,7 @@ import time
 
 import torch
 
-os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis-bf16")  # the plug-in insists on a configuration
+os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-bf16")  # the plug-in insists on a configuration
 
 from lowrank_qwen import uneven
 from lowrank_qwen.adaptive import AdaptiveState
@@ -61,7 +61,7 @@ def transcripts(tokenizer, path: str, count: int, length: int) -> torch.Tensor:
 def parse(name: str) -> tuple[AdaptiveState, bool]:
     """The configuration, and whether all its states have full size."""
     if match := re.fullmatch(r"full-(bf16|int8)-w(\d+)", name):
-        return AdaptiveState.parse(f"adaptive-u64-rebasis-{match[1]}-w{match[2]}"), True
+        return AdaptiveState.parse(f"adaptive-u64-{match[1]}-w{match[2]}"), True
     return AdaptiveState.parse(name), False
 
 

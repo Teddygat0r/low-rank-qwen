@@ -7,7 +7,7 @@ records. `--traces` holds every GPU kernel of 32 decode steps with 256 chats, re
 
     LOWRANK_QWEN_CUDA=decode,fold sbatch --time=00:08:00 slurm/server_profile.sbatch dense --keep-trace
 
-and the same for `adaptive-u16-rebasis-int8-w8-r16`. The other numbers are copied from docs/results.md.
+and the same for `adaptive-u16-int8-w8-r16`. The other numbers are copied from docs/results.md.
 """
 
 import argparse
@@ -194,7 +194,7 @@ def step_time():
     return figure
 
 
-BEFORE, AFTER = "dense-256x128", "adaptive-u16-rebasis-int8-w8-r16-256x128"
+BEFORE, AFTER = "dense-256x128", "adaptive-u16-int8-w8-r16-256x128"
 FIRST_KERNEL = "_fused_decode_metadata_kernel"  # of every step
 
 # Kernels that start a new part of the step, with the name of that part and of the piece of it they belong to. The

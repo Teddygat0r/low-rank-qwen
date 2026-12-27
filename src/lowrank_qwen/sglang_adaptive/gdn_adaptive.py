@@ -19,7 +19,7 @@ does the wiring):
   processed by the stock kernel on dense states that exist only during that forward pass; the
   results are compressed once, many layers in one call.
 
-Uneven ranks (`adaptive-u16-rebasis[-bf16]`, see `lowrank_qwen.uneven`) use the same pool, but its
+Uneven ranks (`adaptive-u16[-bf16]`, see `lowrank_qwen.uneven`) use the same pool, but its
 heads and columns lose their meaning: a slot is one stretch of memory per layer, and
 `UnevenStore` knows where in it each state lies. They need the costs that
 `lowrank_qwen.calibrate` measures, in the file named by `LOWRANK_QWEN_RANKS` (`uneven.cost_file`).
@@ -137,7 +137,7 @@ class AdaptiveStore(sglang_states.StateStore):
 class UnevenStore(sglang_states.StateStore):
     """States with a rank of their own, or dense (`lowrank_qwen.uneven`); all in the pool `[layers, slots, ...]`.
 
-    `columns` `[layers, heads]` says how much each state gets. `rebasis` is the only rule.
+    `columns` `[layers, heads]` says how much each state gets. `weakest` is the only rule.
     """
 
     def __init__(self, pool: torch.Tensor, key_heads: int, value_dim: int, key_dim: int, columns: torch.Tensor):
@@ -163,7 +163,7 @@ class UnevenStore(sglang_states.StateStore):
             ]
             for layer in range(layers)
         ]
-        repairs = AdaptiveState(1, "rebasis", pool.dtype).repairs_in_turn
+        repairs = AdaptiveState(1, "weakest", pool.dtype).repairs_in_turn
         self.turn = torch.zeros(1, dtype=torch.int32, device=pool.device) if repairs else None
 
     def before_decode(self):

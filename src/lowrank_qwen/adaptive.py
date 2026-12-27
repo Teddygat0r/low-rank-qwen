@@ -16,8 +16,10 @@ the ways to do that:
 * `rotate`: `greedy` after one round of pairwise rotations (`_rotate_pairs`). Over a few
   tokens the rounds add up to an SVD of the state, so the weakest column approaches the
   weakest direction, still without calling a solver.
-* `rebasis`: the rule of ReBasis (arXiv 2612.27979). Like `svd`, but the weakest direction is
-  found approximately, by a few steps of inverse iteration.
+* `weakest`: like `svd`, but the weakest direction is found approximately, by a few steps of inverse
+  iteration. This is the rule of ReBasis (arXiv 2612.27979). It is the default, which names leave out:
+  `adaptive-r16-bf16`. States that are cut back every few tokens need another way to drop several
+  directions at once; the one of our CUDA kernels is described in `sglang_adaptive/cuda/cut.h`.
 
 Invariant: the columns of `right` are orthonormal, or zero where a slot is empty (then the
 matching `left` column is zero too). That makes the energy of the state the sum of the
@@ -25,7 +27,7 @@ squared entries of `left`, which is what all rules rank directions by.
 
 Between tokens the factors may be stored in bfloat16, half the size of float32 (`round_factors`).
 Rounding then bends the basis a little at every token, so something has to repair it: `rotate` does
-so for the pairs it rotates, and `rebasis` gets one column repaired per token (`_repair_column`).
+so for the pairs it rotates, and `weakest` gets one column repaired per token (`_repair_column`).
 
 Pure PyTorch on tensors with any leading dimensions; used by the PyTorch reference
 (`hf_reference`) and by the SGLang plug-in (`sglang_adaptive`).
@@ -38,6 +40,8 @@ import functools
 import re
 
 import torch
+
+DEFAULT_RULE = "weakest"
 
 
 def negligible(dtype: torch.dtype) -> float:
@@ -53,13 +57,13 @@ def negligible(dtype: torch.dtype) -> float:
 class AdaptiveState:
     """A per-request low-rank state configuration, named like `adaptive-r16-greedy`.
 
-    `adaptive-r16-greedy-bf16` stores the factors in bfloat16. `adaptive-u16-rebasis` has uneven
+    `adaptive-r16-greedy-bf16` stores the factors in bfloat16. `adaptive-u16` has uneven
     ranks that take the memory of rank 16 everywhere (`uneven.py`); `rank` is then their average.
-    `adaptive-u12-rebasis-bf16-w8` cuts the states back every 8 tokens only and keeps the tokens in
+    `adaptive-u12-bf16-w8` cuts the states back every 8 tokens only and keeps the tokens in
     between in a buffer. `adaptive-u12-fastrebase-bf16-w8` does so with the update of FastRebase.
-    `adaptive-u16-rebasis-int8-w8` keeps states and buffer in int8, with a scale per 32 numbers, except for
+    `adaptive-u16-int8-w8` keeps states and buffer in int8, with a scale per 32 numbers, except for
     the strongest direction of each state (`sglang_adaptive/delayed.py`).
-    `adaptive-u12-rebasis-int8-w8-r16` may also give a state rank 16, which without `-r16` only other periods do.
+    `adaptive-u12-int8-w8-r16` may also give a state rank 16, which without `-r16` only other periods do.
     `-w12` is meant for guessing (`sglang_adaptive/guessing.py`): three checks of 4 tokens, about 9 of them right.
     """
 
@@ -77,31 +81,32 @@ class AdaptiveState:
             raise ValueError("FastRebase's rule only exists for states that are cut back every few tokens")
         if self.rule == "svd" and self.dtype != torch.float32:
             raise ValueError("nothing repairs the basis of the svd rule, which bfloat16 rounding would wear out")
-        if self.uneven and self.rule not in ("rebasis", "fastrebase"):
-            raise ValueError("uneven ranks are only built for the rebasis and fastrebase rules")
-        if self.period not in (1, 4, 8, 12, 16) or (self.period > 1 and self.rule not in ("rebasis", "fastrebase")):
-            raise ValueError("states can be cut back every 4, 8, 12 or 16 tokens, by the rebasis or fastrebase rule")
-        if self.dtype == torch.int8 and not (self.uneven and self.rule == "rebasis" and self.period in (4, 8, 12)):
-            raise ValueError("int8 is only built for uneven ranks and the rebasis rule, cut back every 4 to 12 tokens")
+        if self.uneven and self.rule not in ("weakest", "fastrebase"):
+            raise ValueError("uneven ranks are only built for the weakest and fastrebase rules")
+        if self.period not in (1, 4, 8, 12, 16) or (self.period > 1 and self.rule not in ("weakest", "fastrebase")):
+            raise ValueError("states can be cut back every 4, 8, 12 or 16 tokens, by the weakest or fastrebase rule")
+        if self.dtype == torch.int8 and not (self.uneven and self.rule == "weakest" and self.period in (4, 8, 12)):
+            raise ValueError("int8 is only built for uneven ranks and the weakest rule, cut back every 4 to 12 tokens")
         if self.rank_16 and not (self.uneven and self.period in (4, 8, 12)):
             raise ValueError("-r16 is for uneven ranks cut back every 4 to 12 tokens; the others have rank 16 anyway")
 
     @classmethod
     def parse(cls, name: str) -> AdaptiveState | None:
         """The configuration called `name`, or None if `name` is not an adaptive configuration."""
-        match = re.fullmatch(r"adaptive-([ru])(\d+)-(\w+)(?:-(bf16|int8))?(?:-w(\d+))?(-r16)?", name)
+        match = re.fullmatch(r"adaptive-([ru])(\d+)(?:-([a-z]+))?(?:-(bf16|int8))?(?:-w(\d+))?(-r16)?", name)
         if not match:
             return None
         dtype = {"bf16": torch.bfloat16, "int8": torch.int8, None: torch.float32}[match[4]]
         period, rank_16 = int(match[5] or 1), match[6] is not None
-        return cls(int(match[2]), match[3], dtype, uneven=match[1] == "u", period=period, rank_16=rank_16)
+        return cls(
+            int(match[2]), match[3] or DEFAULT_RULE, dtype, uneven=match[1] == "u", period=period, rank_16=rank_16
+        )
 
     @property
     def name(self) -> str:
         kind = "u" if self.uneven else "r"
-        name = f"adaptive-{kind}{self.rank}-{self.rule}" + {torch.bfloat16: "-bf16", torch.int8: "-int8"}.get(
-            self.dtype, ""
-        )
+        name = f"adaptive-{kind}{self.rank}" + ("" if self.rule == DEFAULT_RULE else f"-{self.rule}")
+        name += {torch.bfloat16: "-bf16", torch.int8: "-int8"}.get(self.dtype, "")
         return name + (f"-w{self.period}" if self.period > 1 else "") + ("-r16" if self.rank_16 else "")
 
     @property
@@ -120,10 +125,10 @@ class AdaptiveState:
     def repairs_in_turn(self) -> bool:
         """Whether `step` has to repair one column per token.
 
-        In float32 the reflections of `rebasis` keep the basis to 1e-5 by themselves over 8192 tokens.
+        In float32 the reflections of `weakest` keep the basis to 1e-5 by themselves over 8192 tokens.
         In bfloat16, without repair, 2% of the states ended in NaN on the same texts.
         """
-        return self.rule == "rebasis" and self.dtype != torch.float32 and self.period == 1
+        return self.rule == "weakest" and self.dtype != torch.float32 and self.period == 1
 
     def state_bytes(self, layers: int, heads: int, value_dim: int, key_dim: int) -> int:
         """Bytes of recurrent state per request: both factors of every head."""
@@ -384,7 +389,7 @@ RULES = {
     "svd": _drop_weakest_direction,
     "greedy": _replace_weakest_column,
     "rotate": _rotate_then_replace,
-    "rebasis": _reflect_weakest_out,
+    "weakest": _reflect_weakest_out,
 }
 
 

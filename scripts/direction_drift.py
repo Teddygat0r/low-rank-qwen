@@ -322,9 +322,7 @@ def main() -> None:
     parser.add_argument("--length", type=int, default=100_000)
     parser.add_argument("--every", type=int, default=512)
     parser.add_argument("--window", type=int, default=4096)
-    parser.add_argument(
-        "--formats", nargs="+", default=[f"adaptive-r{r}-rebasis{b}" for r in (16, 8) for b in ("", "-bf16")]
-    )
+    parser.add_argument("--formats", nargs="+", default=[f"adaptive-r{r}{b}" for r in (16, 8) for b in ("", "-bf16")])
     args = parser.parse_args()
     from lowrank_qwen.hf_reference import load_model
 

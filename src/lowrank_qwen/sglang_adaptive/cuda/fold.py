@@ -22,7 +22,7 @@ def fold(store, slots: torch.Tensor) -> None:
         size, *table = group
         dense = size == uneven.DENSE
         built = (dense or size in (4, 8, 16)) and store.period in (4, 8) and store.pool.dtype == torch.bfloat16
-        if not built or store.rule != "rebasis" or (kda and store.weighted):
+        if not built or store.rule != "weakest" or (kda and store.weighted):
             store.fold_group(group, slots)
             continue
         assert store.key_dim == store.value_dim == 128 and all(x.dtype == torch.int64 for x in table)

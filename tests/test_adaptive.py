@@ -92,16 +92,16 @@ def test_svd_rule_is_the_best_low_rank_fit_after_every_token():
     assert torch.allclose(adaptive.expand(left, right).float(), expected_state, atol=1e-4)
 
 
-def test_rebasis_rule_is_nearly_the_best_low_rank_fit():
+def test_weakest_rule_is_nearly_the_best_low_rank_fit():
     """Its paper reports 1.04 times the readout error of exact truncation, on random keys (at rank 15)."""
     inputs = random_inputs(tokens=120)
     exact, _ = run_dense(inputs)
-    errors = {rule: (run_factored(inputs, rank=5, rule=rule)[0].float() - exact).norm() for rule in ("svd", "rebasis")}
-    assert errors["rebasis"] < 1.05 * errors["svd"]
+    errors = {rule: (run_factored(inputs, rank=5, rule=rule)[0].float() - exact).norm() for rule in ("svd", "weakest")}
+    assert errors["weakest"] < 1.05 * errors["svd"]
 
 
-def test_rebasis_rule_keeps_its_basis_orthonormal():
-    _, _, right = run_factored(random_inputs(tokens=60), rank=6, rule="rebasis")
+def test_weakest_rule_keeps_its_basis_orthonormal():
+    _, _, right = run_factored(random_inputs(tokens=60), rank=6, rule="weakest")
     assert_orthonormal_or_empty(right, tolerance=1e-9)
 
 
@@ -196,7 +196,7 @@ def turn_of(rule: str, dtype: torch.dtype, t: int) -> int | None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("rule", ["greedy", "rotate", "rebasis"])
+@pytest.mark.parametrize("rule", ["greedy", "rotate", "weakest"])
 def test_basis_stays_orthonormal_when_keys_hardly_leave_it(rule, dtype):
     """Real keys mostly repeat known directions; what they add is small and full of rounding errors."""
     torch.manual_seed(0)
@@ -218,7 +218,7 @@ def test_basis_stays_orthonormal_when_keys_hardly_leave_it(rule, dtype):
     assert lost < 2 * best
 
 
-@pytest.mark.parametrize("rule", ["greedy", "rotate", "rebasis"])
+@pytest.mark.parametrize("rule", ["greedy", "rotate", "weakest"])
 def test_bf16_rounding_noise_is_not_taken_for_new_directions(rule):
     """Heads with keys from a few directions leave columns empty, which even the weakest noise could fill."""
     torch.manual_seed(0)
@@ -327,15 +327,15 @@ def test_configuration_names():
     # Qwen3.5-4B: both factors of 24 x 32 heads are a quarter of the dense 48 MiB at rank 16.
     assert config.state_bytes(layers=24, heads=32, value_dim=128, key_dim=128) == 12 * 2**20
     # Rank 15 of the ReBasis paper stores its work column too.
-    paper = AdaptiveState.parse("adaptive-r15-rebasis")
+    paper = AdaptiveState.parse("adaptive-r15")
     assert paper.columns == 16 and paper.state_bytes(layers=24, heads=32, value_dim=128, key_dim=128) == 12 * 2**20
     with pytest.raises(ValueError):
         AdaptiveState.parse("adaptive-r16-magic")
     with pytest.raises(ValueError):
         AdaptiveState.parse("adaptive-r16-svd-bf16")
 
-    assert AdaptiveState.parse("adaptive-r16-rebasis-bf16").repairs_in_turn
-    assert not AdaptiveState.parse("adaptive-r16-rebasis").repairs_in_turn
+    assert AdaptiveState.parse("adaptive-r16-bf16").repairs_in_turn
+    assert not AdaptiveState.parse("adaptive-r16").repairs_in_turn
 
     half = AdaptiveState.parse("adaptive-r16-greedy-bf16")
     assert half == AdaptiveState(16, "greedy", torch.bfloat16) and half.name == "adaptive-r16-greedy-bf16"
@@ -425,7 +425,7 @@ def test_uneven_ranks(tiny_model, tokens, dense_logits, restore_dense, tmp_path,
     columns = torch.tensor([16, uneven.DENSE]).repeat(layers, heads // 2)
     monkeypatch.setattr(uneven, "cost_file", lambda model: None)  # nobody measured the tiny model
     monkeypatch.setattr(uneven, "load_columns", lambda path, average, layers, heads, period, rank_16: columns)
-    config = AdaptiveState.parse("adaptive-u40-rebasis")
+    config = AdaptiveState.parse("adaptive-u40")
     with torch.no_grad():
         set_adaptive_state(tiny_model, config)
         assert torch.allclose(tiny_model(tokens).logits, dense_logits, atol=5e-4)
@@ -451,13 +451,13 @@ def test_uneven_ranks(tiny_model, tokens, dense_logits, restore_dense, tmp_path,
 
 
 def test_states_cut_back_every_few_tokens(tiny_model, tokens, dense_logits, restore_dense):
-    config = AdaptiveState.parse("adaptive-r8-rebasis-w8")
-    assert config.name == "adaptive-r8-rebasis-w8" and config.columns == 16
-    assert AdaptiveState.parse("adaptive-u12-rebasis-bf16-w4") == AdaptiveState(12, "rebasis", torch.bfloat16, True, 4)
+    config = AdaptiveState.parse("adaptive-r8-w8")
+    assert config.name == "adaptive-r8-w8" and config.columns == 16
+    assert AdaptiveState.parse("adaptive-u12-bf16-w4") == AdaptiveState(12, "weakest", torch.bfloat16, True, 4)
     with torch.no_grad():
         set_adaptive_state(tiny_model, config)
         delayed = (tiny_model(tokens).logits - dense_logits).abs()
-        set_adaptive_state(tiny_model, AdaptiveState(rank=8, rule="rebasis"))
+        set_adaptive_state(tiny_model, AdaptiveState(rank=8, rule="weakest"))
         every_token = (tiny_model(tokens).logits - dense_logits).abs()
     # Exact up to the first cut, and no worse than a cut at every token after it.
     assert delayed[:, :8].max() < 5e-4

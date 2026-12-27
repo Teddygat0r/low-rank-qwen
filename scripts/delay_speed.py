@@ -15,7 +15,7 @@ import time
 
 import torch
 
-os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis-bf16")  # the plug-in insists on a configuration
+os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-bf16")  # the plug-in insists on a configuration
 
 from lowrank_qwen import uneven
 from lowrank_qwen.sglang_adaptive import delayed

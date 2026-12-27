@@ -1,4 +1,4 @@
-// The periodic write-back of `DelayedStore` in plain CUDA: `delayed._fold_kernel` (rule `rebasis`) and
+// The periodic write-back of `DelayedStore` in plain CUDA: `delayed._fold_kernel` (rule `weakest`) and
 // `delayed._fold_dense_kernel`, for bfloat16 and int8. The layout of the pool is described there.
 //
 // One warp folds one low-rank state. It reads the rows twice, once for their overlaps and once to form the new

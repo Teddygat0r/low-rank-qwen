@@ -13,7 +13,7 @@ _seeds = itertools.count(1)  # so that every cut rounds with other random number
 
 def can_cut(store) -> bool:
     sizes = set(store.columns.unique().tolist())
-    built = sizes <= {4, 8, 16, uneven.DENSE} and store.pool.dtype == torch.bfloat16 and store.rule == "rebasis"
+    built = sizes <= {4, 8, 16, uneven.DENSE} and store.pool.dtype == torch.bfloat16 and store.rule == "weakest"
     return built and store.key_dim == store.value_dim == 128
 
 

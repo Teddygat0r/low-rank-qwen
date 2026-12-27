@@ -42,9 +42,9 @@ def plugin():
     ("rule", "dtype", "rank", "flashinfer"),
     [
         *((rule, torch.float32, RANK, False) for rule in sorted(adaptive.RULES)),
-        ("rebasis", torch.bfloat16, RANK, False),
-        ("rebasis", torch.bfloat16, RANK, True),
-        ("rebasis", torch.float32, RANK - 1, False),
+        ("weakest", torch.bfloat16, RANK, False),
+        ("weakest", torch.bfloat16, RANK, True),
+        ("weakest", torch.float32, RANK - 1, False),
     ],
 )
 def test_prefill_and_decode_match_the_reference_on_factored_states(plugin, rule, dtype, rank, flashinfer):
@@ -218,8 +218,8 @@ def test_layers_compressed_in_groups_match_layers_compressed_alone(plugin, group
 @pytest.mark.parametrize(
     ("rule", "rank", "dtype"),
     [
-        *itertools.product(["greedy", "rotate", "rebasis"], [8, 16, 32], [torch.float32, torch.bfloat16]),
-        *itertools.product(["rebasis"], [7, 15], [torch.float32]),  # of the ReBasis paper: one column stays empty
+        *itertools.product(["greedy", "rotate", "weakest"], [8, 16, 32], [torch.float32, torch.bfloat16]),
+        *itertools.product(["weakest"], [7, 15], [torch.float32]),  # of the ReBasis paper: one column stays empty
     ],
 )
 def test_fused_step_kernel_matches_the_reference_step(plugin, rule, rank, dtype):
@@ -247,7 +247,7 @@ def test_fused_step_kernel_matches_the_reference_step(plugin, rule, rank, dtype)
     # rule mixes the dropped one from them, and with it the columns that stay. Replayed on the CPU,
     # the states of the reference and of this kernel's arithmetic differ by up to 6e-4, but by
     # 1.2e-3 and more with a Gram matrix in TF32, an error this test has to find.
-    near_ties = rule == "rebasis" and (rank > 8 or dtype == torch.bfloat16)
+    near_ties = rule == "weakest" and (rank > 8 or dtype == torch.bfloat16)
     repairs = adaptive.AdaptiveState(rank, rule, dtype).repairs_in_turn
     for t in range(60):  # more tokens than the rank, so columns get replaced
         q, k = random(len(slots), KEY_HEADS, KEY_DIM), random(len(slots), KEY_HEADS, KEY_DIM)
@@ -294,7 +294,7 @@ def test_fused_step_kernel_matches_the_reference_step(plugin, rule, rank, dtype)
     ("rank", "dtype"),
     [*itertools.product([8, 16, 32], [torch.float32, torch.bfloat16]), (7, torch.float32), (15, torch.float32)],
 )
-def test_rebasis_kernel_on_repeating_tokens(plugin, rank, dtype):
+def test_weakest_kernel_on_repeating_tokens(plugin, rank, dtype):
     """Tokens from a small vocabulary, in heads that forget and write from almost nothing to almost everything.
 
     Writes are then nearly mixes of what is stored, and many columns are weak or empty, as in
@@ -314,7 +314,7 @@ def test_rebasis_kernel_on_repeating_tokens(plugin, rank, dtype):
     word_keys = random(words, KEY_HEADS, KEY_DIM)
     word_values = random(words, HEADS, VALUE_DIM) * 10 ** random(words, HEADS, 1)
     A_log, dt_bias = torch.linspace(-8, 5, HEADS, device="cuda"), torch.zeros(HEADS, device="cuda")
-    columns = adaptive.AdaptiveState(rank, "rebasis", dtype).columns
+    columns = adaptive.AdaptiveState(rank, "weakest", dtype).columns
     pool = torch.zeros(requests, HEADS, VALUE_DIM + KEY_DIM, columns, device="cuda", dtype=dtype)
     slots = torch.arange(requests, device="cuda", dtype=torch.int32)
     output = torch.empty(requests, HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
@@ -342,11 +342,11 @@ def test_rebasis_kernel_on_repeating_tokens(plugin, rank, dtype):
 
         repairs = dtype == torch.bfloat16
         _, left, right = adaptive.step(
-            left, right, query, key, v.float(), decay, beta, "rebasis", turn=t if repairs else None
+            left, right, query, key, v.float(), decay, beta, "weakest", turn=t if repairs else None
         )
         turn = torch.tensor([t], device="cuda", dtype=torch.int32) if repairs else None
         kernels.step(
-            packed(q, k, v), a, b, A_log, dt_bias, pool, slots, output, KEY_HEADS, "rebasis", turn, rank < columns
+            packed(q, k, v), a, b, A_log, dt_bias, pool, slots, output, KEY_HEADS, "weakest", turn, rank < columns
         )
         assert pool[..., rank:].abs().sum() == 0
         extra = loss(*plugin.split(pool, VALUE_DIM)) - loss(left, right)
@@ -430,7 +430,7 @@ def test_uneven_store_matches_the_reference(plugin, dtype):
             factors = old_pool.view(-1)[numbers].float().view(len(head), len(slots), -1, size).transpose(0, 1)
             token = [x[:, head] for x in (query, key, v[live].float(), decay, beta)]
             turn = None if store.turn is None else store.turn.item()
-            _, left, right = adaptive.step(*plugin.split(factors, VALUE_DIM), *token, "rebasis", turn=turn)
+            _, left, right = adaptive.step(*plugin.split(factors, VALUE_DIM), *token, "weakest", turn=turn)
             reference[:, head] = adaptive.expand(left, right)
         extra = (new[layer] - exact).flatten(2).norm(dim=-1) - (reference - exact).flatten(2).norm(dim=-1)
         assert (extra / exact.flatten(2).norm(dim=-1)).max() < (1e-3 if dtype == torch.float32 else 0.02)

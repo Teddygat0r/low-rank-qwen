@@ -95,7 +95,7 @@ def make_stores(kind="fp32"):
     sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
     columns = torch.stack([sizes, sizes.flip(0)])
     int8, dtype = "int8" in kind, torch.float32 if kind == "fp32" else torch.bfloat16
-    table = (KEY_HEADS, DIM, DIM, columns, PERIOD, "rebasis", int8)
+    table = (KEY_HEADS, DIM, DIM, columns, PERIOD, "weakest", int8)
     shape = (INT8_ROW, 16 + PERIOD + 1) if int8 else (2 * DIM, 16 + PERIOD)
     pools = [torch.zeros(LAYERS, SLOTS, HEADS, *shape, dtype=dtype, device="cuda") for _ in range(4)]
     guessing = GuessingStore(pools[0], *table, tokens=TOKENS)

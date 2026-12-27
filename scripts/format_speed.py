@@ -49,7 +49,7 @@ def make_store(name: str, spectra: Spectra, batch: int, model: str) -> StateStor
     _, layers, heads, _ = spectra.singular_values.shape
     dtype = torch.bfloat16 if name.endswith(" bf16") else torch.float32
     if name.startswith("uneven"):
-        os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16-rebasis")  # its module insists on one
+        os.environ.setdefault("LOWRANK_QWEN_ADAPTIVE", "adaptive-u16")  # its module insists on one
         from lowrank_qwen.sglang_adaptive.gdn_adaptive import UnevenStore
 
         average = int(name.removesuffix(" bf16").rpartition(" ")[2])
@@ -64,7 +64,7 @@ def make_store(name: str, spectra: Spectra, batch: int, model: str) -> StateStor
         rank = int(name.removesuffix(" bf16").rpartition(" ")[2])
         states = torch.randn(1, batch, heads, DIM, DIM, device="cuda")
         slots = torch.cat(adaptive.factor(states, rank, orthonormal=adaptive_kernels.gram_schmidt), dim=-2)
-        rule = "rotate" if name.startswith("ours") else "rebasis"
+        rule = "rotate" if name.startswith("ours") else "weakest"
         return Ours(slots.to(dtype).repeat(layers, 1, 1, 1, 1), KEY_HEADS, rule)
 
     pool = torch.randn(layers, batch, heads, DIM, DIM, device="cuda", dtype=dtype) * 1e-2

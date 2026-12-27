@@ -85,7 +85,7 @@ speed)
     # ATTENTION=flashinfer: another kernel for the attention layers, up to 1.15x as fast with long prompts.
     if [ -n "${ATTENTION:-}" ]; then export SGLANG_ARGS="${SGLANG_ARGS:-} --decode-attention-backend $ATTENTION"; fi
     configs=("${@:2}")
-    [ $# -gt 1 ] || configs=(dense{,-bf16,-flashinfer-bf16,-replay-bf16} vllm-replay-bf16 leapquant adaptive-u16-rebasis-bf16-w8)
+    [ $# -gt 1 ] || configs=(dense{,-bf16,-flashinfer-bf16,-replay-bf16} vllm-replay-bf16 leapquant adaptive-u16-bf16-w8)
     for config in "${configs[@]}"; do
         LABEL="$config${ATTENTION:++attention-$ATTENTION}" \
             sbatch --parsable --time=00:16:00 slurm/throughput.sbatch "$config" \
@@ -174,15 +174,15 @@ compare)
 hmmt)
     # All 132 answers at once. Results are saved only at the end, so the limits are generous.
     for model in Qwen3.5-4B Qwen3.5-9B; do
-        for config in dense adaptive-r{16,8}-rebasis{,-bf16} adaptive-r{15,7}-rebasis adaptive-r{16,8}-rotate{,-bf16}; do
+        for config in dense adaptive-r{16,8}{,-bf16} adaptive-r{15,7} adaptive-r{16,8}-rotate{,-bf16}; do
             MODEL="Qwen/$model" MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
                 bench 01:45:00 "$config" hmmt:33 --out-dir "results/compare/$model"
         done
-        for config in dense adaptive-r{16,8}-rebasis-bf16 adaptive-r{15,8}-rebasis; do  # once more, with other random seeds
+        for config in dense adaptive-r{16,8}-bf16 adaptive-r{15,8}; do  # once more, with other random seeds
             LABEL="$config-run2" MODEL="Qwen/$model" MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
                 bench 01:00:00 "$config" hmmt:33 --out-dir "results/compare/$model"
         done
-        for config in dense adaptive-r16-rebasis-bf16 adaptive-r15-rebasis; do  # the problems of 2025
+        for config in dense adaptive-r16-bf16 adaptive-r15; do  # the problems of 2025
             MODEL="Qwen/$model" MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
                 bench 01:00:00 "$config" hmmt25:30 --out-dir "results/compare/$model"
         done
@@ -197,12 +197,12 @@ uneven)
         done
         exit
     fi
-    for config in adaptive-u16-rebasis{,-bf16} adaptive-u{12,8}-rebasis-bf16; do
+    for config in adaptive-u16{,-bf16} adaptive-u{12,8}-bf16; do
         sbatch --parsable --time=00:12:00 slurm/compare.sbatch Qwen/Qwen3.5-4B "$config"
     done
     for model in Qwen3.5-4B Qwen3.5-9B; do
         gpu 00:20:00 scripts/direction_drift.py --model "Qwen/$model"
-        for run in adaptive-u{16,12,8}-rebasis-bf16:hmmt:33: adaptive-u{16,12,8}-rebasis-bf16:hmmt:33:-run2 adaptive-u{16,12}-rebasis-bf16:hmmt25:30:; do
+        for run in adaptive-u{16,12,8}-bf16:hmmt:33: adaptive-u{16,12,8}-bf16:hmmt:33:-run2 adaptive-u{16,12}-bf16:hmmt25:30:; do
             IFS=: read -r config benchmark count suffix <<<"$run"
             LABEL="$config$suffix" MODEL="Qwen/$model" MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" \
                 bench 01:00:00 "$config" "$benchmark:$count" --out-dir "results/compare/$model"
@@ -211,10 +211,10 @@ uneven)
     ;;
 code)
     export MODEL=Qwen/Qwen3.5-9B MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132"
-    for config in dense adaptive-u{16,12}-rebasis-bf16 adaptive-r15-rebasis adaptive-r16-rebasis-bf16; do
+    for config in dense adaptive-u{16,12}-bf16 adaptive-r15 adaptive-r16-bf16; do
         bench 00:50:00 "$config" livecodebench:131 --out-dir results/compare/Qwen3.5-9B
     done
-    for config in dense adaptive-u{16,12}-rebasis-bf16; do  # a second answer to every problem
+    for config in dense adaptive-u{16,12}-bf16; do  # a second answer to every problem
         LABEL=$config-run2 bench 00:50:00 "$config" livecodebench:131 --out-dir results/compare/Qwen3.5-9B
     done
     ;;
@@ -222,7 +222,7 @@ code)
     # The weights take 51 GB. Read them once before (`cat .../*.safetensors >/dev/null`), or every job waits for the disk.
     export MODEL=Qwen/Qwen3.5-27B MEM_FRACTION=0.84 LOWRANK_QWEN_CUDA=decode,fold
     export SGLANG_ARGS="--weight-loader-prefetch-checkpoints"
-    ours=adaptive-u16-rebasis-int8-w8
+    ours=adaptive-u16-int8-w8
     grid() { # grid CONFIG MAX_BATCH CACHE_TOKENS GSM8K-problems throughput.py-arguments...
         LABEL="$1${ATTENTION:++attention-$ATTENTION}" MAX_BATCH=$2 GSM8K=$4 GRID=1 GRID_FOLDER=speed-27B \
             SGLANG_ARGS="$SGLANG_ARGS${ATTENTION:+ --decode-attention-backend $ATTENTION}" \
@@ -269,7 +269,7 @@ code)
         done
         ;;
     hmmt)
-        : "${3:?which configurations? For example: dense adaptive-u16-rebasis-int8-w8-r16}"
+        : "${3:?which configurations? For example: dense adaptive-u16-int8-w8-r16}"
         # An answer of 45,000 tokens takes 2.7 GiB of cache, so only a third of the 132 fits at once: 44 hold up to about
         # 1.1 million tokens together. SGLang would drop what does not fit and read it again later, which also makes our
         # states anew. A third takes about 45 minutes. $RUN, for example `-run2`, names a repetition.

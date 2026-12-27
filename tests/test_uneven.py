@@ -139,21 +139,21 @@ def test_costs_of_a_text(tiny_model):
 
 
 def test_configuration_names():
-    config = AdaptiveState.parse("adaptive-u16-rebasis-bf16")
-    assert config == AdaptiveState(16, "rebasis", torch.bfloat16, uneven=True)
-    assert config.name == "adaptive-u16-rebasis-bf16" and config.repairs_in_turn
-    assert config.state_bytes(24, 32, 128, 128) == AdaptiveState(16, "rebasis", torch.bfloat16).state_bytes(
+    config = AdaptiveState.parse("adaptive-u16-bf16")
+    assert config == AdaptiveState(16, "weakest", torch.bfloat16, uneven=True)
+    assert config.name == "adaptive-u16-bf16" and config.repairs_in_turn
+    assert config.state_bytes(24, 32, 128, 128) == AdaptiveState(16, "weakest", torch.bfloat16).state_bytes(
         24, 32, 128, 128
     )
-    assert AdaptiveState.parse("adaptive-u12-rebasis").columns == 12  # an average need not be a power of two
+    assert AdaptiveState.parse("adaptive-u12").columns == 12  # an average need not be a power of two
     with pytest.raises(ValueError, match="only built for"):
         AdaptiveState.parse("adaptive-u16-rotate")
 
 
 def test_rank_16_every_8_tokens_has_to_be_asked_for(tmp_path):
-    plain, larger = (AdaptiveState.parse(f"adaptive-u12-rebasis-int8-w8{end}") for end in ("", "-r16"))
+    plain, larger = (AdaptiveState.parse(f"adaptive-u12-int8-w8{end}") for end in ("", "-r16"))
     assert not plain.rank_16 and larger == dataclasses.replace(plain, rank_16=True)
-    assert plain.name == "adaptive-u12-rebasis-int8-w8" and larger.name == "adaptive-u12-rebasis-int8-w8-r16"
+    assert plain.name == "adaptive-u12-int8-w8" and larger.name == "adaptive-u12-int8-w8-r16"
     assert plain.state_bytes(24, 32, 128, 128) == larger.state_bytes(24, 32, 128, 128)
     torch.save({"costs": {"output": decaying_costs(96)}}, tmp_path / "costs.pt")
 
@@ -162,7 +162,7 @@ def test_rank_16_every_8_tokens_has_to_be_asked_for(tmp_path):
         return set(columns.flatten().tolist())
 
     assert sizes(plain) == {4, 8, uneven.DENSE} and sizes(larger) == {4, 8, 16, uneven.DENSE}
-    for name in ("adaptive-u12-rebasis-bf16-r16", "adaptive-u12-rebasis-bf16-w16-r16", "adaptive-r16-rebasis-w8-r16"):
+    for name in ("adaptive-u12-bf16-r16", "adaptive-u12-bf16-w16-r16", "adaptive-r16-w8-r16"):
         with pytest.raises(ValueError, match="-r16 is for uneven ranks"):
             AdaptiveState.parse(name)
 

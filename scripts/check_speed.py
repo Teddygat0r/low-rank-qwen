@@ -46,8 +46,8 @@ def speed(kind: str, ranks: tuple[int, ...], batch: int, period: int, tokens: in
         store = int8_store(batch, 16, period, ranks)
     else:
         dtype = torch.bfloat16 if kind == "bf16" else torch.float32
-        store = delayed_store(batch, uneven_ranks(16, ranks), period, "rebasis", dtype)
-    table = (KEY_HEADS, DIM, DIM, store.columns, period, "rebasis", store.int8)
+        store = delayed_store(batch, uneven_ranks(16, ranks), period, "weakest", dtype)
+    table = (KEY_HEADS, DIM, DIM, store.columns, period, "weakest", store.int8)
     guessing = GuessingStore(store.pool, *table, tokens=tokens)
     slots = torch.randperm(batch, device="cuda", dtype=torch.int32) + 1
     dense = torch.randn(LAYERS, 1, HEADS, DIM, DIM, device="cuda") * 0.9 ** torch.arange(DIM, device="cuda")
