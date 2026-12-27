@@ -89,7 +89,9 @@ uv run python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ra
   length 1).
 - Reading the state is exact. New tokens wait in a small buffer. Every 8 tokens they are added to the state, and its
   weakest directions are dropped until the rank is `r` again. The rule for that is the one of ReBasis, rebuilt from the paper.
-- A prompt runs on uncompressed states, which are compressed once at its end.
+- A prompt runs on uncompressed states, which are compressed at its end, or after every 8,192 tokens if it is longer.
+
+[docs/writeup.md](docs/writeup.md) explains the idea step by step, with figures.
 
 ## What was tested
 
