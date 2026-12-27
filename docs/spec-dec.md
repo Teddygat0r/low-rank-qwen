@@ -46,7 +46,7 @@ Tokens per second, started with `lowrank_qwen.serve` and the flags above, AIME p
 ## In the server
 
 Qwen3.5-4B, one H200, greedy, at most 512 requests at once. Speeds, answers and the table of a check's time are from
-commit `d3f6a03`, whose tests passed. Jobs up to 25539 ran at `f0cd39f` and 25543 to 25559 at `f1770df`, with the same
+commit `c790df0`, whose tests passed. Jobs up to 25539 ran at `804799a` and 25543 to 25559 at `1bd6047`, with the same
 kernels.
 
 ### Speed
