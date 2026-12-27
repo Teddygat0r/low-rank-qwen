@@ -157,10 +157,10 @@ On Qwen3.5-4B with one H200:
 
 | | state per chat | HMMT, correct of 132 (two runs) | tokens/s, 32 chats | tokens/s, 256 chats |
 |---|---:|---:|---:|---:|
-| SGLang as shipped, 32-bit states | 48 MiB | 84 / 84 | 7,204 | 19,373 |
-| SGLang, 16-bit states, FlashInfer kernel | 24 MiB | 63 / 67 | 8,115 | 25,803 |
-| LeapQuant, 8-bit states | 20 MiB | 83 / 83 | 8,115 | 29,340 |
-| **ours** | **5.0 MiB** | 84 / 78 | **9,193** | **35,713** |
+| SGLang as shipped, 32-bit states | 48 MiB | 84 / 84 | 7,205 | 19,550 |
+| SGLang, 16-bit states, FlashInfer kernel | 24 MiB | 63 / 67 | 8,059 | 25,746 |
+| LeapQuant, 8-bit states | 20 MiB | 83 / 83 | 8,105 | 29,393 |
+| **ours** | **5.0 MiB** | 82 / 81 | **9,064** | **36,028** |
 
 Be careful with the second row. Storing the *uncompressed* states in 16 bits takes one server flag, and on GSM8K it looks free: 92.0% against 92.2%. On HMMT it loses 14.9 ± 8.8 points across the 4B and 9B, with about three times as many unfinished answers. The 27B, run once this way, loses 9.5 ± 8.1. We suspect the repeated rounding of the whole state at every token, though we have not proved it. If you serve one of these models with 16-bit states, test it on long answers.
 
@@ -168,9 +168,9 @@ The 9B has the same state size, and on it the original solves 93 / 91 of 132 and
 
 ### Speed
 
-With a single chat there is little to gain: 330 tokens per second against 320. The gain grows with the number of chats, because their states cannot share any work:
+With a single chat there is little to gain: 324 tokens per second against 320. The gain grows with the number of chats, because their states cannot share any work:
 
-![Tokens per second from 1 to 512 chats: all four are close up to 8 chats, at 512 ours reaches 40,749 and SGLang as shipped 20,901](images/speed.png)
+![Tokens per second from 1 to 512 chats: all four are close up to 8 chats, at 512 ours reaches 41,204 and SGLang as shipped 21,082](images/speed.png)
 
 *Prompts of 128 tokens.*
 

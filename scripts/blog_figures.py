@@ -480,10 +480,10 @@ def speed():
     """Table of "Other engines, small batches and long prompts", 128 prompt tokens."""
     chats = [1, 8, 32, 128, 256, 512]
     lines = [
-        ("ours", BLUE, [330, 2505, 9193, 26190, 35713, 40749]),
-        ("LeapQuant", "#6b6b6b", [302, 2286, 8115, 22211, 29340, 32995]),
-        ("SGLang, 16-bit states", "#969696", [328, 2425, 8115, 20251, 25803, 28687]),
-        ("SGLang as shipped", "#bdbdbd", [320, 2292, 7204, 15959, 19373, 20901]),
+        ("ours", BLUE, [324, 2469, 9064, 26222, 36028, 41204]),
+        ("LeapQuant", "#6b6b6b", [301, 2284, 8105, 22256, 29393, 33221]),
+        ("SGLang, 16-bit states", "#969696", [326, 2391, 8059, 20174, 25746, 28459]),
+        ("SGLang as shipped", "#bdbdbd", [320, 2292, 7205, 16053, 19550, 21082]),
     ]
     figure, axes = plt.subplots(figsize=(8, 4.1))
     for name, color, tokens in lines:
