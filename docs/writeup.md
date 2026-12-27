@@ -1,6 +1,6 @@
 # Pushing Hybrids to their limits
 
-Every time Qwen3.5-4B writes a word, it reads and rewrites 48 MiB of memory for each chat it is serving. With 256 chats, that takes up about half of the GPU's time. We shrank this memory almost 10x, to 5 MiB, and the model now generates text 1.8 times as fast, with no measurable loss on benchmarks.
+Every time Qwen3.5-4B writes a word, it reads and rewrites 48 MiB of memory for each chat it is serving. With 256 chats, that takes up about half of the GPU's time. We shrank this memory almost 10x, to 5 MiB, and the model now generates text 1.8 times as fast, with scores on a hard math benchmark that stay within the noise of our tests.
 
 Qwen3.5 is a *hybrid* language model: most of its layers replace standard attention with linear attention. These layers store their memory in fixed-size states, which contain far less information than their size suggests, and several recent papers use this to compress them. In this post, we explain our design, why it works without an expensive matrix decomposition, and what we tried that failed.
 
@@ -39,6 +39,12 @@ Qwen3.5 is a hybrid: three of every four layers use Gated DeltaNet, and the four
 
 An H200 needs at least 6 ms to move that much data, and we measured 6.8 ms out of a 13 ms step. The calculation itself is small, so the GPU spends most of that time waiting for its own memory. Each chat has its own states, so the chats cannot share this work. To go faster, you have to move fewer bytes.
 
+NCU profiling shows that the kernel is generally memory bound:
+
+![Nsight Compute report for SGLang's state kernel on an H200: memory runs at 76.8% of its peak, compute at 24.2%](images/ncu-memory.png)
+
+*State Kernel, for one Gated DeltaNet layer and 256 chats: 287 µs. Memory runs at 77% of its theoretical peak. The compute bar shows the busiest part of the processors; the arithmetic itself reaches only 7% of its peak.*
+
 ## Existing optimizations
 
 2026 brought a run of papers on this memory traffic. Two kinds of optimization keep the state as a full matrix and make it cheaper to move.
@@ -76,15 +82,15 @@ Several papers follow this plan. [SPARE](https://arxiv.org/abs/2611.07552) compu
 
 ## Our design
 
-We store almost every state in low rank form `L Rᵀ`, and never build its full matrix while generating. (A few demanding states stay full-size; more on them below.) Three things happen:
+We store almost every state in low rank form `L Rᵀ` at int8, and never build its full matrix while generating. (The 89 most demanding of the 768 states stay full-size; more on them below.) Three things happen:
 
 1. **Read:** each token reads the state through `L` and `R`.
-2. **Append:** each token adds one column to a small buffer. This is exact.
+2. **Append:** each token adds one column to a small buffer, which stores up to 8 tokens. Each column is a rank-1 update to the state matrix.
 3. **Cut:** every 8 tokens, the buffer is merged into `L` and `R`, and the weakest directions are dropped.
 
-### Every token is a rank-1 update
+With this technique, the states themselves take about 1/16th of the original memory. The low rank decomposition reduces their size by 4x on average, and quantization reduces it another 4x from FP32 down to int8. That would be 3 MiB per chat; the buffer and some higher-precision numbers bring the total to 5.0 MiB, almost 10x less than the original 48. Like DeltaLog, ReplaySSM and LeapQuant, we also use the buffer to reduce the number of write operations over a sequence.
 
-The textbook way to do this is a **singular value decomposition** (SVD). It rewrites a matrix as directions at right angles to each other, sorted by strength. However, this operation is too expensive to perform in a kernel. Instead we are able to approximate this low rank matrix by taking advantage of a trick in linear attention.
+### Every token is a rank-1 update
 
 Every token can only update the state with rank 1. The Gated DeltaNet formula from above looks more complicated, but you can rearrange it into
 
@@ -114,30 +120,28 @@ The catch is that each token can raise the rank by 1. After 8 tokens, a state of
 
 ### Cutting without an SVD
 
-We don't need all the directions in perfect order. We only need 16 columns that hold nearly everything the 24 held:
+The textbook way to reduce a matrix to low rank form is a **singular value decomposition** (SVD). It rewrites a matrix as directions at right angles to each other, sorted by strength. However, this operation is too expensive to perform while generating: when we tried an SVD after every token, it took 5.9 ms per layer with 256 chats, against 0.32 ms for SGLang's whole state update.
+
+We don't need all the directions in perfect order, though. Because each token adds only one column, there are just 24 to choose from, and we only need 16 columns that hold nearly everything the 24 held:
 
 1. **Measure overlaps.** Compute the dot products between all columns of `L`, and the same for `R`. These two 24 x 24 tables are enough to decide what to keep, so the long columns can wait until the end.
 2. **Pick 16 good columns.** Take the one that holds the most, subtract what it covers from the rest, and repeat. This is Gaussian elimination, the method for solving equations by hand.
 3. **Sharpen the choice.** Multiplying by the state stretches strong directions more than weak ones, so doing it to our 16 columns turns them towards the strongest directions. This is called subspace iteration. Rank 16 needs one round, and the smaller ranks get a few more.
 4. **Write the result.** Mix the 24 old columns into 16 new ones, with the columns of `R` at right angles and of length 1.
 
-The number of steps is fixed, and all of them are small matrix products or eliminations. Each state is handled by one group of 32 GPU threads, without waiting for any other state. We wrote this as hand-tuned kernels (programs that run on the GPU) in CUDA, NVIDIA's own GPU language.
-
-Cutting once per 8 tokens also spreads the cost, and the state gets cut less often.
+The number of steps is fixed, and all of them are small matrix products or eliminations. Each state is handled by one group of 32 GPU threads, without waiting for any other state. We wrote this as hand-tuned kernels (programs that run on the GPU) in CUDA.
 
 The starting point for this was [ReBasis](https://arxiv.org/abs/2612.27979), which published a low-rank state per chat, updated at every token, before us. It finds the single weakest direction and drops it after each token. Our first working version followed that rule. The cut above does the same job for 8 tokens at once.
 
 ### Not every state needs the same rank
+
+Rank 16 is more than enough for most states, but far too little for a few. This chart shows how much energy a state loses when we keep only its strongest directions:
 
 ![Energy lost against rank: at rank 16 the typical state loses 0.2%, one in ten loses 2.4% or more, one in a hundred 10.4% or more](images/lost-energy.png)
 
 *Qwen3.5-4B, 768 states, each averaged over 128 texts of 2,048 tokens. At rank 16 the typical state loses 0.2% of its energy, and the worst 1% lose more than 10%.*
 
 With rank 16 everywhere, a quarter of the states caused 86% of the error. So each of the 768 states gets its own size: rank 4, 8 or 16, or the full matrix. The total memory stays that of rank 16 everywhere. On the 4B, 238 states get rank 4, 177 get rank 8, 264 get rank 16, and 89 stay full-size.
-
-![Heads per layer by rank: full matrices are mostly in the first nine layers, rank 4 mostly in the last eight](images/chosen-ranks.png)
-
-*The ranks we ship for the 4B. The early layers get most of the full matrices, the late layers mostly rank 4.*
 
 The obvious way to choose is by lost energy, and it gained nothing. A state can lose energy that no later token looks up, and another can lose very little and still change the output. So we measure the output: how far does the model's next-token prediction move if this state has an error? Gradients, the tool that training uses, estimate this with one backward pass through the model per calibration text (sample text used only for measuring). It is done once per model.
 
@@ -154,52 +158,48 @@ On Qwen3.5-4B with one H200:
 | | state per chat | HMMT, correct of 132 (two runs) | tokens/s, 32 chats | tokens/s, 256 chats |
 |---|---:|---:|---:|---:|
 | SGLang as shipped, 32-bit states | 48 MiB | 84 / 84 | 7,204 | 19,373 |
-| SGLang, 16-bit states | 24 MiB | 63 / 67 | 8,115 | 25,803 |
+| SGLang, 16-bit states, FlashInfer kernel | 24 MiB | 63 / 67 | 8,115 | 25,803 |
 | LeapQuant, 8-bit states | 20 MiB | 83 / 83 | 8,115 | 29,340 |
 | **ours** | **5.0 MiB** | 84 / 78 | **9,193** | **35,713** |
 
-The 9B has the same state size, and on it the original solves 93 / 91 of 132 and ours 94 / 92. With a single chat there is little to gain: 330 tokens per second against 320.
+Be careful with the second row. Storing the *uncompressed* states in 16 bits takes one server flag, and on GSM8K it looks free: 92.0% against 92.2%. On HMMT it loses 14.9 ± 8.8 points across the 4B and 9B, with about three times as many unfinished answers. The 27B, run once this way, loses 9.5 ± 8.1. We suspect the repeated rounding of the whole state at every token, though we have not proved it. If you serve one of these models with 16-bit states, test it on long answers.
+
+The 9B has the same state size, and on it the original solves 93 / 91 of 132 and ours 94 / 92. Over all our HMMT runs of this design, the difference from the original is -1.2 ± 2.9 points on the 4B (including runs in 16 bits, and runs where the model guesses several tokens ahead) and +0.6 ± 3.7 on the 9B.
+
+### Speed
+
+With a single chat there is little to gain: 330 tokens per second against 320. The gain grows with the number of chats, because their states cannot share any work:
 
 ![Tokens per second from 1 to 512 chats: all four are close up to 8 chats, at 512 ours reaches 40,749 and SGLang as shipped 20,901](images/speed.png)
 
-*Prompts of 128 tokens. The gain grows with the number of chats, because their states cannot share any work.*
+*Prompts of 128 tokens.*
 
-Over all our HMMT runs of this design, the difference from the original is -1.2 ± 2.9 points on the 4B (including runs in 16 bits, and runs where the model guesses several tokens ahead) and +0.6 ± 3.7 on the 9B. With 256 chats, state work now takes about 0.6 ms per step, down from 6.8 ms. A whole step takes 7 ms, so most of what remains is the rest of the model.
+With 256 chats, state work now takes about 0.6 ms per step, down from 6.8 ms. A whole step takes about 7 ms, so most of what remains is the rest of the model.
 
 ![Time of one step with 256 chats: 12.8 ms for SGLang as shipped, 8.6 for LeapQuant and 7.1 for ours, with 6.8, 2.3 and 0.6 ms of state work](images/step-time.png)
 
-This is what the GPU does during one step. The 24 blue blocks of SGLang as shipped are the states of the 24 Gated DeltaNet layers. In ours they shrink to thin lines, and every 8th step ends with the cut:
+This is what the profiler records on the GPU during one step. The 24 blue blocks of SGLang as shipped are the states of the 24 Gated DeltaNet layers. In ours they shrink to thin lines, and every 8th step ends with the cut. Everything else takes as long as before. The boxed part of each step is enlarged below it:
 
-![Timeline of all GPU kernels in one step: 24 wide state blocks in SGLang as shipped, 12.7 ms in total; thin lines in ours, 6.7 ms, or 8.1 ms with the cut](images/step-timeline.png)
+![Profiler timeline of one step, 12.7 ms for SGLang as shipped and 6.7 ms for ours, or 8.1 ms with the cut. Enlarged: SGLang's state kernel takes about 280 microseconds per layer, ours about 20](images/profiler.png)
 
-In a single layer, everything except the states takes as long as before:
-
-![One Gated DeltaNet layer: 428 microseconds in SGLang as shipped, 284 of them for states; 171 in ours, 18 for reading and writing states and 6 for the cut](images/one-layer.png)
-
-*Mean of the 24 layers, each with the feed-forward layer that follows it.*
-
-Be careful with the second row. Storing the *uncompressed* states in 16 bits takes one server flag, and on GSM8K it looks free: 92.0% against 92.2%. On HMMT it loses 14.9 ± 8.8 points across the 4B and 9B, with about three times as many unfinished answers. The 27B, run once this way, loses 9.5 ± 8.1. We suspect the repeated rounding of the whole state at every token, though we have not proved it. If you serve one of these models with 16-bit states, test it on long answers.
+*256 chats, every GPU kernel as recorded. Our state kernel is relabeled for this figure; in the code it is called `decode`. Both enlarged parts cover 650 µs: about one and a half layers in SGLang as shipped, and about four in ours.*
 
 ## What did not work
 
-**One set of directions for every chat.** We first reproduced SPARE, which finds the best directions on sample text and uses them for every chat. At rank 16, GSM8K fell from 92.2% to 73.6%, and from 81.7% to 23.4% when the model reasons before it answers. A state's *own* best 16 directions keep 99.3% of its energy, but one shared set keeps only 85.5%. The directions depend on the text, and they move: after 512 tokens, half of a typical state's 16 strongest directions have been replaced. SPARE's authors tested other models on tasks with short answers, which may explain why they saw no loss.
+**A cheaper cut.** Our first cut, from before we knew ReBasis, turned pairs of columns against each other and overwrote the weakest one. It was fast and matched the original on GSM8K, but on HMMT it lost 11 points: the model kept checking its own work and often never finished. Small errors in the cut only show in long answers, so from then on we judged every design on HMMT.
 
-**A cheaper cut.** Before we knew ReBasis, we used a rule that turned pairs of columns against each other, one round per token, and overwrote the weakest one. It was fast and matched the original on GSM8K. On HMMT it lost 11 points at rank 16: the model kept checking its own work and often never finished. Small errors in the cut only show in long answers, so from then on we judged every design on HMMT.
+**Lower ranks.** An average rank of 8 loses 10.0 ± 4.6 points on HMMT, even with uneven ranks. An average of 12 held up when we cut at every token, but with the 8-token buffer it solved slightly fewer coding problems than the original. That was within the noise, but it pointed the wrong way, so we kept 16.
 
-**Leaving out rank 16.** Our first kernels with a buffer were slow at rank 16, so we allowed only rank 4, 8 and full size, with the same total memory. That cost 3 to 5 points on HMMT. The CUDA kernels handle rank 16 at almost no cost, and the runs with it score 3.7 ± 2.3 points above the runs without.
-
-**Lower ranks.** An average rank of 8 loses 10.0 ± 4.6 points on HMMT, even with uneven ranks. An average of 12 held up when we cut at every token. With the 8-token buffer it solved fewer coding problems than the original on LiveCodeBench, by 3.4 ± 4.2 points in the 8-bit version. That is within the noise, but it points the wrong way, so we kept 16.
-
-**Weighting by what gets read.** Our cut keeps what is large in a state now, but later tokens may look up something else. Weighting each coordinate by how much later tokens use it halved the error of the predictions in simulation. On HMMT it scored 1.5 ± 3.9 points below the simpler cut, so we left it out.
+**Weighting by what gets read.** Our cut keeps what is large in a state now, but later tokens may look up something else. Weighting each coordinate by how much later tokens use it halved the prediction error in simulation, but did not improve HMMT, so we left it out.
 
 ## Limits
 
-- Our tests cannot rule out a loss of a few points. HMMT 2026 has 33 problems, and two runs of the same setup can differ by several answers.
 - On the 4B, about 4 points more answers hit the token limit than with the original. We see no such difference on the 9B.
-- The compressed model is worse at repeating long passages word for word. Where a chat repeats earlier text and the original is over 90% sure of the next token, ours prefers a different one 11 times in 1,000 on the 4B and 18 on the 9B.
 - The speedup shrinks with long prompts, because the attention layers take over. With 16,000-token prompts we are 1.06 times as fast as SGLang with 16-bit states.
-- Larger models gain less, since the states are a smaller part of their work. On the 27B, two HMMT runs gave 109 / 108 correct of 132, against 112 / 111 for the original. Over the 4B, 9B, 27B and Qwen4-35B-A3B together, ours is 1.7 ± 2.9 points lower, so a small loss is possible.
 - A model needs its own measured ranks. We ship them for the 4B and 9B. For other Qwen3.5-type models without mixture-of-experts layers, `python -m lowrank_qwen.calibrate` measures them in 4 to 12 minutes on one H200, for sizes from 0.8B to 27B.
-- The kernels are written for the H100 and H200. We have only tested them on an H200.
+
+## Conclusion
+
+The state of a linear attention layer looks like a full matrix, but it is built from rank-1 updates and stays close to low rank. That lets us read a small state for every token, add to it cheaply, and cut it back every 8 tokens without an SVD. On Qwen3.5-4B, this turns 48 MiB per chat into 5, and state work from half of each step into less than a tenth.
 
 The code is at [Teddygat0r/low-rank-qwen](https://github.com/Teddygat0r/low-rank-qwen). In it, `docs/results.md` has the full set of experiments, and `docs/hmmt-analysis.md` has the longer story of the points we lost and found.
