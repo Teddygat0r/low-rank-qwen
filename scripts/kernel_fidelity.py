@@ -1,6 +1,6 @@
 """How far does the model drift from full-size states with the kernels that the server runs? (needs one GPU)
 
-    sbatch -p background --time=00:05:00 slurm/python.sbatch scripts/kernel_fidelity.py \\
+    sbatch --time=00:05:00 slurm/python.sbatch scripts/kernel_fidelity.py \\
         adaptive-u12-rebasis-int8-w8 adaptive-u12-rebasis-int8-w8-r16@decode,fold
 
 `scripts/fidelity.py` asks the same of the PyTorch reference, which has no int8 and takes minutes per

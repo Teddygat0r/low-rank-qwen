@@ -1,6 +1,6 @@
 #!/bin/bash
 # Let one state format finish answers that others have begun (scripts/continue_answers.py).
-#   MODEL=Qwen/Qwen3.5-9B sbatch -p background --time=00:40:00 slurm/continue.sbatch dense OUT.json --problems 8 9 dense=RESULT.json
+#   MODEL=Qwen/Qwen3.5-9B sbatch --time=00:40:00 slurm/continue.sbatch dense OUT.json --problems 8 9 dense=RESULT.json
 #SBATCH --job-name=lrq-continue
 #SBATCH --gres=gpu:1
 #SBATCH -o slurm-%x-%j.out

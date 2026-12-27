@@ -1,6 +1,6 @@
 """How far does Kimi Linear drift from its dense states with the kernels that the server runs? (needs one GPU)
 
-    sbatch -p background --time=00:15:00 slurm/python.sbatch scripts/kda_fidelity.py \\
+    sbatch --time=00:15:00 slurm/python.sbatch scripts/kda_fidelity.py \\
         adaptive-r128-rebasis-w8 adaptive-u16-rebasis-bf16-w8-r16 adaptive-r16-rebasis-bf16-w8
 
 The counterpart of `scripts/kernel_fidelity.py`. transformers reads whole texts, and the recurrent states go token by

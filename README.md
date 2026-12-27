@@ -140,8 +140,8 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
   loss is possible. Kimi Linear was tested only on short math, and does not run with
   `lowrank_qwen.serve` yet, see [docs/kimi-linear.md](docs/kimi-linear.md).
 - Tested on math, code and long chats, in English. Long documents and other languages are untested.
-- The batch scripts in `slurm/` are written for our cluster: change the log folder, the partition and `slurm/env.sh` for
-  yours.
+- The batch scripts in `slurm/` ask Slurm for one GPU and nothing else. Choose a partition with `export SBATCH_PARTITION=...`; other
+  settings of your cluster, such as `HF_HOME`, go into `slurm/local.sh`, which every job reads if it exists.
 
 ## Related work
 

@@ -1,7 +1,7 @@
 """Milliseconds per check of guessed tokens on our compressed states, for the 24 linear-attention layers of Qwen3.5-4B
 (`GuessingStore`, docs/spec-dec.md), as recorded CUDA graphs. Needs one GPU.
 
-    LOWRANK_QWEN_CUDA=decode,fold sbatch -p background --time=00:03:00 slurm/python.sbatch scripts/check_speed.py
+    LOWRANK_QWEN_CUDA=decode,fold sbatch --time=00:03:00 slurm/python.sbatch scripts/check_speed.py
 
 A check reads the states and appends a row per token, once with an empty buffer and once with a half-full one, then the
 accepted tokens are counted. A write-back follows after every `period // tokens` checks. For comparison: one token with

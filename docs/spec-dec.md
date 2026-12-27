@@ -96,7 +96,7 @@ the same time on other GPUs of the node. The points with 1, 8 and 32 requests, r
 jobs running, agree within 1.5%: 747, 5519 and 17609 for ours (25598), 741, 5274 and 15962 for dense (25599). Command:
 
     GRID=1 GRID_FOLDER=mtp MAX_BATCH=512 MEM_FRACTION=0.6 LOWRANK_QWEN_CUDA=decode,fold LABEL=ours-mtp3 \
-        sbatch -p background --time=00:12:00 slurm/throughput.sbatch adaptive-u16-rebasis-int8-w8-r16-mtp3 \
+        sbatch --time=00:12:00 slurm/throughput.sbatch adaptive-u16-rebasis-int8-w8-r16-mtp3 \
         --text aime --window 1024 --repeats 2 --cache-tokens 1500000 \
         --batch-sizes 1 8 32 128 256 512 --contexts 128 4096 16384
 

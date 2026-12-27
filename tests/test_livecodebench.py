@@ -1,5 +1,6 @@
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -55,7 +56,10 @@ def test_grades_programs(code, passes):
     [
         "import socket; socket.create_connection(('1.1.1.1', 53), timeout=3)",
         "import io; io.FileIO('/usr/written', 'w')",
-        "import pathlib; assert not pathlib.Path.home().joinpath('.ssh').exists(); pathlib.Path('/shared/hf').stat()",
+        (
+            "import pathlib; assert not pathlib.Path.home().joinpath('.ssh').exists(); "
+            f"pathlib.Path({str(Path(__file__).parent)!r}).stat()"
+        ),
         "import pathlib; pathlib.Path('/etc/passwd').read_bytes()",
     ],
 )

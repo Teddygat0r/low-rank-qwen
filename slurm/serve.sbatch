@@ -1,6 +1,6 @@
 #!/bin/bash
 # Serve one configuration and run several measurements against it, for models that take minutes to load.
-#   MODEL=moonshotai/Kimi-Linear-48B-A3B-Instruct MEM_FRACTION=0.85 sbatch -p background --time=00:20:00 slurm/serve.sbatch dense \
+#   MODEL=moonshotai/Kimi-Linear-48B-A3B-Instruct MEM_FRACTION=0.85 sbatch --time=00:20:00 slurm/serve.sbatch dense \
 #       'scripts/throughput.py --label kimi-dense' 'scripts/bench.py --label kimi-dense gsm8k:200'
 # Every argument after the configuration is one command line for Python; `--port` is added to it. One that fails does not
 # keep the others from running, but the job fails in the end.

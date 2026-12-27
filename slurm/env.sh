@@ -1,13 +1,13 @@
 # Common setup for the batch jobs; source it from the repository root.
 
-# Cluster conventions: caches, temp files and HF_HOME on the shared disk.
-CLUSTER_ENV="slurm/local.sh"
-if [ -f "$CLUSTER_ENV" ]; then source "$CLUSTER_ENV"; fi
+# What only your cluster needs goes into slurm/local.sh, which git ignores: HF_HOME, TMPDIR, SBATCH_PARTITION, or
+# HF_HUB_OFFLINE=1 if the models and datasets are already there.
+if [ -f slurm/local.sh ]; then source slurm/local.sh; fi
+export TMPDIR="${TMPDIR:-/tmp}"
 
 export DO_NOT_TRACK=1 VLLM_NO_USAGE_STATS=1 MODULAR_TELEMETRY_ENABLED=false MAX_SERVE_DISABLE_TELEMETRY=1  # send nothing out
 # The code next to this script, also in a git worktree that shares its .venv with another one.
 export PYTHONPATH="$PWD/src:$PWD/scripts${PYTHONPATH:+:$PYTHONPATH}"
-export HF_HUB_OFFLINE=1             # the model and datasets are already in the shared cache
 export PATH="$PWD/${VENV:-.venv}/bin:$PATH"  # SGLang compiles a few kernels at startup with the venv's ninja
 
 # Each replaces the shell it runs in by a server for the configuration $1.

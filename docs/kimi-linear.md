@@ -171,8 +171,8 @@ At 256 requests our states take 0.96 ms of a step: 0.73 for reading and 0.23 for
 
 ```
 export MODEL=moonshotai/Kimi-Linear-48B-A3B-Instruct MEM_FRACTION=0.85
-sbatch -p background --time=00:25:00 slurm/python.sbatch scripts/state_costs.py --save    # ranks and weights, 16 min
-LOWRANK_QWEN_CUDA=decode,fold sbatch -p background --time=00:15:00 slurm/serve.sbatch adaptive-u16-rebasis-bf16-w8-r16 \
+sbatch --time=00:25:00 slurm/python.sbatch scripts/state_costs.py --save    # ranks and weights, 16 min
+LOWRANK_QWEN_CUDA=decode,fold sbatch --time=00:15:00 slurm/serve.sbatch adaptive-u16-rebasis-bf16-w8-r16 \
     'scripts/same_answers.py ask --label ours --log-probs gsm8k:64x256' 'scripts/bench.py --label ours gsm8k:1000' \
     'scripts/throughput.py --label ours'
 ```

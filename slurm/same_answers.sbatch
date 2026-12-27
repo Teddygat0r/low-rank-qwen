@@ -1,6 +1,6 @@
 #!/bin/bash
 # Ask one configuration the same questions as the others, greedily, to compare with `scripts/same_answers.py compare`.
-#   sbatch -p background --time=00:07:00 slurm/same_answers.sbatch dense-mtp3 gsm8k:1000 aime:64x4096 long:16x1000
+#   sbatch --time=00:07:00 slurm/same_answers.sbatch dense-mtp3 gsm8k:1000 aime:64x4096 long:16x1000
 # Set AGAIN=1 to ask everything a second time (saved as <label>-again), PROFILE="32x1024 256x1024" to record the kernels
 # at these points (scripts/server_profile.py; with PROFILE_ARGS=--cpu also what the CPU does), and SPEED="32 256" to
 # time these numbers of requests with 1024-token prompts (scripts/throughput.py). Without texts it does only the last

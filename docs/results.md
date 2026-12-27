@@ -554,10 +554,10 @@ write-back is untested.
 
 ```bash
 scripts/fetch_kernels.sh ../kernels; export KERNELS=$PWD/../kernels LOWRANK_QWEN_CUDA=decode,fold
-sbatch -p background --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --only "ours, average 16"  # our rows
-sbatch -p background --time=00:10:00 slurm/python.sbatch scripts/kernel_race.py                            # all
-VENV=.venv-vllm sbatch -p background --time=00:05:00 slurm/python.sbatch scripts/kernel_race.py --environment vllm
-VENV=.venv-leapquant sbatch -p background --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --environment leapquant
+sbatch --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --only "ours, average 16"  # our rows
+sbatch --time=00:10:00 slurm/python.sbatch scripts/kernel_race.py                            # all
+VENV=.venv-vllm sbatch --time=00:05:00 slurm/python.sbatch scripts/kernel_race.py --environment vllm
+VENV=.venv-leapquant sbatch --time=00:03:00 slurm/python.sbatch scripts/kernel_race.py --environment leapquant
 PYTHONPATH=src:scripts python scripts/kernel_race.py --table results/kernels/*.jsonl
 ```
 
@@ -565,10 +565,10 @@ PYTHONPATH=src:scripts python scripts/kernel_race.py --table results/kernels/*.j
 
 ```bash
 # 1. Record states of the dense model on calibration text (one GPU, about 4 minutes each).
-sbatch -p background --time=00:20:00 slurm/calibrate.sbatch --sources wiki+chat --out artifacts/stats/general.pt
-sbatch -p background --time=00:20:00 slurm/calibrate.sbatch --sources gsm8k --out artifacts/stats/gsm8k.pt
-sbatch -p background --time=00:20:00 slurm/calibrate.sbatch --sources wiki+chat+gsm8k --count 258 --out artifacts/stats/mixed.pt
-sbatch -p background --time=00:15:00 slurm/calibrate.sbatch --sources wiki+chat --split test --count 64 --seed 1 \
+sbatch --time=00:20:00 slurm/calibrate.sbatch --sources wiki+chat --out artifacts/stats/general.pt
+sbatch --time=00:20:00 slurm/calibrate.sbatch --sources gsm8k --out artifacts/stats/gsm8k.pt
+sbatch --time=00:20:00 slurm/calibrate.sbatch --sources wiki+chat+gsm8k --count 258 --out artifacts/stats/mixed.pt
+sbatch --time=00:15:00 slurm/calibrate.sbatch --sources wiki+chat --split test --count 64 --seed 1 \
     --out artifacts/stats/general-heldout.pt
 
 # 2. Build the bases and submit the benchmark jobs (each: SGLang server + client, a few minutes).
@@ -588,8 +588,8 @@ One configuration by hand:
 ```bash
 python scripts/make_basis.py --stats artifacts/stats/general.pt --method state_pca --rank 16 \
     --out artifacts/bases/state_pca-r16.safetensors
-sbatch -p background --time=00:10:00 slurm/bench.sbatch state_pca-r16 gsm8k:1000 mmlu:500
-sbatch -p background --time=00:15:00 slurm/check.sbatch state_pca-r16    # SGLang vs. PyTorch reference
+sbatch --time=00:10:00 slurm/bench.sbatch state_pca-r16 gsm8k:1000 mmlu:500
+sbatch --time=00:15:00 slurm/check.sbatch state_pca-r16    # SGLang vs. PyTorch reference
 ```
 
 Outside Slurm, the plug-in is switched on with two environment variables:
@@ -604,8 +604,8 @@ the rank and the rule (`greedy`, `rotate`, `rebasis` or `svd`, see below):
 
 ```bash
 scripts/experiments.sh adaptive     # everything in the per-request section below
-sbatch -p background --time=00:10:00 slurm/bench.sbatch adaptive-r16-rotate gsm8k:1000
-sbatch -p background --time=00:10:00 slurm/check.sbatch adaptive-r16-rotate
+sbatch --time=00:10:00 slurm/bench.sbatch adaptive-r16-rotate gsm8k:1000
+sbatch --time=00:10:00 slurm/check.sbatch adaptive-r16-rotate
 
 python -m lowrank_qwen.serve --state adaptive-r16-rotate --model-path Qwen/Qwen3.5-4B   # without Slurm
 ```
@@ -1328,8 +1328,8 @@ compress: 2.2% of their energy lies outside 16 directions, 0.9 to 1.3% on Qwen3.
 error, so more texts could give better ranks.
 
     export MODEL=/path/to/Qwen4-35B-A3B MEM_FRACTION=0.85 LOWRANK_QWEN_CUDA=decode,fold SGLANG_ARGS="--qsa-indexer-dtype fp8_e4m3"
-    sbatch -p background --time=00:10:00 slurm/python.sbatch scripts/calibrate_ranks.py --model $MODEL --part 0/1  # then --merge
-    GSM8K=1000 sbatch -p background --time=00:15:00 slurm/throughput.sbatch adaptive-u16-rebasis-int8-w8-r16
+    sbatch --time=00:10:00 slurm/python.sbatch scripts/calibrate_ranks.py --model $MODEL --part 0/1  # then --merge
+    GSM8K=1000 sbatch --time=00:15:00 slurm/throughput.sbatch adaptive-u16-rebasis-int8-w8-r16
 
 `$MODEL` is a folder with the weights and `tokenizer-compat/`; nothing in it is run as code. Images are switched off, and guessing
 ahead (MTP) is not supported.

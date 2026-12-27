@@ -1,6 +1,6 @@
 """Send calibration prompts to a server started as `record-spectra`, which records its dense states.
 
-    sbatch -p background --time=00:15:00 slurm/spectra.sbatch Qwen/Qwen3.5-27B
+    sbatch --time=00:15:00 slurm/spectra.sbatch Qwen/Qwen3.5-27B
 
 128 texts of 2,048 tokens, the amount FastRebase calibrates with (it uses WikiText-2; ours are
 half Wikipedia, half chats).

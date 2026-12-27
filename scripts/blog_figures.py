@@ -5,7 +5,7 @@
 `--spectra` are the singular values of all states after 128 texts of 2,048 tokens, which `slurm/spectra.sbatch`
 records. `--traces` holds every GPU kernel of 32 decode steps with 256 chats, recorded for each version with
 
-    LOWRANK_QWEN_CUDA=decode,fold sbatch -p background --time=00:08:00 slurm/server_profile.sbatch dense --keep-trace
+    LOWRANK_QWEN_CUDA=decode,fold sbatch --time=00:08:00 slurm/server_profile.sbatch dense --keep-trace
 
 and the same for `adaptive-u16-rebasis-int8-w8-r16`. The other numbers are copied from docs/results.md.
 """

@@ -1,6 +1,6 @@
 """Time the recurrent states of every method that buffers tokens, written back every 4, 8 or 16 tokens. (needs one GPU)
 
-    VENV=.venv-leapquant sbatch -p background --time=00:10:00 slurm/python.sbatch \\
+    VENV=.venv-leapquant sbatch --time=00:10:00 slurm/python.sbatch \\
         scripts/buffer_speed.py --batch-sizes 256 --methods ours fastrebase
 
 Milliseconds per token for all linear-attention layers of Qwen3.5-4B on random inputs, outside any server. As

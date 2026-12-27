@@ -1,6 +1,6 @@
 #!/bin/bash
 # Serve one configuration with SGLang and hold long multi-turn chats with it.
-#   sbatch -p background --time=00:30:00 slurm/chat.sbatch adaptive-r8-rotate --facts 32
+#   sbatch --time=00:30:00 slurm/chat.sbatch adaptive-r8-rotate --facts 32
 # The first argument is a configuration as for bench.sbatch; the rest goes to scripts/chat.py.
 #SBATCH --job-name=lrq-chat
 #SBATCH --gres=gpu:1

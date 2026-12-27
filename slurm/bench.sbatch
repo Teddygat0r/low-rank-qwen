@@ -1,7 +1,7 @@
 #!/bin/bash
 # Serve one configuration with SGLang and run benchmarks against it, in one job.
-#   sbatch -p background --time=00:20:00 slurm/bench.sbatch dense gsm8k:1000 mmlu:500
-#   sbatch -p background --time=00:20:00 slurm/bench.sbatch state_pca-r16 gsm8k:1000
+#   sbatch --time=00:20:00 slurm/bench.sbatch dense gsm8k:1000 mmlu:500
+#   sbatch --time=00:20:00 slurm/bench.sbatch state_pca-r16 gsm8k:1000
 # The first argument is `dense` or the name of a basis in artifacts/bases/; the rest goes to
 # scripts/bench.py. Set LABEL to save the results under another name.
 #SBATCH --job-name=lrq-bench

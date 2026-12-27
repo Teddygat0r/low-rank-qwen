@@ -1,6 +1,6 @@
 """What does a cut throw away, is it read later, and would another choice of directions lose less? (needs one GPU)
 
-    sbatch -p background --time=00:15:00 slurm/python.sbatch scripts/cut_lab.py --transcripts HMMT_RESULT --save FILE
+    sbatch --time=00:15:00 slurm/python.sbatch scripts/cut_lab.py --transcripts HMMT_RESULT --save FILE
 
 The dense model reads a text once, and all its recurrent states are then replayed outside the model from what it fed
 them (queries, keys, values, gates), next to low-rank copies that are cut in different ways. So the copies differ only
