@@ -126,6 +126,21 @@ def test_kda_states_against_exact_arithmetic(sizes, heads, dtype, period, gate_b
     assert torch.equal(pool[:, free], untouched[:, free])
 
 
+def test_prompts_leave_the_shared_random_numbers_alone():
+    """Every GPU has heads of other sizes, but all must pick the same tokens from the shared random numbers."""
+    from lowrank_qwen.sglang_adaptive.delayed import pack_int8
+    from lowrank_qwen.sglang_kda.store import KdaStore
+
+    tokens, heads = Tokens(8, None), 8
+    pool = tokens.random(LAYERS, SLOTS, heads, 2 * DIM, 16 + 8).bfloat16()
+    store = KdaStore(pool, heads, DIM, DIM, torch.tensor([SIZES["uneven"]] * LAYERS), 8)
+    slots = torch.arange(1, 5, device="cuda", dtype=torch.int32)
+    before = torch.cuda.get_rng_state()
+    store.compress(slice(0, LAYERS), slots, tokens.random(LAYERS, 4, heads, DIM, DIM))
+    pack_int8(tokens.random(4, 2 * DIM))
+    assert torch.equal(torch.cuda.get_rng_state(), before)
+
+
 def test_a_continued_prompt_reads_the_buffer():
     """Prompts are expanded and compressed in groups of layers; the first group must not empty the other's buffers."""
     from lowrank_qwen.sglang_kda.store import KdaStore

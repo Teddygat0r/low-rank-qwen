@@ -216,15 +216,37 @@ the first word that differs:
 **Two problems of SGLang 1.0.1.** On several H100 or H200 it compiles a kernel for exchanging data that lacks an include, and stops, with
 or without our states; `lowrank_qwen.serve` works around it. The first start with GLM compiles DeepGEMM kernels, which took about ten minutes.
 
-**Not known**: how the later layers behave, how the drift adds up over 69 layers, and whether answers stay right. That takes a machine
-that holds the whole model.
+**The whole GLM-5.3-Flash**, on four H200. Ranks from 12 texts of 4,096 tokens took 78 minutes on one GPU, with `--check` (job 26814).
+
+| | dense, 32-bit | ours, average 16 |
+|---|---:|---:|
+| HMMT February 2026, 33 problems, 4 answers each, at most 81,920 tokens | 108 of 132 (81.8%) | **111 of 132 (84.1%)** |
+| cut off at the limit | 21 | 15 |
+| tokens per answer | 32,559 | 28,039 |
+| GSM8K, greedy | 198 of 200 | 199 of 200 |
+
+(Jobs 26821, 26829 and 26834.) Paired by problem that is +2.3 ± 3.5 points on HMMT, from one run each: no loss seen, but a loss below about 5 points
+could hide.
+
+KL is a poor test for this model. `--check` gives 0.227 ± 0.042 at average 16, 0.284 at average 12 and 0.371 with rank 16 everywhere, far more
+than on the first layers. But random changes the size of a rounding error, on dense states, already give about 0.135, and the loss on the text does
+not rise (2.22 for ours, 2.26 for dense; 4 texts, job 26827). A likely reason is that tiny changes make the model choose other experts; not tested.
+
+**A bug this run found.** On several GPUs with uneven ranks the server froze within minutes, as soon as tokens were drawn at random. After a
+prompt we rounded the states with PyTorch's shared random numbers, from which SGLang also draws the tokens. Every GPU has heads of other sizes, so each
+used up another amount of them, the GPUs drew different tokens, and then waited for each other forever. Rounding now has random
+numbers of its own (`adaptive.rounding_generator`). One GPU, or greedy answers, never had the problem.
+
+**Not known**: how the later layers of K3 behave, how the drift adds up over its 69 layers, and whether its answers stay right. That takes a
+machine that holds the whole model.
 
 ## Not done, not known
 
-- **Only GSM8K** and short prompts. Long answers and hard problems (HMMT, LiveCodeBench) are where low ranks hurt Qwen3.5 first. The
-  drift here is about 0.007 above the floor, so they should be tested before anyone relies on this.
+- **Little beyond GSM8K**, and only short prompts. Two runs of HMMT February 2026 (at most 32,768 tokens, ranks from `calibrate`): dense 39 and 36 of 132,
+  ours 32 and 37, so -2.3 ± 3.4 points. This model is weak there: about two thirds of its answers run into the limit, with or without our
+  states, mostly in loops. No coding benchmark was run.
 - **Average 12 with weighted cuts** looks as good as average 16. Its write-back is not in the CUDA kernels, so it has no speed yet.
-- **Kimi K3 and GLM-5.3-Flash** ran only cut to their first layers (section 6).
+- **Kimi K3** ran only cut to its first layers (section 6).
 - **Not built**: int8, speculative decoding, reuse of prompts (the server needs `--disable-radix-cache`).
 - SGLang's buffered states (ReplaySSM) and its Helion kernel (not installed) were not timed.
 - The ranks come from 10 chats and 12 worked GSM8K answers of the training split. GSM8K is thus the friendliest test for them.

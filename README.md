@@ -11,8 +11,8 @@ uv run python -m lowrank_qwen.serve     --model-path zai-org/GLM-5.3-Flash --ran
 ```
 
 Measuring needs **one GPU, even for Kimi K3** with its 1.6 TB: the model is read from disk one layer at a time
-([more](#kimi-k3-and-glm-53-flash)). For Qwen3.5-4B and 9B the ranks come with the package. K3 and GLM are tested only on
-their first layers so far.
+([more](#kimi-k3-and-glm-53-flash)). For Qwen3.5-4B and 9B the ranks come with the package. GLM is tested as a whole,
+K3 only on its first layers so far.
 
 Three quarters of Qwen3.5's layers are Gated DeltaNet layers, a kind of linear attention. They keep a fixed-size
 memory, the *recurrent state*, instead of a growing key-value cache: 48 MiB per chat on Qwen3.5-4B and 9B, all of it
@@ -91,11 +91,12 @@ as K3 and is accepted too, but we have not run it.
   extrapolated from the first layers; `--count 8` takes roughly a third.
 - The states are kept in 16-bit numbers (`adaptive-u16-bf16-w8-r16`): 84 MiB per chat for K3 instead of 414,
   and 28 MiB for GLM instead of 136. 8-bit numbers and guessing ahead are not built for these models.
-- **Tested only on the first layers**, never on a whole K3 or GLM: 5 layers of K3 and 6 of GLM, with the
-  real weights. With the chosen ranks the KL divergence is 0.009 nats per token for K3 (0.12 with rank 16 everywhere) and
-  0.0004 for GLM (0.0020). No benchmark and no long answers yet, so run one before you rely on it. [docs/kimi-linear.md](docs/kimi-linear.md#6-kimi-k3-and-glm-53-flash) has the details.
-- **Serving all of K3 takes many GPUs.** On an H200, SGLang 1.0.1 unpacks K3's 4-bit experts to 16 bits, 55 GiB per layer. GLM should fit on
-  four H200 by its size; we have not tried.
+- **GLM as a whole** solves 111 of 132 hard math problems (HMMT) with our states and 108 with uncompressed ones, one run each: no loss seen,
+  but with so few runs a loss of up to about 5 points could hide.
+- **K3 is tested only on its first 5 layers**, with the real weights: the KL divergence is 0.009 nats per token (0.12 with rank 16
+  everywhere). No benchmark, so run one before you rely on it. [docs/kimi-linear.md](docs/kimi-linear.md#6-kimi-k3-and-glm-53-flash) has the details.
+- **Serving all of K3 takes many GPUs.** On an H200, SGLang 1.0.1 unpacks K3's 4-bit experts to 16 bits, 55 GiB per layer. GLM runs on
+  four H200.
 - From Python: `lowrank_qwen.calibrate.calibrate(model_path, layers=5)`, then `check(model_path, path)`.
 
 ### Your own model
@@ -175,8 +176,8 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
 - No reuse of prompts that share a beginning (the launcher passes `--disable-radix-cache`).
 - Every chat still has an uncompressed state while its prompt is processed.
 - Over the 4B, 9B, 27B and Qwen4, ours solves 1.7 ± 2.9 points fewer HMMT problems than uncompressed states: within chance, but a small
-  loss is possible. Kimi Linear was tested only on short math, Kimi K3 and GLM-5.3-Flash only
-  [on their first layers](#kimi-k3-and-glm-53-flash).
+  loss is possible. Kimi Linear and GLM-5.3-Flash had one or two runs of it each, Kimi K3
+  [none](#kimi-k3-and-glm-53-flash).
 - Tested on math, code and long chats, in English. In texts of 64,000 tokens the 4B finds and counts things as well as uncompressed
   ([RULER](docs/results.md#long-texts-ruler)), but that is an easy test. Understanding long documents, and other languages, are untested.
 - The batch scripts in `slurm/` ask Slurm for one GPU and nothing else. Choose a partition with `export SBATCH_PARTITION=...`; other

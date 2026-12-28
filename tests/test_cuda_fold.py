@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from lowrank_qwen import uneven
+from lowrank_qwen import adaptive, uneven
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need a GPU")
 pytest.importorskip("lowrank_qwen.sglang_states")
@@ -135,6 +135,7 @@ def test_rows_gigabytes_apart(HEADS, LAYERS, many, int8, period, monkeypatch):
     slots, everything, folded = torch.tensor([5, 0, 7], dtype=torch.int32, device="cuda"), slice(0, LAYERS), []
     for slots_in_pool in (SLOTS, many):
         torch.manual_seed(0)  # the same states, and the same rounding of both kinds
+        adaptive.rounding_generator.cache_clear()
         monkeypatch.setattr(fold, "_seeds", itertools.count(1))
         pool = torch.zeros(LAYERS, slots_in_pool, HEADS, *shape, dtype=torch.bfloat16, device="cuda")
         columns = torch.stack([sizes, sizes.flip(0)] * (LAYERS // 2))

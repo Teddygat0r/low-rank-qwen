@@ -144,6 +144,17 @@ def empty(batch_shape: tuple[int, ...], value_dim: int, key_dim: int, rank: int,
     )
 
 
+@functools.cache
+def rounding_generator(device: torch.device) -> torch.Generator:
+    """The random numbers for rounding, apart from PyTorch's shared ones, from which the server picks its tokens.
+
+    With uneven ranks on several GPUs, each GPU rounds another amount of numbers. Drawn from the shared generator, they
+    would leave it in another place on every GPU: the GPUs would pick different tokens for the same request, and wait
+    for each other forever once one of them believes that the request has ended.
+    """
+    return torch.Generator(device).manual_seed(0)
+
+
 def round_factors(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Float32 `x` as it reads back after being stored in `dtype`.
 
@@ -159,7 +170,7 @@ def round_factors(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     # bfloat16 is the upper half of a float32. Adding a random lower half carries over into the
     # upper one with a probability equal to the part that is cut off.
     bits = x.contiguous().view(torch.int32)
-    noise = torch.randint_like(bits, 2**16)
+    noise = torch.randint(2**16, bits.shape, generator=rounding_generator(x.device), dtype=bits.dtype, device=x.device)
     return ((bits + noise) & ~0xFFFF).view(torch.float32)
 
 

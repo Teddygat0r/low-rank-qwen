@@ -49,7 +49,8 @@ def pack_int8(x: torch.Tensor) -> torch.Tensor:
     groups = x.float().unflatten(-1, (-1, SHARED))
     # The largest is 126.5 and not 127, as the scale itself is rounded.
     scale = (groups.abs().amax(-1) / 126.5).clamp_min(1e-30).bfloat16()
-    numbers = (groups / scale.float()[..., None] + torch.rand_like(groups)).floor().to(torch.int8)
+    noise = torch.rand(groups.shape, generator=adaptive.rounding_generator(x.device), device=x.device)
+    numbers = (groups / scale.float()[..., None] + noise).floor().to(torch.int8)
     return torch.cat([numbers.flatten(-2).contiguous().view(torch.bfloat16), scale], dim=-1)
 
 

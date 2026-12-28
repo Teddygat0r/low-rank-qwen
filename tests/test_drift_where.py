@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 import cut_lab  # noqa: E402
 import drift_where  # noqa: E402
 
-from lowrank_qwen import uneven  # noqa: E402
+from lowrank_qwen import adaptive, uneven  # noqa: E402
 from lowrank_qwen.sglang_adaptive.delayed import DelayedStore, pack_int8, unpack_int8  # noqa: E402
 
 COLUMNS, REQUESTS, PERIOD, ALL = torch.tensor([[4, 8, 16, uneven.DENSE]]), 3, 8, slice(0, 1)
@@ -80,7 +80,7 @@ def test_round_int8_is_what_the_pool_does():
     x[2, 1] = 0
     torch.manual_seed(0)
     found = drift_where.round_int8(x)
-    torch.manual_seed(0)
+    adaptive.rounding_generator.cache_clear()  # the pool's own random numbers, which start at seed 0 too
     torch.testing.assert_close(found, unpack_int8(pack_int8(x)), atol=0, rtol=0)
 
 

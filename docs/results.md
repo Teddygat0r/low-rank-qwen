@@ -1437,7 +1437,7 @@ ahead (MTP) is not supported.
   ranks lose nothing on HMMT holds to about 2 points at average 16 and 4 points at average 12 when states are cut
   at every token: 63 problems and 3 runs per model cannot show less. For the default, cut every 8 tokens, it holds to about 3
   points on the 9B and 4 on the 4B, where about 4 points more answers also stay unfinished.
-- Kimi Linear was tested only on short math, Kimi K3 and GLM-5.3-Flash only cut to their first layers.
+- Kimi Linear had two runs of HMMT and GLM-5.3-Flash one ([numbers](kimi-linear.md)). Kimi K3 ran only cut to its first layers.
 - Uneven ranks are calibrated per model, on the 4B, 9B, 27B and Qwen4-35B-A3B so far, and only built for `weakest`.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at

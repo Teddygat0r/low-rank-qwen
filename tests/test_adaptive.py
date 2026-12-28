@@ -354,6 +354,13 @@ def test_bf16_factors_are_rounded_to_a_neighbour_and_right_on_average():
     assert abs(bias) < 5e-5  # 1% of a rounding step
 
 
+def test_rounding_leaves_the_shared_random_numbers_alone():
+    before = torch.get_rng_state()
+    first, second = (adaptive.round_factors(torch.full((1000,), 1 / 3), torch.bfloat16) for _ in range(2))
+    assert torch.equal(torch.get_rng_state(), before)
+    assert not torch.equal(first, second)
+
+
 def test_slow_forgetting_survives_bf16():
     torch.manual_seed(0)
     start = 1 + torch.rand(10_000)
