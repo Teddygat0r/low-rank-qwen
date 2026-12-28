@@ -203,7 +203,10 @@ def _fold_kernel(
     i_member, i_slot = tl.program_id(0) // n_slots, tl.program_id(0) % n_slots
     slot, layer, head = tl.load(slots + i_slot).to(tl.int64), tl.load(layers + i_member), tl.load(heads + i_member)
     p_decay, tokens = _find(decays, marks, layer, slot, head, pool_slots, HEADS, K)
-    p_value_weights, p_key_weights = value_weights + (layer * HEADS + head) * V, key_weights + (layer * HEADS + head) * K
+    p_value_weights, p_key_weights = (
+        value_weights + (layer * HEADS + head) * V,
+        key_weights + (layer * HEADS + head) * K,
+    )
     o_n = tl.arange(0, N)
     is_stored, used = o_n < R, o_n < R + PERIOD
     is_new = used & ~is_stored & (((tokens >> tl.maximum(o_n - R, 0)) & 1) == 1)
@@ -289,15 +292,31 @@ def _fold_dense_kernel(
         tl.store(p_stored, stored)
 
 
-def layout(config: adaptive.AdaptiveState, path: str, weighted: bool, layers: int, heads: int):
-    """The columns `[layers, heads]` and the weights (or None) of `config`, from what `scripts/state_costs.py --save` wrote."""
+def layout(
+    config: adaptive.AdaptiveState,
+    path: str,
+    weighted: bool,
+    layers: int,
+    heads: int,
+    part: tuple[slice, slice] = (slice(None), slice(None)),
+):
+    """The columns `[layers, heads]` and the weights (or None) of `config`, from what `lowrank_qwen.calibrate` or
+    `scripts/state_costs.py --save` wrote (the weights only the latter).
+
+    `part`: the layers and heads that this GPU holds, if several share the model. Every GPU spends the same average on
+    its own states, because all have the same room for them.
+    """
     saved = torch.load(path, weights_only=True) if weighted or config.uneven else None
-    weights = [saved["weights"][side].sqrt() for side in ("values", "keys")] if weighted else None
+    weights = [saved["weights"][side].sqrt()[part] for side in ("values", "keys")] if weighted else None
     if not config.uneven:
-        return torch.full((layers, heads), config.rank), weights
+        return torch.full((layers, heads), config.rank)[part], weights
     cost = saved["costs"]["weighted" if weighted else "output"]
-    assert len(cost) == layers * heads, f"{path} holds {len(cost)} states, the model has {layers * heads}"
-    return uneven.allocate(cost, config.rank, uneven.ranks_for(config.period, config.rank_16)).view(layers, heads), weights
+    if len(cost) != layers * heads:
+        raise ValueError(f"{path} holds {len(cost)} states, the model has {layers * heads}")
+    cost = cost.view(layers, heads, -1)[part]
+    most_dense = len(cost) * (cost.shape[1] * config.rank // uneven.DENSE)
+    ranks = uneven.ranks_for(config.period, config.rank_16)
+    return uneven.allocate(cost.flatten(0, 1), config.rank, ranks, most_dense).view(cost.shape[:2]), weights
 
 
 class KdaStore(DelayedStore):
@@ -309,7 +328,9 @@ class KdaStore(DelayedStore):
     `weights`: factors for the value coordinates `[layers, heads, value_dim]` and the key coordinates, or None for 1.
     """
 
-    def __init__(self, pool, key_heads, value_dim, key_dim, columns, period, gate_bound: float | None = None, weights=None):
+    def __init__(
+        self, pool, key_heads, value_dim, key_dim, columns, period, gate_bound: float | None = None, weights=None
+    ):
         super().__init__(pool, key_heads, value_dim, key_dim, columns, period)
         # Over 16 tokens `kda.bounded` allows no gate below exp(-5), and 0.7% of an old state is too much to keep.
         assert period <= 8 or (gate_bound or -torch.inf) >= -5, "16 tokens need gates with a lower bound"
@@ -429,7 +450,10 @@ class KdaStore(DelayedStore):
         decays = self._decays(layers, slots).transpose(1, 2)  # [layers, heads, requests, key_dim]
         dense = torch.empty(*decays.shape[:3], self.value_dim, self.key_dim, device=self.pool.device)
         for size, layer, head in self._members(layers):
-            stored, decay = self._read(self._rows(self.first_rows[layers][layer, head], size, slots)), decays[layer, head]
+            stored, decay = (
+                self._read(self._rows(self.first_rows[layers][layer, head], size, slots)),
+                decays[layer, head],
+            )
             if size == uneven.DENSE:
                 states = stored.reshape(*stored.shape[:2], self.value_dim, self.key_dim) * decay[..., None, :]
             else:

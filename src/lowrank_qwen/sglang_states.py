@@ -270,13 +270,14 @@ class StoreGDNKernel(TritonGDNKernel):
 
 def install(
     name: str,
-    make_store: Callable[[torch.Tensor, PretrainedConfig], StateStore],
+    make_store: Callable[[torch.Tensor, PretrainedConfig, list[int]], StateStore],
     backend: type = GDNAttnBackend,
     kernel_type: type = StoreGDNKernel,
 ) -> None:
-    """Keep all Gated DeltaNet states of the model SGLang is about to load in `make_store(pool, config)`.
+    """Keep all Gated DeltaNet states of the model SGLang is about to load in `make_store(pool, config, layer_ids)`.
 
-    `config` is the text model's configuration (`linear_num_key_heads` and so on). Other kinds of linear attention
+    `config` is the text model's configuration (`linear_num_key_heads` and so on), `layer_ids` are the numbers of the layers
+    with states that this process holds. Other kinds of linear attention
     name their `backend` in SGLang and a `kernel_type` with the attributes of `StoreGDNKernel` (`sglang_kda.plugin`).
     """
 
@@ -289,7 +290,8 @@ def install(
         init(self, model_runner)
         if hasattr(self.state_pool, "state_store"):
             return  # the head that guesses shares the pool of the model, but has no recurrent states of its own
-        store = make_store(self.state_pool.mamba_cache.temporal, model_runner.model_config.hf_text_config)
+        config, layer_ids = model_runner.model_config.hf_text_config, self.state_pool.mamba_layer_ids
+        store = make_store(self.state_pool.mamba_cache.temporal, config, layer_ids)
         # Other kinds of pool clear their slots with a method of their own, which would skip `store.reset`.
         assert type(self.state_pool) is MambaPool, type(self.state_pool)
         self.state_pool.state_store = model_runner.state_store = store

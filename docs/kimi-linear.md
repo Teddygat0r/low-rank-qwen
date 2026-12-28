@@ -1,4 +1,6 @@
-# Low-rank states for Kimi Linear
+# Low-rank states for Kimi Linear, Kimi K3 and GLM-5.3-Flash
+
+Sections 1 to 5 are about Kimi Linear, section 6 about [Kimi K3 and GLM-5.3-Flash](#6-kimi-k3-and-glm-53-flash).
 
 Kimi Linear (`moonshotai/Kimi-Linear-48B-A3B-Instruct`) keeps one recurrent state of 128 x 128 numbers for each of 32
 heads in 20 of its 27 layers. This is Kimi Delta Attention, KDA (arXiv 2510.26692). It is Qwen3.5's Gated DeltaNet with one
@@ -157,12 +159,72 @@ At 256 requests our states take 0.96 ms of a step: 0.73 for reading and 0.23 for
 | SGLang CuteDSL, float32 | 0.274 | 1.20 | 4.41 | 8.62 |
 | **ours, average 16, bf16** | **0.082** | **0.160** | **0.487** | **0.842** |
 
+## 6. Kimi K3 and GLM-5.3-Flash
+
+Both use KDA too, with a lower bound of -5 for the gates:
+
+| | layers with states | heads | states per chat: 32-bit | 16-bit | ours, average 16 |
+|---|---:|---:|---:|---:|---:|
+| Kimi K3, K3.1 Pro | 69 of 93 | 96 | 414 MiB | 207 MiB | 84 MiB |
+| GLM-5.3-Flash | 34 of 45 | 64 | 136 MiB | 68 MiB | 28 MiB |
+
+(Computed from the configurations. K3.1 Pro has the same layers as K3, but its full-attention layers read only the 2,048 best
+tokens.)
+
+**Measuring ranks one layer at a time** (`lowrank_qwen/layerwise.py`). K3 has 1.6 TB of weights and does not fit on eight H200. So all
+texts go through layer 0, then layer 1, and so on; what goes into every layer waits in main memory. Then the gradients come back the same
+way, from the last layer to the first. The weights are read twice, and one GPU holds one layer. On Kimi Linear, which does
+fit on one GPU, this gives nearly the ranks of section 1 (83% of the states get the same one, from 8 texts instead of 22).
+
+- GLM's layers are those of transformers. Kimi's are our own, after the code in K3's repository.
+- K3.1's full-attention layers read all tokens here instead of the best 2,048. Up to that length it is the same. Ranks for K3.1 were
+  never measured.
+
+**Checks of the code**
+
+- Tiny random models of both families: logits and gradients equal those of transformers (`tests/test_layerwise.py`).
+- Kimi Linear, whole: KL 0.0027 against transformers, no more than the rounding floor of section 4 (job 26757).
+- The cut K3 and GLM against SGLang's dense server, an independent implementation: KL 0.0009 and 0.0005 (jobs 26764, 26773). For
+  servers K3 was also cut to 64 of its 896 experts per layer, because SGLang unpacks them to 16 bits.
+
+**Drift on the first layers**, KL divergence of the next token in nats, against the same cut model with dense states. The weights are the
+real ones: 5 layers of K3 (4 with states) and 6 of GLM (5 with states). The head reads what comes out after these layers, so the
+text is nonsense, but the states are those that the whole model has there.
+
+| | K3 | GLM-5.3-Flash |
+|---|---:|---:|
+| ours, average 16 | **0.0088 ± 0.0002** | **0.0004 ± 0.0000** |
+| ours, average 12 | 0.0142 ± 0.0004 | 0.0006 ± 0.0000 |
+| rank 16 everywhere | 0.1185 ± 0.0101 | 0.0020 ± 0.0001 |
+
+(`calibrate --check`, 8 texts of 2,048 tokens, the best cut there is, ranks from 8 other texts; jobs 26762 and 26758.) So K3 needs uneven ranks. The
+real kernels in bf16 (Triton) lose no more than the best cut: 0.0078 against 0.0078 for K3, 0.0003 against 0.0003 for GLM (4 texts of 512 tokens).
+
+**In the server**, 64 prompts, 48 tokens each, average 16, CUDA kernels. KL of the next token against SGLang's dense 32-bit server, up to
+the first word that differs:
+
+| | K3 | GLM-5.3-Flash |
+|---|---:|---:|
+| SGLang, 16-bit states | 0.0006 | 0.0003 |
+| ours, one GPU | 0.0018 | 0.0005 |
+| ours, heads split over two GPUs | 0.0017 | 0.0005 |
+| SGLang, 16-bit states, two GPUs | 0.0007 | 0.0006 |
+
+(Jobs 26763, 26767 and 26765.) Replaying 13 whole answers of K3 through the dense model gives 0.0027 for ours on one GPU and 0.0030 on two, against 0.0009 to
+0.0010 for SGLang's dense servers (job 26772). For GLM it is 0.00060 and 0.00030, against 0.00045 to 0.00048 (job 26773).
+
+**Two problems of SGLang 1.0.1.** On several H100 or H200 it compiles a kernel for exchanging data that lacks an include, and stops, with
+or without our states; `lowrank_qwen.serve` works around it. The first start with GLM compiles DeepGEMM kernels, which took about ten minutes.
+
+**Not known**: how the later layers behave, how the drift adds up over 69 layers, and whether answers stay right. That takes a machine
+that holds the whole model.
+
 ## Not done, not known
 
 - **Only GSM8K** and short prompts. Long answers and hard problems (HMMT, LiveCodeBench) are where low ranks hurt Qwen3.5 first. The
   drift here is about 0.007 above the floor, so they should be tested before anyone relies on this.
 - **Average 12 with weighted cuts** looks as good as average 16. Its write-back is not in the CUDA kernels, so it has no speed yet.
-- **Kimi K3** was not run. The store is tested with its 96 heads and its gate bound of -5 on random inputs only.
+- **Kimi K3 and GLM-5.3-Flash** ran only cut to their first layers (section 6).
 - **Not built**: int8, speculative decoding, reuse of prompts (the server needs `--disable-radix-cache`).
 - SGLang's buffered states (ReplaySSM) and its Helion kernel (not installed) were not timed.
 - The ranks come from 10 chats and 12 worked GSM8K answers of the training split. GSM8K is thus the friendliest test for them.

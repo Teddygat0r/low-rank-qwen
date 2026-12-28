@@ -189,3 +189,26 @@ def test_dense_step_is_the_model_rule():
         output, state = adaptive.dense_step(state, q[t] / 4, k[t], v[t], log_decay[t].exp(), beta[t])
         assert torch.allclose(output, expected[0, t], atol=1e-5)
     assert torch.allclose(state, final[0].mT, atol=1e-5)
+
+
+def test_ranks_for_the_heads_of_one_gpu(tmp_path):
+    """16 GPUs hold 6 of the 96 heads of Kimi K3 each: rows of 96 columns, with room for one dense state."""
+    layout = pytest.importorskip("lowrank_qwen.sglang_kda.store").layout
+    config, layers, heads = AdaptiveState.parse("adaptive-u16-bf16-w8-r16"), 5, 96
+    torch.save({"costs": {"output": decaying_costs(layers * heads)}}, tmp_path / "costs.pt")
+    whole, _ = layout(config, str(tmp_path / "costs.pt"), False, layers, heads)
+    assert whole.shape == (layers, heads) and whole.sum() <= 16 * layers * heads
+    for gpus in (2, 8, 16):
+        mine = heads // gpus
+        for gpu in range(gpus):
+            part = slice(1, 4), slice(gpu * mine, (gpu + 1) * mine)
+            columns, _ = layout(config, str(tmp_path / "costs.pt"), False, layers, heads, part)
+            assert columns.shape == (3, mine) and columns.sum() <= 16 * 3 * mine
+            assert (columns == uneven.DENSE).sum() <= 3 * (16 * mine // uneven.DENSE)
+            used = set()
+            for (row, start), size in zip(
+                uneven.places(columns, 16 * mine).view(-1, 2).tolist(), columns.flatten().tolist()
+            ):
+                cells = {(row, start + i) for i in range(size)}
+                assert not cells & used and start + size <= 16 * mine and start % size == 0
+                used |= cells

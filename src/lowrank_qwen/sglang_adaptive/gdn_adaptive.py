@@ -224,7 +224,7 @@ def _factored_cache_params(config: Qwen3NextConfig):
     return dataclasses.replace(params, shape=factored, dtype=dtype)
 
 
-def _make_store(pool: torch.Tensor, config: Qwen3NextConfig) -> sglang_states.StateStore:
+def _make_store(pool: torch.Tensor, config: Qwen3NextConfig, layer_ids: list[int]) -> sglang_states.StateStore:
     shape = (len(pool), config.linear_num_value_heads)
     sizes = (config.linear_num_key_heads, config.linear_value_head_dim, config.linear_key_head_dim)
     if CONFIG.uneven:

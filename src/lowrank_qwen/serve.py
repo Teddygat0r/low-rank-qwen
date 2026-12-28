@@ -1,7 +1,8 @@
-"""Serve a Qwen3.5 model with SGLang and per-request low-rank states.
+"""Serve Qwen3.5, Kimi K3 and K3.1, Kimi Linear or GLM-5.3-Flash with SGLang and per-request low-rank states.
 
     python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
     python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ranks.pt
+    python -m lowrank_qwen.serve --model-path zai-org/GLM-5.3-Flash --ranks glm.pt --tp-size 4
     python -m lowrank_qwen.serve --state adaptive-u16-bf16 --model-path Qwen/Qwen3.5-4B
     python -m lowrank_qwen.serve --state adaptive-r16-bf16 --model-path Qwen/Qwen3.5-27B
 
@@ -21,7 +22,7 @@ from pathlib import Path
 
 import torch
 
-from lowrank_qwen import uneven
+from lowrank_qwen import layerwise, uneven
 from lowrank_qwen.adaptive import AdaptiveState
 
 DEFAULT_STATE = "adaptive-u16-int8-w8-r16"
@@ -31,7 +32,11 @@ WITH_GUESSING = "adaptive-u16-int8-w12-r16"
 WITHOUT_CUDA = "adaptive-u16-bf16"
 """Average rank 16 too, but written back at every token, by Triton kernels, which are compiled for the GPU at hand."""
 
-PLUGIN = "lowrank_qwen.sglang_adaptive"
+KDA_STATE = "adaptive-u16-bf16-w8-r16"
+"""The default for models with Kimi Delta Attention. int8 is not built for them."""
+
+PLUGIN, KDA_PLUGIN = "lowrank_qwen.sglang_adaptive", "lowrank_qwen.sglang_kda"
+MODULES = {PLUGIN: "gdn_adaptive", KDA_PLUGIN: "plugin"}
 
 RECORDED_CHATS = 512
 """SGLang records its decode steps in advance (as CUDA graphs) for up to 256 chats at once, unless told otherwise. With
@@ -69,6 +74,14 @@ def cuda_kernels(config: AdaptiveState, guessing: bool) -> str:
     return "decode,fold" if config.period in (4, 8) else ""
 
 
+def has_kda(model: str) -> bool:
+    """Whether the states of `model` are those of Kimi Delta Attention. If its configuration cannot be read, the name decides."""
+    try:
+        return layerwise.read_config(model).get("model_type") in layerwise.KDA_MODELS
+    except (OSError, ValueError):  # no such model, or no network; SGLang will say what is wrong
+        return any(name in model.lower() for name in ("kimi-k3", "kimi-linear", "glm-5.3-flash"))
+
+
 class Options:
     """The user's options for SGLang, with their first values. Those in a `--config` file count too."""
 
@@ -102,19 +115,26 @@ def server_command(
     """
     options = Options(extra)
     guessing = options.get("--speculative-algorithm") is not None
-    if state is None:
+    kda = has_kda(model)
+    if state is None and kda:
+        state = KDA_STATE
+    elif state is None:
         # SGLang checks 4 tokens if nothing else is asked for. With 2, the kernel cannot read 12 rows.
         four = options.get("--speculative-num-draft-tokens") in (None, "4")
         state = WITH_GUESSING if guessing and four else DEFAULT_STATE
     config = AdaptiveState.parse(state)
     if config is None:
         raise ValueError(f"{state!r} is not a state format, expected a name like {DEFAULT_STATE}")
-    if "kimi" in model.lower():  # this plug-in would leave its states as they are and say nothing
-        raise ValueError("Kimi Linear needs another plug-in, see docs/kimi-linear.md")
+    if kda and (config.rule != "weakest" or config.period not in (4, 8) or config.dtype == torch.int8):
+        raise ValueError(f"{state} is not built for this kind of model, use {KDA_STATE}")
+    if kda and guessing:
+        raise ValueError("guessing ahead (speculative decoding) is not built for this kind of model")
     environment = {
-        "SGLANG_EXTERNAL_MODEL_PACKAGE": PLUGIN,
+        "SGLANG_EXTERNAL_MODEL_PACKAGE": KDA_PLUGIN if kda else PLUGIN,
         "LOWRANK_QWEN_ADAPTIVE": state,
         "LOWRANK_QWEN_CUDA": cuda_kernels(config, guessing),
+        # On several H100 or H200, SGLang 1.0.1 compiles a kernel that uses `assert` without including it.
+        "NVCC_APPEND_FLAGS": f"{os.environ.get('NVCC_APPEND_FLAGS', '')} -include cassert".strip(),
     }
     if ranks and not config.uneven:
         raise ValueError(f"{state} gives every state the same rank, so it takes no file with ranks")
@@ -128,7 +148,12 @@ def server_command(
     if config.rule == "svd":  # its solver cannot be recorded into a CUDA graph
         flags += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
     trusted = 1 <= int(options.get("--chunked-prefill-size") or 8192) <= FLASHINFER_TOKENS
-    if environment["LOWRANK_QWEN_CUDA"] and trusted and all(options.get(o) is None for o in SETS_PROMPT_KERNEL):
+    if (
+        environment["LOWRANK_QWEN_CUDA"]
+        and not kda
+        and trusted
+        and all(options.get(o) is None for o in SETS_PROMPT_KERNEL)
+    ):
         # These need an H100 or H200 anyway. SGLang chooses this kernel there by itself, but only for float32 states. It
         # does not know that ours are float32 while a prompt is read.
         flags += ["--linear-attn-prefill-backend", "flashinfer"]
@@ -157,9 +182,14 @@ def main() -> None:
         try:
             check_machine()
         except RuntimeError as error:
-            parser.error(f"cannot serve {state}: {error}. Without these kernels: --state {WITHOUT_CUDA}")
+            if environment["SGLANG_EXTERNAL_MODEL_PACKAGE"] == KDA_PLUGIN:
+                print(f"Triton kernels instead of the faster ones in CUDA: {error}", flush=True)
+                os.environ["LOWRANK_QWEN_CUDA"] = ""
+            else:
+                parser.error(f"cannot serve {state}: {error}. Without these kernels: --state {WITHOUT_CUDA}")
     # SGLang only warns when a plug-in fails to import, and then serves dense states. Fail here instead.
-    importlib.import_module(f"{PLUGIN}.gdn_adaptive")
+    plugin = environment["SGLANG_EXTERNAL_MODEL_PACKAGE"]
+    importlib.import_module(f"{plugin}.{MODULES[plugin]}")
     ranks = environment.get("LOWRANK_QWEN_RANKS")
     print(f"State format: {state}" + (f", ranks from {ranks}" if ranks else ""), flush=True)
     os.execv(command[0], command)

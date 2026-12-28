@@ -1,10 +1,10 @@
-"""SGLang plug-in: the recurrent states of Kimi Delta Attention (Kimi Linear) as per-request low-rank factors.
+"""SGLang plug-in: the recurrent states of Kimi Delta Attention as per-request low-rank factors.
 
-Start the server with
+For Kimi Linear, Kimi K3 and K3.1, and GLM-5.3-Flash. `python -m lowrank_qwen.serve` sets all of this:
 
     SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_kda
     LOWRANK_QWEN_ADAPTIVE=adaptive-u16-bf16-w8-r16
-    LOWRANK_QWEN_RANKS=artifacts/ranks/Kimi-Linear-48B-A3B-Instruct.pt
+    LOWRANK_QWEN_RANKS=artifacts/ranks/Kimi-K3.pt
     ... --disable-radix-cache
 
 With LOWRANK_QWEN_CUDA=decode,fold the CUDA kernels of `sglang_adaptive.cuda` run instead of Triton's (bfloat16 only).
@@ -16,21 +16,24 @@ The counterpart of `sglang_adaptive.gdn_adaptive` for Qwen3.5, with the same nam
 uneven ones (`store`). `adaptive-r128-w8` cuts nothing off, and `adaptive-r64-...` keeps every state dense
 next to its buffer: both must answer like the dense model.
 
-Kimi K3 has more heads and a lower bound on its gates. Both are read from the model's configuration, but only Kimi
-Linear has been run.
+The number of heads and the lower bound on the gates (K3, GLM) come from the model's configuration. If several GPUs share the
+model, each holds the states of some heads (`--tp-size`) or layers (`--pp-size`) and finds their ranks in the same file.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import os
 
 import torch
 from sglang.kernels.ops.attention.fla.kda import chunk_kda
-from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.configs.glm5_next import Glm5NextTextConfig
+from sglang.srt.configs.kimi_linear import KimiLinearConfig  # also the text model of Kimi K3 and K3.1
 from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
+from sglang.srt.runtime_context import linear_attn_tp_rank, linear_attn_tp_size
 
 from lowrank_qwen import sglang_states
 from lowrank_qwen.adaptive import AdaptiveState
@@ -86,27 +89,42 @@ class StoreKDAKernel(TritonKDAKernel):
         raise NotImplementedError("speculative decoding is not supported with a custom state format")
 
 
-_dense_cache_params = KimiLinearConfig.mamba2_cache_params.fget
-
-
-def _factored_cache_params(config: KimiLinearConfig):
+def _factored_cache_params(dense_cache_params, config):
     """State-pool layout holding the factors of every state and its buffer."""
-    params = _dense_cache_params(config)
+    params = dense_cache_params(config)
     heads, value_dim, key_dim = params.shape.temporal
     shape = dataclasses.replace(params.shape, temporal=(heads, value_dim + key_dim, CONFIG.columns))
-    return dataclasses.replace(
-        params, shape=shape, dtype=dataclasses.replace(params.dtype, temporal=CONFIG.dtype)
-    )
+    return dataclasses.replace(params, shape=shape, dtype=dataclasses.replace(params.dtype, temporal=CONFIG.dtype))
 
 
-def _make_store(pool: torch.Tensor, config: KimiLinearConfig) -> KdaStore:
-    heads, dim = config.linear_attn_config["num_heads"], config.linear_attn_config["head_dim"]
-    columns, weights = layout(CONFIG, os.environ.get(RANKS_ENV, ""), WEIGHTED, len(pool), heads)
+def _make_store(pool: torch.Tensor, config: KimiLinearConfig | Glm5NextTextConfig, layer_ids: list[int]) -> KdaStore:
+    all_heads, dim = config.linear_attn_config["num_heads"], config.linear_attn_config["head_dim"]
+    heads, all_layers = all_heads // linear_attn_tp_size(), config.linear_layer_ids
+    first_head, first_layer = heads * linear_attn_tp_rank(), all_layers.index(layer_ids[0])
+    part = slice(first_layer, first_layer + len(layer_ids)), slice(first_head, first_head + heads)
+    assert all_layers[part[0]] == layer_ids and len(pool) == len(layer_ids), (all_layers, layer_ids)
+    columns, weights = layout(CONFIG, os.environ.get(RANKS_ENV, ""), WEIGHTED, len(all_layers), all_heads, part)
     gate_bound = config.linear_attn_config.get("gate_lower_bound")
     logging.getLogger(__name__).info("Kernels in plain CUDA: %s", ", ".join(sorted(cuda.ENABLED)) or "none")
     return KdaStore(pool, heads, dim, dim, columns, CONFIG.period, gate_bound, weights)
 
 
-KimiLinearConfig.mamba2_cache_params = property(_factored_cache_params)
-KDAAttnBackend.supports_prefill_graph_extend = lambda self: False  # see the same line for Qwen in `sglang_states.install`
+def _without_fused_decode(forward_decode):
+    """SGLang has a kernel for K3 and GLM that also does the convolution before the states and the norm after them, on dense
+    states. A layer offers it the gates of that norm; if nobody takes them, the layer computes the norm itself."""
+
+    @functools.wraps(forward_decode)
+    def decode(self, layer, *args, **kwargs):
+        layer._k3_onorm_gate = None
+        return forward_decode(self, layer, *args, **kwargs)
+
+    return decode
+
+
+for _config in KimiLinearConfig, Glm5NextTextConfig:
+    _config.mamba2_cache_params = property(functools.partial(_factored_cache_params, _config.mamba2_cache_params.fget))
+KDAAttnBackend.forward_decode = _without_fused_decode(KDAAttnBackend.forward_decode)
+KDAAttnBackend.supports_prefill_graph_extend = lambda self: (
+    False
+)  # see the same line for Qwen in `sglang_states.install`
 sglang_states.install(CONFIG.name + (", weighted" if WEIGHTED else ""), _make_store, KDAAttnBackend, StoreKDAKernel)

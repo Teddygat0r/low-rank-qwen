@@ -22,26 +22,26 @@ CONFIG_ENV, SPECTRA_ENV = "LOWRANK_QWEN_BASELINE", "LOWRANK_QWEN_SPECTRA"
 # The stores are imported when used: LeapQuant's needs packages only its own environment has.
 
 
-def _record_spectra(pool, config):
+def _record_spectra(pool, config, layer_ids):
     from lowrank_qwen.sglang_baselines.spectra_recorder import SpectraRecorder
 
     return SpectraRecorder(pool, config.linear_num_key_heads, os.environ[SPECTRA_ENV])
 
 
-def _sinkstate(pool, config):
+def _sinkstate(pool, config, layer_ids):
     from lowrank_qwen.sglang_baselines.buffered import SinkStateStore
 
     return SinkStateStore(pool, config.linear_num_key_heads)
 
 
-def _fastrebase(pool, config):
+def _fastrebase(pool, config, layer_ids):
     from lowrank_qwen.sglang_baselines.buffered import FastRebaseStore
 
     ranks = calibrated_ranks(Spectra.load(os.environ[SPECTRA_ENV]))
     return FastRebaseStore(pool, config.linear_num_key_heads, ranks)
 
 
-def _leapquant(pool, config):
+def _leapquant(pool, config, layer_ids):
     from lowrank_qwen.sglang_baselines.leapquant_store import LeapQuantStore
 
     return LeapQuantStore(pool, config.linear_num_key_heads)

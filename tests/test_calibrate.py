@@ -41,6 +41,7 @@ def test_models_that_cannot_be_calibrated_are_refused():
 def test_calibrate_writes_what_the_server_reads(tiny_model, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(calibrate.AutoConfig, "from_pretrained", lambda path: configuration())
+    monkeypatch.setattr(calibrate.layerwise, "read_config", lambda path: {"model_type": "qwen3_5"})
     forwards = [layer.forward for layer in tiny_model.model.layers]
     monkeypatch.setattr(calibrate, "load_model", lambda path: (tiny_model, Letters()))
     try:

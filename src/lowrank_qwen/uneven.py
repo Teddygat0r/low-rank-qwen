@@ -60,7 +60,9 @@ def ranks_for(period: int, rank_16: bool = False) -> tuple[int, ...]:
     return (4, 8) if 1 < period <= 8 and not rank_16 else RANKS
 
 
-def allocate(cost: torch.Tensor, average: int, ranks: tuple[int, ...] = RANKS) -> torch.Tensor:
+def allocate(
+    cost: torch.Tensor, average: int, ranks: tuple[int, ...] = RANKS, most_dense: int | None = None
+) -> torch.Tensor:
     """Columns for every state, `average` per state in total, with a small summed cost.
 
     `cost` `[states, 129]` holds the cost of every state at ranks 0 to 128. Returns
@@ -69,9 +71,13 @@ def allocate(cost: torch.Tensor, average: int, ranks: tuple[int, ...] = RANKS) -
     With a fixed price per column every state picks its own best rank, and that choice is optimal
     for the number of columns it adds up to. The price is raised until the memory suffices; what
     is then left over goes to the states where it saves most per column.
+
+    At most `most_dense` states stay dense, if given: those that lose most at the highest rank.
     """
     columns = torch.tensor([*ranks, DENSE])
     cost = torch.cat([cost[:, list(ranks)], torch.zeros_like(cost[:, :1])], dim=1).double()
+    if most_dense is not None:
+        cost[cost[:, -2].argsort(descending=True, stable=True)[most_dense:], -1] = torch.inf
     budget = average * len(cost)
     if budget < len(cost) * ranks[0]:
         raise ValueError(f"at least {ranks[0]} columns per state are needed, got {average}")
@@ -79,7 +85,7 @@ def allocate(cost: torch.Tensor, average: int, ranks: tuple[int, ...] = RANKS) -
     def choice(price: float) -> torch.Tensor:
         return (cost + price * columns).argmin(dim=1)
 
-    cheap, dear = 0.0, 1.0 + 2 * cost.max().item()
+    cheap, dear = 0.0, 1.0 + 2 * cost[cost.isfinite()].max().item()
     for _ in range(100):
         price = (cheap + dear) / 2 if cheap == 0 and dear > 1e-30 else (cheap * dear) ** 0.5
         if columns[choice(price)].sum() > budget:
@@ -129,18 +135,17 @@ def places(columns: torch.Tensor, row_size: int) -> torch.Tensor:
 
     Layers need different amounts, but the pool has rows of one size, so a state may sit in
     another layer's row. Returns the row and the first column of every state, `[layers, heads, 2]`.
-    Putting the largest first leaves no gaps if every size divides all larger ones and the row.
+    The largest go first, each into the first row with room for it. That leaves no gaps if every size divides all larger
+    ones, and all but dense states divide the row. A row that is no multiple of `DENSE` holds fewer dense
+    states than its size suggests (`allocate`: `most_dense`).
     """
-    assert row_size % DENSE == 0, row_size
     result = torch.zeros(*columns.shape, 2, dtype=torch.long)
-    sizes = columns.flatten()
-    row = column = 0
+    sizes, used = columns.flatten(), [0] * columns.shape[0]
     for index in sizes.argsort(descending=True, stable=True).tolist():
         size = int(sizes[index])
-        if column + size > row_size:
-            row, column = row + 1, 0
-        if row == columns.shape[0]:
+        row = next((row for row, taken in enumerate(used) if taken + size <= row_size), None)
+        if row is None:
             raise ValueError(f"{sizes.sum()} columns do not fit into {columns.shape[0]} rows of {row_size}")
-        result.view(-1, 2)[index] = torch.tensor([row, column])
-        column += size
+        result.view(-1, 2)[index] = torch.tensor([row, used[row]])
+        used[row] += size
     return result

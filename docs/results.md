@@ -1437,7 +1437,7 @@ ahead (MTP) is not supported.
   ranks lose nothing on HMMT holds to about 2 points at average 16 and 4 points at average 12 when states are cut
   at every token: 63 problems and 3 runs per model cannot show less. For the default, cut every 8 tokens, it holds to about 3
   points on the 9B and 4 on the 4B, where about 4 points more answers also stay unfinished.
-- Kimi Linear was tested only on short math.
+- Kimi Linear was tested only on short math, Kimi K3 and GLM-5.3-Flash only cut to their first layers.
 - Uneven ranks are calibrated per model, on the 4B, 9B, 27B and Qwen4-35B-A3B so far, and only built for `weakest`.
 - Carrying the compressed state across turns costs a little accuracy (table above). Reading
   the chat again avoids the recall loss and part of the math loss (all of it at rank 16), at
@@ -1665,7 +1665,8 @@ Things that differ from the paper and may explain part of the gap:
 | `src/lowrank_qwen/uneven.py`, `ranks/` | uneven ranks: choosing them from the calibrated costs, and where each state goes in the pool; the costs of the 4B and the 9B |
 | `src/lowrank_qwen/sglang_adaptive/` | SGLang plug-in, per-request factors: `gdn_adaptive.py` (state pool, prefill, decode), `kernels.py` (fused Triton kernels), `delayed.py` (the same with a buffer), `guessing.py` (several tokens per step) and `cuda/` (the kernels of both, and the one that compresses after a prompt, in plain CUDA) |
 | `src/lowrank_qwen/sglang_states.py` | what all per-request plug-ins share: the hooks into SGLang and the `StateStore` interface of a state format |
-| `src/lowrank_qwen/kda.py`, `sglang_kda/` | per-request factors for the KDA states of Kimi Linear: reference in PyTorch, store, SGLang plug-in |
+| `src/lowrank_qwen/kda.py`, `sglang_kda/` | per-request factors for KDA states (Kimi Linear, K3, GLM-5.3-Flash): reference in PyTorch, store, SGLang plug-in |
+| `src/lowrank_qwen/layerwise.py` | Kimi and GLM read from disk one layer at a time, to measure ranks on one GPU |
 | `src/lowrank_qwen/sglang_baselines/` | SGLang plug-in, published methods: `buffered.py` and `kernels.py` (SinkState, FastRebase), `leapquant_store.py`, `spectra_recorder.py` |
 | `src/lowrank_qwen/spectra.py`, `formats.py` | recorded singular values, the ranks that follow; size and memory traffic of every format |
 | `src/lowrank_qwen/data.py` | calibration text, benchmarks, the long-chat scenario, answer grading |

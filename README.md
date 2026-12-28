@@ -1,6 +1,18 @@
 # low-rank-qwen
 
-Smaller recurrent states for **Qwen3.5**, served with [SGLang](https://github.com/sgl-project/sglang).
+Smaller recurrent states for **Qwen3.5**, **Kimi K3** and **GLM-5.3-Flash**, served with
+[SGLang](https://github.com/sgl-project/sglang).
+
+**Any of these models takes two commands**: one measures which rank every state needs, the other serves with these ranks.
+
+```bash
+uv run python -m lowrank_qwen.calibrate --model-path zai-org/GLM-5.3-Flash --out ranks.pt --check
+uv run python -m lowrank_qwen.serve     --model-path zai-org/GLM-5.3-Flash --ranks ranks.pt --tp-size 4
+```
+
+Measuring needs **one GPU, even for Kimi K3** with its 1.6 TB: the model is read from disk one layer at a time
+([more](#kimi-k3-and-glm-53-flash)). For Qwen3.5-4B and 9B the ranks come with the package. K3 and GLM are tested only on
+their first layers so far.
 
 Three quarters of Qwen3.5's layers are Gated DeltaNet layers, a kind of linear attention. They keep a fixed-size
 memory, the *recurrent state*, instead of a growing key-value cache: 48 MiB per chat on Qwen3.5-4B and 9B, all of it
@@ -64,9 +76,31 @@ says `Kernels in plain CUDA: decode, fold` and `Gated DeltaNet state format acti
 *Rank 16 on average* means that every state gets the rank it needs: 4, 8 or 16, and the most demanding ones stay
 uncompressed. The ranks for the 4B and the 9B come with the package.
 
+### Kimi K3 and GLM-5.3-Flash
+
+The two commands above work for Kimi K3, Kimi Linear and GLM-5.3-Flash. Kimi needs `--trust-remote-code` in both, because
+its tokenizer is Python code in the model's repository. We do not ship ranks for these models. Kimi K3.1 Pro has the same layers
+as K3 and is accepted too, but we have not run it.
+
+- **Try it first on a few layers**: `--layers 5` takes minutes instead of hours and reads only the first files. Its ranks are for
+  a model cut the same way (`scripts/cut_model.py`), not for the whole one.
+- **`--check`** then compares low-rank with uncompressed states on other texts and prints how far the next-word probabilities
+  move (KL divergence, 0 = not at all).
+- **What it needs**: one GPU, tested on an H200 (K3 used 82 GiB of it), the weights on disk (K3 1.6 TB, GLM 330 GB), and about 170 GiB
+  of main memory for K3 or 150 for GLM. With the default 24 texts, expect about 5 hours for K3 and 2 for GLM. That is
+  extrapolated from the first layers; `--count 8` takes roughly a third.
+- The states are kept in 16-bit numbers (`adaptive-u16-bf16-w8-r16`): 84 MiB per chat for K3 instead of 414,
+  and 28 MiB for GLM instead of 136. 8-bit numbers and guessing ahead are not built for these models.
+- **Tested only on the first layers**, never on a whole K3 or GLM: 5 layers of K3 and 6 of GLM, with the
+  real weights. With the chosen ranks the KL divergence is 0.009 nats per token for K3 (0.12 with rank 16 everywhere) and
+  0.0004 for GLM (0.0020). No benchmark and no long answers yet, so run one before you rely on it. [docs/kimi-linear.md](docs/kimi-linear.md#6-kimi-k3-and-glm-53-flash) has the details.
+- **Serving all of K3 takes many GPUs.** On an H200, SGLang 1.0.1 unpacks K3's 4-bit experts to 16 bits, 55 GiB per layer. GLM should fit on
+  four H200 by its size; we have not tried.
+- From Python: `lowrank_qwen.calibrate.calibrate(model_path, layers=5)`, then `check(model_path, path)`.
+
 ### Your own model
 
-For another model, or a fine-tuned one, measure it once on a GPU (4 minutes for the 0.8B, 6 for the 4B, 12 for the 27B on an
+For another Qwen3.5, or a fine-tuned one, measure it once on a GPU (4 minutes for the 0.8B, 6 for the 4B, 12 for the 27B on an
 H200):
 
 ```bash
@@ -141,8 +175,8 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
 - No reuse of prompts that share a beginning (the launcher passes `--disable-radix-cache`).
 - Every chat still has an uncompressed state while its prompt is processed.
 - Over the 4B, 9B, 27B and Qwen4, ours solves 1.7 ± 2.9 points fewer HMMT problems than uncompressed states: within chance, but a small
-  loss is possible. Kimi Linear was tested only on short math, and does not run with
-  `lowrank_qwen.serve` yet, see [docs/kimi-linear.md](docs/kimi-linear.md).
+  loss is possible. Kimi Linear was tested only on short math, Kimi K3 and GLM-5.3-Flash only
+  [on their first layers](#kimi-k3-and-glm-53-flash).
 - Tested on math, code and long chats, in English. In texts of 64,000 tokens the 4B finds and counts things as well as uncompressed
   ([RULER](docs/results.md#long-texts-ruler)), but that is an easy test. Understanding long documents, and other languages, are untested.
 - The batch scripts in `slurm/` ask Slurm for one GPU and nothing else. Choose a partition with `export SBATCH_PARTITION=...`; other

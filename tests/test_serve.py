@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from lowrank_qwen.serve import DEFAULT_STATE, WITH_GUESSING, WITHOUT_CUDA, server_command
+from lowrank_qwen.serve import DEFAULT_STATE, KDA_PLUGIN, KDA_STATE, WITH_GUESSING, WITHOUT_CUDA, server_command
 from lowrank_qwen.sglang_adaptive.cuda import launch
 
 
@@ -127,8 +127,26 @@ def test_unknown_formats_and_uncalibrated_models_are_refused(tmp_path, monkeypat
         server_command("dense", "Qwen/Qwen3.5-4B", [])
     with pytest.raises(FileNotFoundError, match="lowrank_qwen.calibrate"):
         server_command(DEFAULT_STATE, "Qwen/Qwen3.5-27B", [])
-    with pytest.raises(ValueError, match="another plug-in"):
-        server_command("adaptive-r16-bf16", "moonshotai/Kimi-Linear-48B-A3B-Instruct", [])
+
+
+def test_models_with_kimi_delta_attention(tmp_path):
+    ranks = tmp_path / "ranks.pt"
+    ranks.touch()
+    for kind in ("kimi_k3", "kimi_k31", "kimi_linear", "glm5_next"):
+        model = tmp_path / kind
+        model.mkdir()
+        (model / "config.json").write_text(f'{{"model_type": "{kind}"}}')
+        environment, command = server_command(None, str(model), ["--tp-size", "8"], ranks)
+        assert environment["SGLANG_EXTERNAL_MODEL_PACKAGE"] == KDA_PLUGIN
+        assert environment["LOWRANK_QWEN_ADAPTIVE"] == KDA_STATE and environment["LOWRANK_QWEN_CUDA"] == "decode,fold"
+        assert environment["LOWRANK_QWEN_RANKS"] == str(ranks) and command[-2:] == ["--tp-size", "8"]
+        assert command[command.index("--mamba-ssm-dtype") + 1] == "bfloat16"
+        assert "--disable-radix-cache" in command and "--linear-attn-prefill-backend" not in command
+        for state in (DEFAULT_STATE, WITHOUT_CUDA, "adaptive-u16-bf16-w16"):
+            with pytest.raises(ValueError, match="not built for this kind of model"):
+                server_command(state, str(model), [], ranks)
+        with pytest.raises(ValueError, match="guessing ahead"):
+            server_command(None, str(model), ["--speculative-algorithm", "NEXTN"], ranks)
 
 
 def test_ranks_of_the_user(tmp_path):

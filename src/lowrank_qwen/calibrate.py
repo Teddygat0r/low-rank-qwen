@@ -2,9 +2,13 @@
 
     python -m lowrank_qwen.calibrate --model-path my-org/my-qwen3.5 --out my-ranks.pt
     python -m lowrank_qwen.calibrate --model-path my-org/my-qwen3.5 --texts my-texts.jsonl --out my-ranks.pt
+    python -m lowrank_qwen.calibrate --model-path zai-org/GLM-5.3-Flash --check
     python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ranks.pt
 
-Needs one GPU that holds the model, and 4 to 12 minutes. From Python: `calibrate(model_path, texts)`.
+Qwen3.5 needs one GPU that holds the model, and 4 to 12 minutes. Kimi K3 and K3.1, Kimi Linear and GLM-5.3-Flash are read from disk one
+layer at a time (`lowrank_qwen.layerwise`): one GPU is enough, whatever their size. `--check` then measures how far the
+ranks move the output on other texts, and `--layers 5` does everything on the first 5 layers only, as a quick trial.
+From Python: `calibrate(model_path, texts)`.
 
 The file holds the cost of every state at every rank, not the ranks themselves: `uneven.allocate` picks
 those when the server starts. So one calibration serves every average rank and every write-back period.
@@ -36,9 +40,10 @@ import torch
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig
 
-from lowrank_qwen import uneven
+from lowrank_qwen import layerwise, uneven
 from lowrank_qwen.data import text_sequences
 from lowrank_qwen.hf_reference import l2norm, linear_attention_layers, load_model
+from lowrank_qwen.layerwise import suffix_sums
 
 REASONING = Path(__file__).parent / "calibration" / "gsm8k_reasoning.jsonl"
 """Answers of the dense Qwen3.5-4B, in reasoning mode, to problems of the GSM8K test set: `prompt` and `response`."""
@@ -55,7 +60,7 @@ def check_model(config) -> None:
         raise ValueError("uneven ranks need states of 128 x 128 numbers per head")
 
 
-def reasoning_texts(tokenizer, count: int, length: int) -> list[torch.Tensor]:
+def reasoning_texts(tokenizer, count: int, length: int, qwen: bool = True) -> list[torch.Tensor]:
     """The answers in `REASONING` with their questions, joined to `count` texts of `length` tokens."""
     texts, ids = [], []
     for line in REASONING.read_text().splitlines():
@@ -63,20 +68,26 @@ def reasoning_texts(tokenizer, count: int, length: int) -> list[torch.Tensor]:
             break
         answer = json.loads(line)
         chat = [{"role": "user", "content": answer["prompt"]}]
-        text = tokenizer.apply_chat_template(chat, tokenize=False, add_generation_prompt=True, enable_thinking=True)
-        ids += tokenizer(text + answer["response"] + "<|im_end|>\n", add_special_tokens=False).input_ids
-        if len(ids) >= length:
+        if qwen:
+            text = tokenizer.apply_chat_template(chat, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+            text += answer["response"] + "<|im_end|>\n"
+        else:  # other models mark their thoughts in other ways, or leave them out of a finished answer
+            said = answer["response"].replace("<think>", "").replace("</think>", "").strip()
+            chat += [{"role": "assistant", "content": said}]
+            text = tokenizer.apply_chat_template(chat, tokenize=False, add_generation_prompt=False)
+        ids += tokenizer(text, add_special_tokens=False).input_ids
+        while len(ids) >= length and len(texts) < count:
             texts.append(torch.tensor(ids[:length]))
-            ids = []
+            ids = [] if qwen else ids[length:]  # the shipped ranks for Qwen come from the starts of answers only
     if len(texts) < count:
         raise ValueError(f"the shipped answers only fill {len(texts)} texts of {length} tokens, not {count}")
     return texts
 
 
-def default_texts(tokenizer, count: int, length: int) -> list[torch.Tensor]:
+def default_texts(tokenizer, count: int, length: int, qwen: bool = True) -> list[torch.Tensor]:
     """What the shipped ranks were measured on: half long chats (UltraChat, downloaded), half worked math problems."""
     chats = text_sequences(tokenizer, "longchat", count - count // 2, length, seed=0, split="train")
-    return [*chats, *reasoning_texts(tokenizer, count // 2, length)]
+    return [*chats, *reasoning_texts(tokenizer, count // 2, length, qwen)]
 
 
 def own_texts(tokenizer, texts: Iterable[str], count: int, length: int) -> list[torch.Tensor]:
@@ -92,11 +103,6 @@ def own_texts(tokenizer, texts: Iterable[str], count: int, length: int) -> list[
     if not pieces:
         raise ValueError(f"the texts have {len(ids)} tokens together, at least {length} are needed")
     return pieces
-
-
-def suffix_sums(x: torch.Tensor) -> torch.Tensor:
-    """What is left from every position on: `[..., n]` to `[..., n + 1]`, the last being 0."""
-    return torch.nn.functional.pad(x.flip(-1).cumsum(-1).flip(-1), (0, 1))
 
 
 def save_memory(model) -> None:
@@ -200,6 +206,8 @@ def calibrate(
     every: int = 64,
     draws: int = 4,
     seed: int = 0,
+    layers: int | None = None,
+    trust_remote_code: bool = False,
 ) -> Path:
     """Measure the costs of the model at `model_path` (a folder or a Hugging Face name) and return the file they are in.
 
@@ -207,25 +215,69 @@ def calibrate(
     `count` pieces of `length` tokens are read, and the states are looked at after every `every` tokens.
     More `draws` (see `costs_of`) make the result depend less on `seed` and take longer.
     `out` is `artifacts/ranks/<model>.pt` unless given, where `lowrank_qwen.serve` finds it by itself.
+    `layers` cuts a model with KDA states after so many layers. Such ranks only fit a checkpoint that was cut the same way
+    (`scripts/cut_model.py`). `trust_remote_code` lets Kimi's tokenizer run, which is Python code in the model's repository.
     """
     if length <= every:
         raise ValueError(f"texts of {length} tokens have no position to measure every {every} tokens")
-    check_model(AutoConfig.from_pretrained(model_path))
     out = Path(out) if out else uneven.calibrated_file(model_path)
-    model, tokenizer = load_model(model_path)
-    model.requires_grad_(False)
-    save_memory(model)
-    pieces = own_texts(tokenizer, texts, count, length) if texts else default_texts(tokenizer, count, length)
-    results = []
-    for n, piece in enumerate(pieces):
-        torch.manual_seed(1000 * seed + n)  # for the tokens that `costs_of` draws
-        result = costs_of(model, piece.to(model.device), every, draws)
-        results.append({k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in result.items()})
-        print(f"text {n + 1} of {len(pieces)} done", flush=True)
+    kda = layerwise.read_config(model_path).get("model_type") in layerwise.KDA_MODELS
+    if kda:
+        tokenizer, model = (
+            layerwise.load_tokenizer(model_path, trust_remote_code),
+            layerwise.open_model(model_path, layers),
+        )
+    else:
+        if layers:
+            raise ValueError("only models with KDA states can be cut after some layers")
+        check_model(AutoConfig.from_pretrained(model_path))
+        model, tokenizer = load_model(model_path)
+        model.requires_grad_(False)
+        save_memory(model)
+    pieces = own_texts(tokenizer, texts, count, length) if texts else default_texts(tokenizer, count, length, not kda)
+    if kda:
+        results = layerwise.measure(model, pieces, every, draws, seed)
+    else:
+        results = []
+        for n, piece in enumerate(pieces):
+            torch.manual_seed(1000 * seed + n)  # for the tokens that `costs_of` draws
+            result = costs_of(model, piece.to(model.device), every, draws)
+            results.append({k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in result.items()})
+            print(f"text {n + 1} of {len(pieces)} done", flush=True)
     costs = {k: v.float() for k, v in average(results).items()}
     out.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"costs": costs, "model": str(model_path), "texts": len(pieces), "length": length}, out)
+    saved = {"costs": costs, "model": str(model_path), "texts": len(pieces), "length": length}
+    torch.save(saved | ({"layers": model.layers} if kda else {}), out)
     return out
+
+
+def check(
+    model_path: str,
+    ranks: str | Path,
+    *,
+    count: int = 4,
+    length: int = 2048,
+    period: int = 8,
+    trust_remote_code: bool = False,
+) -> dict[str, torch.Tensor]:
+    """How far low-rank states move the output of a model with KDA states: KL divergence in nats per token.
+
+    Returns `[texts]` for the ranks in the file `ranks` at averages of 16 and 12, and for rank 16 everywhere, on
+    `count` held-out chats and as many held-out math texts. States are cut back every `period` tokens from the first
+    token on, by the best cut there is. The server's faster cut and its 16-bit numbers come on top of that.
+    """
+    from lowrank_qwen.kda_reference import cut_every
+
+    saved = torch.load(ranks, weights_only=True)
+    model, tokenizer = (
+        layerwise.open_model(model_path, saved["layers"]),
+        layerwise.load_tokenizer(model_path, trust_remote_code),
+    )
+    shape, cost = (len(model.kda_layers), model.heads), saved["costs"]["output"]
+    columns = {f"average {n}": uneven.allocate(cost, n).view(shape) for n in (16, 12)}
+    columns["rank 16 everywhere"] = torch.full(shape, 16)
+    texts = [t for kind in ("longchat", "gsm8k") for t in text_sequences(tokenizer, kind, count, length, 1, "test")]
+    return layerwise.drift(model, texts, {name: cut_every(period, ranks) for name, ranks in columns.items()})
 
 
 def summary(path: str | Path) -> str:
@@ -250,15 +302,30 @@ def main() -> None:
     parser.add_argument("--out", type=Path, help="default: artifacts/ranks/<model>.pt")
     parser.add_argument("--count", type=int, default=24, help="pieces of text to read, at most")
     parser.add_argument("--length", type=int, default=4096, help="tokens per piece")
+    parser.add_argument("--layers", type=int, help="Kimi and GLM: use only the first layers, for a quick trial")
+    parser.add_argument(
+        "--trust-remote-code", action="store_true", help="Kimi: run the tokenizer that comes with the model"
+    )
+    parser.add_argument(
+        "--check", action="store_true", help="Kimi and GLM: measure the drift from the dense model afterwards"
+    )
     args = parser.parse_args()
     try:
         texts = [json.loads(line)["text"] for line in args.texts.read_text().splitlines()] if args.texts else None
         if texts == []:
             raise ValueError(f"{args.texts} is empty")
-        path = calibrate(args.model_path, texts, args.out, count=args.count, length=args.length)
+        if args.check and layerwise.read_config(args.model_path).get("model_type") not in layerwise.KDA_MODELS:
+            raise ValueError("--check is only built for Kimi and GLM")
+        size = {"count": args.count, "length": args.length, "layers": args.layers}
+        path = calibrate(args.model_path, texts, args.out, **size, trust_remote_code=args.trust_remote_code)
     except (ValueError, KeyError, OSError) as error:
         parser.error(f"{type(error).__name__}: {error}")
     print(summary(path))
+    if args.check:
+        print("drift from the dense model on held-out texts, KL divergence in nats per token:")
+        for name, drift in check(args.model_path, path, trust_remote_code=args.trust_remote_code).items():
+            error = drift.std() / len(drift) ** 0.5
+            print(f"  {drift.mean():.4f} ± {error:.4f} with {name}")
     print(f"wrote {path}; use it with: python -m lowrank_qwen.serve --model-path {args.model_path} --ranks {path}")
 
 
