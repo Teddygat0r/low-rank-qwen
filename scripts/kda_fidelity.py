@@ -28,6 +28,7 @@ import torch
 from lowrank_qwen import kda_reference, layerwise, uneven
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.data import text_sequences
+from lowrank_qwen.sglang_adaptive import cuda
 from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW
 from lowrank_qwen.sglang_kda.store import KdaStore, layout
 
@@ -66,10 +67,11 @@ def through_store(config: AdaptiveState, columns: torch.Tensor, weights) -> kda_
         gates = (-log_decay.double()).expm1().clamp_min(1e-30).log().where(log_decay > -20, -log_decay.double())
         mixed = torch.cat([x.transpose(0, 1).flatten(1) for x in (query * dim**0.5, key, value)], dim=1)
         a, b = gates.float().transpose(0, 1).flatten(1), beta.double().logit().float().transpose(0, 1)
-        zeros, output = (
-            torch.zeros(heads * dim, device=key.device),
-            torch.empty(tokens, 1, heads, dim, device=key.device),
-        )
+        zeros, bias = torch.zeros(heads * dim, device=key.device), torch.zeros(tokens, heads * dim, device=key.device)
+        if "decode" in cuda.ENABLED:
+            # These kernels take bfloat16, as in the server, but `dt_bias` in float32, so the gates go there.
+            mixed, a, bias, b = mixed.bfloat16(), torch.zeros_like(a).bfloat16(), a, b.bfloat16()
+        output = torch.empty(tokens, 1, heads, dim, dtype=mixed.dtype, device=key.device)
         for t in range(tokens):
             now = slice(t, t + 1)
             store.before_decode()
@@ -79,12 +81,12 @@ def through_store(config: AdaptiveState, columns: torch.Tensor, weights) -> kda_
                 a[now].contiguous(),
                 b[now].contiguous(),
                 zeros[:heads],
-                zeros,
+                bias[t],
                 slots,
                 output[t],
             )
             store.after_decode(slots)
-        return output[:, 0].transpose(0, 1)
+        return output[:, 0].transpose(0, 1).to(value.dtype)
 
     return rule
 
