@@ -127,7 +127,7 @@ def test_fold_of_unusual_states(case, HEADS, int8, period):
 @pytest.mark.parametrize("HEADS, LAYERS, many", [(32, 2, 12_000), (48, 48, 513)], ids=["two layers", "27B"])
 def test_rows_gigabytes_apart(HEADS, LAYERS, many, int8, period, monkeypatch):
     """A state may sit in another layer than its buffer, with many requests more than 2^31 bytes away."""
-    from lowrank_qwen.sglang_adaptive.cuda import fold
+    from lowrank_qwen.sglang_adaptive.cuda import first_cut, fold
     from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore, pack_int8
 
     sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
@@ -136,7 +136,8 @@ def test_rows_gigabytes_apart(HEADS, LAYERS, many, int8, period, monkeypatch):
     for slots_in_pool in (SLOTS, many):
         torch.manual_seed(0)  # the same states, and the same rounding of both kinds
         adaptive.rounding_generator.cache_clear()
-        monkeypatch.setattr(fold, "_seeds", itertools.count(1))
+        for kernels in first_cut, fold:
+            monkeypatch.setattr(kernels, "_seeds", itertools.count(1))
         pool = torch.zeros(LAYERS, slots_in_pool, HEADS, *shape, dtype=torch.bfloat16, device="cuda")
         columns = torch.stack([sizes, sizes.flip(0)] * (LAYERS // 2))
         store = DelayedStore(pool, 16, DIM, DIM, columns, period, "weakest", int8)

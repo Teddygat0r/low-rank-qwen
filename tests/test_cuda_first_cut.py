@@ -12,13 +12,15 @@ DIM, LAYERS, SLOTS = 128, 5, 9
 
 
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
-@pytest.mark.parametrize("HEADS", [32, 48])  # of Qwen3.5-4B and 9B, and of the 27B
+# Qwen3.5-4B and 9B, and the 27B; with KDA GLM-5.3-Flash on four GPUs, and Kimi Linear
+@pytest.mark.parametrize("HEADS, kda", [(32, False), (48, False), (16, True), (32, True)])
 @pytest.mark.parametrize(
     "case", ["usual", "flat", "few tokens", "one token", "nothing", "huge", "tiny", "uneven lines"]
 )
-def test_first_cut_loses_no_more_than_the_one_in_pytorch(case, HEADS, int8, monkeypatch):
+def test_first_cut_loses_no_more_than_the_one_in_pytorch(case, HEADS, kda, int8, monkeypatch):
     from lowrank_qwen.sglang_adaptive import cuda
     from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW, DelayedStore
+    from lowrank_qwen.sglang_kda.store import KdaStore
 
     monkeypatch.setattr(cuda, "ENABLED", frozenset(["decode"]))
     generator = torch.Generator("cuda").manual_seed(0)
@@ -27,10 +29,14 @@ def test_first_cut_loses_no_more_than_the_one_in_pytorch(case, HEADS, int8, monk
         return torch.randn(*shape, generator=generator, device="cuda")
 
     sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
-    shape = (INT8_ROW, 16 + 8 + 1) if int8 else (2 * DIM, 16 + 8)
+    buffer = (KdaStore if kda else DelayedStore).rows_of_buffer(8, int8)
+    shape = (INT8_ROW, 16 + buffer + 1) if int8 else (2 * DIM, 16 + buffer)
     pool = torch.zeros(LAYERS, SLOTS, HEADS, *shape, dtype=torch.bfloat16, device="cuda")
     columns = torch.stack([sizes.roll(layer) for layer in range(LAYERS)])
-    store = DelayedStore(pool, 16, DIM, DIM, columns, 8, "weakest", int8)
+    if kda:
+        store = KdaStore(pool, HEADS, DIM, DIM, columns, 8, int8=int8)
+    else:
+        store = DelayedStore(pool, 16, DIM, DIM, columns, 8, "weakest", int8)
     assert store.first_cut
     slots = torch.tensor([5, 0, 7, 2, 3], dtype=torch.int32, device="cuda")
     batch = (LAYERS, len(slots), HEADS)
@@ -50,7 +56,10 @@ def test_first_cut_loses_no_more_than_the_one_in_pytorch(case, HEADS, int8, monk
     groups = [slice(start, min(start + 2, LAYERS)) for start in range(0, LAYERS, 2)]
     for kind in ("torch", "cuda"):
         pool.fill_(float("nan"))
-        store.totals[:] = 0
+        if kda:  # full buffers and faded channels, which `compress` has to clear
+            store.decays[:], store.marks[:] = 0.5, 255
+        else:
+            store.totals[:] = 0
         for layers in groups:
             if kind == "cuda":
                 store.compress(layers, slots, dense[layers])
@@ -59,7 +68,10 @@ def test_first_cut_loses_no_more_than_the_one_in_pytorch(case, HEADS, int8, monk
             else:
                 factor = 1e-15 if case == "huge" else 1e15
                 store.cut(layers, slots, dense[layers] * factor)
-        store.totals[:, slots.long()] = float("inf")
+        if not kda:
+            store.totals[:, slots.long()] = float("inf")
+        elif kind == "torch":  # `cut` leaves that to `compress`
+            store.decays[:, :, slots.long()], store.marks[:, slots.long()] = 1, 0
         free = [slot for slot in range(SLOTS) if slot not in slots.tolist()]
         assert pool[:, free].isnan().all()
         states = store.expand(slice(0, LAYERS), slots).double()

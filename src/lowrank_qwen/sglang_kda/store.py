@@ -389,6 +389,8 @@ class KdaStore(DelayedStore):
         self.weights = [(x / x.amax(-1, keepdim=True)).to(device, torch.float32).contiguous() for x in weights]
         self.weighted = any((x != 1).any().item() for x in self.weights)
         assert not (int8 and self.weighted), NEEDS_CUDA
+        if self.weighted:
+            self.first_cut = None  # the kernel cuts without weights
         # Layer and head of the states in each of `fold_groups`.
         self.fold_members = {
             size: [x.to(device) for x in (self.columns == size).nonzero(as_tuple=True)] for size, *_ in self.fold_groups
@@ -538,6 +540,16 @@ class KdaStore(DelayedStore):
         return dense.transpose(1, 2)
 
     def compress(self, layers, slots, dense):
+        if self.first_cut:
+            self.first_cut(self, layers, slots, dense)
+        else:
+            self.cut(layers, slots, dense)
+        slots = slots.long()
+        self.decays[layers][:, :, slots] = 1
+        self.marks[layers][:, slots] = 0
+
+    def cut(self, layers, slots, dense):
+        """`compress` without emptying the buffers, in PyTorch."""
         dense = dense.transpose(1, 2)
         for size, layer, head in self._members(layers):
             states, index = dense[layer, head], self._rows(self.first_rows[layers][layer, head], size, slots)
@@ -556,6 +568,3 @@ class KdaStore(DelayedStore):
                 weighted = states * on_values[..., None] * on_keys[..., None, :]
                 left, right = adaptive.factor(weighted, size, orthonormal=gram_schmidt)
                 self._write_rows(index, left / on_values[..., None], right / on_keys[..., None])
-        slots = slots.long()
-        self.decays[layers][:, :, slots] = 1
-        self.marks[layers][:, slots] = 0

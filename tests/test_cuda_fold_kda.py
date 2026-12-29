@@ -178,13 +178,14 @@ def test_gates_close_to_one_are_not_lost():
 
 def test_rows_gigabytes_apart(monkeypatch):
     """A state may sit in another layer than its buffer, with many requests more than 2^31 bytes away."""
-    from lowrank_qwen.sglang_adaptive.cuda import fold
+    from lowrank_qwen.sglang_adaptive.cuda import first_cut, fold
 
     slots, everything, folded = torch.tensor([5, 0, 7], dtype=torch.int32, device="cuda"), slice(0, LAYERS), []
     for slots_in_pool in (SLOTS, 24_000):
         generator = torch.Generator("cuda").manual_seed(0)  # the same states, and the same rounding of both kinds
         adaptive.rounding_generator.cache_clear()
-        monkeypatch.setattr(fold, "_seeds", itertools.count(1))
+        for kernels in first_cut, fold:
+            monkeypatch.setattr(kernels, "_seeds", itertools.count(1))
         store = make_store(mixed_sizes(16), LAYERS, slots_in_pool)
         states = torch.randn(LAYERS, len(slots), 16, DIM, DIM, generator=generator, device="cuda")
         store.compress(everything, slots, states * 0.7 ** torch.arange(DIM, device="cuda"))

@@ -20,7 +20,8 @@ def can_cut(store) -> bool:
 def first_cut(store, layers: slice, slots: torch.Tensor, dense: torch.Tensor) -> None:
     """`DelayedStore.compress` without emptying the buffers."""
     dense, slots = dense.float().contiguous(), slots.int()
-    pool_slots = store.pool.shape[1]
+    # The tables number the states as `totals` does, or for KDA as `decays`, which has two copies of every slot.
+    pool_slots = store.pool.shape[1] * (2 if hasattr(store, "decays") else 1)
     for size, states, first_rows, _, strongest_rows in store.fold_groups:
         # The tables have the states of all layers in order.
         before, here = (int((store.columns[x] == size).sum()) for x in (slice(0, layers.start), layers))
