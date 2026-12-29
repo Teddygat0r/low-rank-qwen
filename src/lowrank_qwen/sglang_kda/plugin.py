@@ -7,13 +7,14 @@ For Kimi Linear, Kimi K3 and K3.1, and GLM-5.3-Flash. `python -m lowrank_qwen.se
     LOWRANK_QWEN_RANKS=artifacts/ranks/Kimi-K3.pt
     ... --disable-radix-cache
 
-With LOWRANK_QWEN_CUDA=decode,fold the CUDA kernels of `sglang_adaptive.cuda` run instead of Triton's (bfloat16 only).
+With LOWRANK_QWEN_CUDA=decode,fold the CUDA kernels of `sglang_adaptive.cuda` run instead of Triton's (bfloat16 and int8).
 With LOWRANK_QWEN_WEIGHTED=1 the cuts keep what will be read most later on, by the weights in the file with the ranks, and
 uneven ranks are chosen for such cuts; their write-back always runs in Triton.
 
 The counterpart of `sglang_adaptive.gdn_adaptive` for Qwen3.5, with the same names of configurations. Built are the
 `weakest` rule in float32 and bfloat16, cut back every 4 or 8 tokens (`-w4`, `-w8`): ranks 4, 8 and 16 or
-uneven ones (`store`). `adaptive-r128-w8` cuts nothing off, and `adaptive-r64-...` keeps every state dense
+uneven ones (`store`). `adaptive-u16-int8-w8-r16` keeps them in int8, except for the strongest direction and the keys in the
+buffer; only the CUDA kernels can do that, every 8 tokens and without weights. `adaptive-r128-w8` cuts nothing off, and `adaptive-r64-...` keeps every state dense
 next to its buffer: both must answer like the dense model.
 
 The number of heads and the lower bound on the gates (K3, GLM) come from the model's configuration. If several GPUs share the
@@ -38,14 +39,18 @@ from sglang.srt.runtime_context import linear_attn_tp_rank, linear_attn_tp_size
 from lowrank_qwen import sglang_states
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.sglang_adaptive import cuda
-from lowrank_qwen.sglang_kda.store import KdaStore, layout
+from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW
+from lowrank_qwen.sglang_kda.store import NEEDS_CUDA, KdaStore, layout
 
 CONFIG_ENV, RANKS_ENV, WEIGHTED_ENV = "LOWRANK_QWEN_ADAPTIVE", "LOWRANK_QWEN_RANKS", "LOWRANK_QWEN_WEIGHTED"
 
 CONFIG = AdaptiveState.parse(os.environ.get(CONFIG_ENV, ""))
-if CONFIG is None or CONFIG.rule != "weakest" or CONFIG.period not in (4, 8) or CONFIG.dtype == torch.int8:
+if CONFIG is None or CONFIG.rule != "weakest" or CONFIG.period not in (4, 8):
     raise RuntimeError(f"{CONFIG_ENV}={os.environ.get(CONFIG_ENV)!r} is not built for KDA, see {__name__}")
 WEIGHTED = os.environ.get(WEIGHTED_ENV, "0") == "1"
+INT8 = CONFIG.dtype == torch.int8
+if INT8 and (CONFIG.period != 8 or WEIGHTED or cuda.ENABLED != {"decode", "fold"}):
+    raise RuntimeError(f"{CONFIG.name}: {NEEDS_CUDA}")
 
 
 class StoreKDAKernel(TritonKDAKernel):
@@ -93,8 +98,11 @@ def _factored_cache_params(dense_cache_params, config):
     """State-pool layout holding the factors of every state and its buffer."""
     params = dense_cache_params(config)
     heads, value_dim, key_dim = params.shape.temporal
-    shape = dataclasses.replace(params.shape, temporal=(heads, value_dim + key_dim, CONFIG.columns))
-    return dataclasses.replace(params, shape=shape, dtype=dataclasses.replace(params.dtype, temporal=CONFIG.dtype))
+    row, columns = INT8_ROW if INT8 else value_dim + key_dim, CONFIG.columns
+    columns += KdaStore.rows_of_buffer(CONFIG.period, INT8) - CONFIG.period
+    shape = dataclasses.replace(params.shape, temporal=(heads, row, columns))
+    dtype = torch.bfloat16 if INT8 else CONFIG.dtype  # int8 is packed into bfloat16 numbers
+    return dataclasses.replace(params, shape=shape, dtype=dataclasses.replace(params.dtype, temporal=dtype))
 
 
 def _make_store(pool: torch.Tensor, config: KimiLinearConfig | Glm5NextTextConfig, layer_ids: list[int]) -> KdaStore:
@@ -106,7 +114,7 @@ def _make_store(pool: torch.Tensor, config: KimiLinearConfig | Glm5NextTextConfi
     columns, weights = layout(CONFIG, os.environ.get(RANKS_ENV, ""), WEIGHTED, len(all_layers), all_heads, part)
     gate_bound = config.linear_attn_config.get("gate_lower_bound")
     logging.getLogger(__name__).info("Kernels in plain CUDA: %s", ", ".join(sorted(cuda.ENABLED)) or "none")
-    return KdaStore(pool, heads, dim, dim, columns, CONFIG.period, gate_bound, weights)
+    return KdaStore(pool, heads, dim, dim, columns, CONFIG.period, gate_bound, weights, INT8)
 
 
 def _without_fused_decode(forward_decode):

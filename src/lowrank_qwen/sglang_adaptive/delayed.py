@@ -45,7 +45,7 @@ SHARED, INT8_ROW = 32, 136
 
 
 def pack_int8(x: torch.Tensor) -> torch.Tensor:
-    """`[..., 256]` as `[..., INT8_ROW]` bfloat16 numbers, rounded at random but right on average."""
+    """`[..., 256]` as `[..., INT8_ROW]` bfloat16 numbers, rounded at random but right on average. Or fewer numbers alike."""
     groups = x.float().unflatten(-1, (-1, SHARED))
     # The largest is 126.5 and not 127, as the scale itself is rounded.
     scale = (groups.abs().amax(-1) / 126.5).clamp_min(1e-30).bfloat16()
@@ -54,9 +54,11 @@ def pack_int8(x: torch.Tensor) -> torch.Tensor:
     return torch.cat([numbers.flatten(-2).contiguous().view(torch.bfloat16), scale], dim=-1)
 
 
-def unpack_int8(rows: torch.Tensor) -> torch.Tensor:
-    numbers = rows[..., : INT8_ROW - 256 // SHARED].contiguous().view(torch.int8).float()
-    return numbers * rows[..., INT8_ROW - 256 // SHARED :].float().repeat_interleave(SHARED, dim=-1)
+def unpack_int8(rows: torch.Tensor, count: int = 256) -> torch.Tensor:
+    """The `count` numbers that `rows` start with, whose scales follow them."""
+    words = count // 2
+    numbers = rows[..., :words].contiguous().view(torch.int8).float()
+    return numbers * rows[..., words : words + count // SHARED].float().repeat_interleave(SHARED, dim=-1)
 
 
 @triton.jit
@@ -526,6 +528,12 @@ def _eigenvectors(overlaps: torch.Tensor) -> torch.Tensor:
     return directions.flip(-1)
 
 
+def _strongest_column_first(left: torch.Tensor, right: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The same state from factors whose columns are its own directions, the strongest first. `right` must be a basis."""
+    turn = _eigenvectors(left.float().mT @ left.float())
+    return left.float() @ turn, right.float() @ turn
+
+
 def _with_full_basis(states: torch.Tensor, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Factors whose `left` is an orthonormal basis, complete even where a state needs fewer directions.
 
@@ -569,14 +577,15 @@ class DelayedStore(StateStore):
         self.heads, self.row = heads, INT8_ROW if int8 else value_dim + key_dim
         self.slot_rows = pool[0, 0].numel() // self.row
         # Per layer and slot: the stored rows, in int8 a row per state for its strongest direction, and the buffers.
-        buffers = self.slot_rows - heads * period
+        of_buffer = self.rows_of_buffer(period, int8)
+        buffers = self.slot_rows - heads * of_buffer
         stored_rows = buffers - heads if int8 else buffers
         places = uneven.places(self.columns, stored_rows)
         # The first row of every state and of its buffer in slot 0, `[layers, heads]`.
         self.first_rows = (places[..., 0] * slots * self.slot_rows + places[..., 1]).to(device)
         self.layer_buffers = [layer * slots * self.slot_rows + buffers for layer in range(layers)]
         self.buffer_rows = torch.tensor(self.layer_buffers, device=device)[:, None] + torch.arange(
-            0, heads * period, period, device=device
+            0, heads * of_buffer, of_buffer, device=device
         )
         self.strongest_rows = self.buffer_rows[:, :1] - heads + torch.arange(heads, device=device)
         self.states = torch.arange(layers, device=device)[:, None] * slots * heads + torch.arange(heads, device=device)
@@ -603,6 +612,11 @@ class DelayedStore(StateStore):
             from lowrank_qwen.sglang_adaptive.cuda import first_cut
 
             self.first_cut = first_cut.first_cut if first_cut.can_cut(self) else None
+
+    @staticmethod
+    def rows_of_buffer(period: int, int8: bool) -> int:
+        """How many rows of the pool the buffer of a state takes."""
+        return period
 
     def _table(self, layer: int, mask: torch.Tensor):
         heads = mask.nonzero()[:, 0].to(self.pool.device)
@@ -706,6 +720,12 @@ class DelayedStore(StateStore):
         rows = self.pool.view(-1, self.row)[index]
         return unpack_int8(rows) if self.int8 else rows.float()
 
+    def _read_strongest(self, index: torch.Tensor, strongest_rows: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+        """The first of the rows `index` of low-rank states in int8, which is in bfloat16 and in two places."""
+        strongest = self._rows(strongest_rows, 1, slots)[..., 0]
+        halves = [self.pool.view(-1, self.row)[i][..., : self.key_dim] for i in (index[..., 0], strongest)]
+        return torch.cat(halves, dim=-1).float()
+
     def expand(self, layers, slots):
         totals = self.totals[layers][:, slots.long()]  # [layers, requests, heads, period]
         last = totals.amin(-1, keepdim=True).clamp_max(0)
@@ -717,9 +737,7 @@ class DelayedStore(StateStore):
                 states = stored.reshape(*stored.shape[:2], self.value_dim, self.key_dim)
             else:
                 if self.int8:
-                    strongest = self._rows(self.strongest_rows[layers][layer, head], 1, slots)[..., 0]
-                    halves = [self.pool.view(-1, self.row)[i][..., : self.key_dim] for i in (index[..., 0], strongest)]
-                    stored[..., 0, :] = torch.cat(halves, dim=-1).float()
+                    stored[..., 0, :] = self._read_strongest(index, self.strongest_rows[layers][layer, head], slots)
                 states = stored[..., : self.value_dim].mT @ stored[..., self.value_dim :]
             dense[layer, :, head] = states * last[layer, :, head].exp()[..., None]
         buffers = self._rows(self.buffer_rows[layers].flatten(), self.period, slots)  # [states, requests, period]
@@ -738,7 +756,7 @@ class DelayedStore(StateStore):
 
     def cut(self, layers, slots, dense):
         """`compress` without emptying the buffers, in PyTorch."""
-        rows, dense = self.pool.view(-1, self.row), dense.transpose(1, 2)
+        dense = dense.transpose(1, 2)
         for size, layer, head in self._members(layers):
             states = dense[layer, head]
             if size != uneven.DENSE:
@@ -747,18 +765,21 @@ class DelayedStore(StateStore):
                 else:
                     left, right = adaptive.factor(states, size, orthonormal=gram_schmidt)
                 if self.int8:
-                    turn = _eigenvectors(left.float().mT @ left.float())
-                    left, right = left.float() @ turn, right.float() @ turn
+                    left, right = _strongest_column_first(left, right)
                 states = torch.cat([left, right], dim=-2).mT
             index = self._rows(self.first_rows[layers][layer, head], size, slots)
-            if not self.int8:
-                stored = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)
-                rows[index] = stored.reshape(*index.shape, self.row)
+            if self.int8:
+                self._write_int8(index, self.strongest_rows[layers][layer, head], size, slots, states)
                 continue
-            states = states.reshape(*index.shape, self.value_dim + self.key_dim)
-            rows[index] = pack_int8(states)
-            if size != uneven.DENSE:
-                first = adaptive.round_factors(states[..., 0, :].float(), torch.bfloat16).bfloat16()
-                strongest = self._rows(self.strongest_rows[layers][layer, head], 1, slots)[..., 0]
-                for place, half in zip((index[..., 0], strongest), first.split(self.key_dim, dim=-1), strict=True):
-                    rows[place] = F.pad(half, (0, self.row - self.key_dim))
+            stored = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)
+            self.pool.view(-1, self.row)[index] = stored.reshape(*index.shape, self.row)
+
+    def _write_int8(self, index, strongest_rows, size, slots, states):
+        """Store `states` in the rows `index`: factors with the strongest direction in the first row, or full states."""
+        rows, states = self.pool.view(-1, self.row), states.reshape(*index.shape, self.value_dim + self.key_dim)
+        rows[index] = pack_int8(states)
+        if size != uneven.DENSE:
+            first = adaptive.round_factors(states[..., 0, :].float(), torch.bfloat16).bfloat16()
+            strongest = self._rows(strongest_rows, 1, slots)[..., 0]
+            for place, half in zip((index[..., 0], strongest), first.split(self.key_dim, dim=-1), strict=True):
+                rows[place] = F.pad(half, (0, self.row - self.key_dim))

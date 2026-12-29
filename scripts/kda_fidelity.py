@@ -5,6 +5,8 @@
     sbatch --time=00:30:00 slurm/python.sbatch scripts/kda_fidelity.py \\
         --model-path moonshotai/Kimi-K3 --trust-remote-code --ranks k3.pt adaptive-u16-bf16-w8-r16
 
+int8 (`adaptive-u16-int8-w8-r16`) needs LOWRANK_QWEN_CUDA=decode,fold; without it bf16 runs in Triton.
+
 Without `--model-path` it is Kimi Linear, whole on the GPU. Any other model is read one layer at a time
 (`lowrank_qwen.layerwise`), and only as many layers as `lowrank_qwen.calibrate` measured for `--ranks`.
 
@@ -26,6 +28,7 @@ import torch
 from lowrank_qwen import kda_reference, layerwise, uneven
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.data import text_sequences
+from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW
 from lowrank_qwen.sglang_kda.store import KdaStore, layout
 
 
@@ -52,9 +55,12 @@ def through_store(config: AdaptiveState, columns: torch.Tensor, weights) -> kda_
     def rule(layer, query, key, value, log_decay, beta):
         heads, tokens, dim = key.shape
         rows = -(-int(columns[layer].sum()) // uneven.DENSE) * uneven.DENSE  # of this layer, not of the average one
-        pool = torch.zeros(1, 1, rows + heads * config.period, 2 * dim, dtype=config.dtype, device=key.device)
+        int8 = config.dtype == torch.int8
+        rows += heads * (KdaStore.rows_of_buffer(config.period, int8) + int8)
+        shape, dtype = (1, 1, rows, INT8_ROW if int8 else 2 * dim), torch.bfloat16 if int8 else config.dtype
+        pool = torch.zeros(shape, dtype=dtype, device=key.device)
         of_layer = weights and [x[layer][None] for x in weights]
-        store = KdaStore(pool, heads, dim, dim, columns[layer][None], config.period, weights=of_layer)
+        store = KdaStore(pool, heads, dim, dim, columns[layer][None], config.period, weights=of_layer, int8=int8)
         slots = torch.zeros(1, dtype=torch.int32, device=key.device)
         # The kernel takes raw gates, here with `A_log` and `dt_bias` zero: undo the softplus and the sigmoid.
         gates = (-log_decay.double()).expm1().clamp_min(1e-30).log().where(log_decay > -20, -log_decay.double())

@@ -16,26 +16,59 @@ A cut keeps the directions with the most energy, or with `weights` those that ma
 value and per key coordinate of every state (`scripts/state_costs.py`). They only take part in measuring the overlaps. What
 is stored are sums of the old rows as they are, so nothing changes for the tokens that read them.
 
-The gate is KDA's own, or with a lower bound that of Kimi K3 (`gate_bound`). Not built: int8. Under one scale
-per 32 numbers, `key / D` would lose the channels that remember next to those that forget. It needs the plain key and `D_j`
-in the buffer, 1.5 times the space.
+The gate is KDA's own, or with a lower bound that of Kimi K3 (`gate_bound`).
+
+In int8 the stored rows are those of `delayed`: after a fold they are plain numbers, as `D` is 1. But under one scale per 32
+numbers `key / D` would lose the channels that remember next to those that forget. So a row of the buffer is `write` in
+int8 and `key / D` in bfloat16, `TOKEN_ROW` numbers, and 8 of them take the space of 12 stored rows. (LeapQuant, which has
+8-bit KDA states too, also keeps the keys of its buffer in bfloat16, but undecayed and next to the decays of every token.)
+Only the CUDA kernels read and write this format, with a buffer of 8 rows.
 """
 
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from lowrank_qwen import adaptive, kda, uneven
 from lowrank_qwen.sglang_adaptive import cuda
-from lowrank_qwen.sglang_adaptive.delayed import APPEND_WARPS, CHUNK, DelayedStore, _drop_weakest, _store_rows
+from lowrank_qwen.sglang_adaptive.delayed import (
+    APPEND_WARPS,
+    CHUNK,
+    INT8_ROW,
+    DelayedStore,
+    _drop_weakest,
+    _store_rows,
+    _strongest_column_first,
+    pack_int8,
+    unpack_int8,
+)
 from lowrank_qwen.sglang_adaptive.kernels import DENSE_ROWS, _round_randomly, gram_schmidt
 from lowrank_qwen.sglang_baselines.kernels import _matmul
 
 COPY = 16  # the bit after those of the longest buffer
 COPY_BIT = tl.constexpr(COPY)  # for kernels
 NEGLIGIBLE_LENGTH = 1e-12  # of a row's `right`, which had length 1 when it was written
+
+# A row of the buffer next to states in int8, in bfloat16 numbers of the pool: 128 int8 numbers and their 4 scales, 4 unused
+# numbers, so that threads can load 16 bytes at once, and the 128 of `key / D` from `TOKEN_RIGHT` on.
+TOKEN_ROW, TOKEN_RIGHT = 200, 72
+
+
+def pack_tokens(rows: torch.Tensor) -> torch.Tensor:
+    """`write | key / D` `[..., 256]` as `[..., TOKEN_ROW]` bfloat16 numbers."""
+    write, key = rows.split(128, dim=-1)
+    packed = pack_int8(write)
+    return torch.cat([F.pad(packed, (0, TOKEN_RIGHT - packed.shape[-1])), key.bfloat16()], dim=-1)
+
+
+def unpack_tokens(rows: torch.Tensor) -> torch.Tensor:
+    return torch.cat([unpack_int8(rows, 128), rows[..., TOKEN_RIGHT:].float()], dim=-1)
+
+
+NEEDS_CUDA = "KDA states in int8 need LOWRANK_QWEN_CUDA=decode,fold, a write-back every 8 tokens and cuts without weights"
 
 
 @triton.jit
@@ -329,9 +362,20 @@ class KdaStore(DelayedStore):
     """
 
     def __init__(
-        self, pool, key_heads, value_dim, key_dim, columns, period, gate_bound: float | None = None, weights=None
+        self,
+        pool,
+        key_heads,
+        value_dim,
+        key_dim,
+        columns,
+        period,
+        gate_bound: float | None = None,
+        weights=None,
+        int8=False,
     ):
-        super().__init__(pool, key_heads, value_dim, key_dim, columns, period)
+        super().__init__(pool, key_heads, value_dim, key_dim, columns, period, int8=int8)
+        if int8:
+            assert period == 8 and set(columns.unique().tolist()) <= {4, 8, 16, uneven.DENSE}, (period, columns.unique())
         # Over 16 tokens `kda.bounded` allows no gate below exp(-5), and 0.7% of an old state is too much to keep.
         assert period <= 8 or (gate_bound or -torch.inf) >= -5, "16 tokens need gates with a lower bound"
         del self.totals
@@ -344,6 +388,7 @@ class KdaStore(DelayedStore):
         # Only their ratios matter; as long as none is above 1, rows do not get longer than `NEGLIGIBLE_LENGTH` assumes.
         self.weights = [(x / x.amax(-1, keepdim=True)).to(device, torch.float32).contiguous() for x in weights]
         self.weighted = any((x != 1).any().item() for x in self.weights)
+        assert not (int8 and self.weighted), NEEDS_CUDA
         # Layer and head of the states in each of `fold_groups`.
         self.fold_members = {
             size: [x.to(device) for x in (self.columns == size).nonzero(as_tuple=True)] for size, *_ in self.fold_groups
@@ -373,6 +418,8 @@ class KdaStore(DelayedStore):
         self.append(layer, self.append_groups[layer], mixed, a, b, A_log, dt_bias, slots, out)
 
     def append(self, layer, groups, mixed, a, b, A_log, dt_bias, slots, out):
+        if self.int8:
+            raise NotImplementedError(NEEDS_CUDA)
         requests, heads, value_dim = out.shape
         assert a.shape == (requests, heads * self.key_dim) and dt_bias.shape == (heads * self.key_dim,)
         assert b.shape == (requests, heads) and mixed.is_contiguous() and a.is_contiguous() and b.is_contiguous()
@@ -396,7 +443,13 @@ class KdaStore(DelayedStore):
                 num_warps=APPEND_WARPS,
             )
 
+    @staticmethod
+    def rows_of_buffer(period: int, int8: bool) -> int:
+        return -(-period * TOKEN_ROW // INT8_ROW) if int8 else period
+
     def fold_group(self, group, slots):
+        if self.int8:
+            raise NotImplementedError(NEEDS_CUDA)
         size, _, first_rows, buffer_rows, _ = group
         if size == self.key_dim:
             self._fold_exactly(first_rows, buffer_rows, slots)
@@ -443,8 +496,27 @@ class KdaStore(DelayedStore):
     def _buffered(self, buffer_rows, slots, decay, marks):
         """What the buffers add to the states, whose `marks` are `[states, slots]`."""
         present = (marks[:, slots.long(), None] >> torch.arange(self.period, device=slots.device)) & 1 == 1
-        rows = self._read(self._rows(buffer_rows, self.period, slots))  # [states, requests, period, ...]
+        rows = self.read_tokens(buffer_rows, slots)
         return self._product(rows.where(present[..., None], 0.0), decay)
+
+    def _tokens(self, buffer_rows: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+        """Where the numbers of the buffers are in the pool, `[states, requests, period, numbers of a row]`; for int8."""
+        starts = (buffer_rows[:, None] + slots.long() * self.slot_rows) * self.row
+        numbers = torch.arange(self.period * TOKEN_ROW, device=starts.device).view(self.period, TOKEN_ROW)
+        return starts[..., None, None] + numbers
+
+    def read_tokens(self, buffer_rows: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+        """The rows `write | key / D` of the states whose buffers start at `buffer_rows`, `[states, requests, period, ...]`."""
+        if self.int8:
+            return unpack_tokens(self.pool.view(-1)[self._tokens(buffer_rows, slots)])
+        return self._read(self._rows(buffer_rows, self.period, slots))
+
+    def write_tokens(self, buffer_rows: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor) -> None:
+        """Fill whole buffers, for tests. The kernels append to them."""
+        if self.int8:
+            self.pool.view(-1)[self._tokens(buffer_rows, slots)] = pack_tokens(rows)
+        else:
+            self.pool.view(-1, self.row)[self._rows(buffer_rows, self.period, slots)] = rows.to(self.pool.dtype)
 
     def expand(self, layers, slots):
         decays = self._decays(layers, slots).transpose(1, 2)  # [layers, heads, requests, key_dim]
@@ -457,6 +529,9 @@ class KdaStore(DelayedStore):
             if size == uneven.DENSE:
                 states = stored.reshape(*stored.shape[:2], self.value_dim, self.key_dim) * decay[..., None, :]
             else:
+                if self.int8:
+                    index = self._rows(self.first_rows[layers][layer, head], size, slots)
+                    stored[..., 0, :] = self._read_strongest(index, self.strongest_rows[layers][layer, head], slots)
                 states = self._product(stored, decay)
             buffer_rows, marks = self.buffer_rows[layers][layer, head], self.marks[layers][layer]
             dense[layer, head] = states + self._buffered(buffer_rows, slots, decay, marks)
@@ -466,7 +541,12 @@ class KdaStore(DelayedStore):
         dense = dense.transpose(1, 2)
         for size, layer, head in self._members(layers):
             states, index = dense[layer, head], self._rows(self.first_rows[layers][layer, head], size, slots)
-            if size == uneven.DENSE:
+            if self.int8:
+                if size != uneven.DENSE:
+                    factors = _strongest_column_first(*adaptive.factor(states, size, orthonormal=gram_schmidt))
+                    states = torch.cat(factors, dim=-2).mT
+                self._write_int8(index, self.strongest_rows[layers][layer, head], size, slots, states)
+            elif size == uneven.DENSE:
                 stored = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)
                 self.pool.view(-1, self.row)[index] = stored.reshape(*index.shape, self.row)
             elif size == self.key_dim:

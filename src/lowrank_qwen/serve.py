@@ -33,7 +33,8 @@ WITHOUT_CUDA = "adaptive-u16-bf16"
 """Average rank 16 too, but written back at every token, by Triton kernels, which are compiled for the GPU at hand."""
 
 KDA_STATE = "adaptive-u16-bf16-w8-r16"
-"""The default for models with Kimi Delta Attention. int8 is not built for them."""
+"""The default for models with Kimi Delta Attention. `DEFAULT_STATE` works for them too, in two thirds of the memory, but its
+accuracy is not measured on answers yet."""
 
 PLUGIN, KDA_PLUGIN = "lowrank_qwen.sglang_adaptive", "lowrank_qwen.sglang_kda"
 MODULES = {PLUGIN: "gdn_adaptive", KDA_PLUGIN: "plugin"}
@@ -125,7 +126,8 @@ def server_command(
     config = AdaptiveState.parse(state)
     if config is None:
         raise ValueError(f"{state!r} is not a state format, expected a name like {DEFAULT_STATE}")
-    if kda and (config.rule != "weakest" or config.period not in (4, 8) or config.dtype == torch.int8):
+    periods = (8,) if config.dtype == torch.int8 else (4, 8)
+    if kda and (config.rule != "weakest" or config.period not in periods):
         raise ValueError(f"{state} is not built for this kind of model, use {KDA_STATE}")
     if kda and guessing:
         raise ValueError("guessing ahead (speculative decoding) is not built for this kind of model")
@@ -182,11 +184,13 @@ def main() -> None:
         try:
             check_machine()
         except RuntimeError as error:
-            if environment["SGLANG_EXTERNAL_MODEL_PACKAGE"] == KDA_PLUGIN:
+            if environment["SGLANG_EXTERNAL_MODEL_PACKAGE"] != KDA_PLUGIN:
+                parser.error(f"cannot serve {state}: {error}. Without these kernels: --state {WITHOUT_CUDA}")
+            elif AdaptiveState.parse(state).dtype == torch.int8:
+                parser.error(f"cannot serve {state}: {error}. Without these kernels: --state {KDA_STATE}")
+            else:
                 print(f"Triton kernels instead of the faster ones in CUDA: {error}", flush=True)
                 os.environ["LOWRANK_QWEN_CUDA"] = ""
-            else:
-                parser.error(f"cannot serve {state}: {error}. Without these kernels: --state {WITHOUT_CUDA}")
     # SGLang only warns when a plug-in fails to import, and then serves dense states. Fail here instead.
     plugin = environment["SGLANG_EXTERNAL_MODEL_PACKAGE"]
     importlib.import_module(f"{plugin}.{MODULES[plugin]}")

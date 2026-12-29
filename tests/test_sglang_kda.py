@@ -1,4 +1,9 @@
-"""KDA states in the server's format (`sglang_kda.store`) against exact arithmetic. Needs a GPU."""
+"""KDA states in the server's format (`sglang_kda.store`) against exact arithmetic. Needs a GPU.
+
+`LOWRANK_QWEN_CUDA=decode,fold` tests the CUDA kernels, and is needed for int8.
+"""
+
+import itertools
 
 import pytest
 import torch
@@ -11,6 +16,22 @@ pytest.importorskip("lowrank_qwen.sglang_states")
 
 DIM, LAYERS, SLOTS, WORDS = 128, 2, 24, 12
 SIZES = {"uneven": [4, 8, 16, uneven.DENSE, 4, 8, 16, 4], "full": [DIM] * 8}
+SIZES["12 heads"] = [uneven.DENSE, 16, 8, 4, 16, 16, 8, 16, 4, 16, 16, 8]  # of K3, if eight GPUs share it
+FORMATS = {"fp32": torch.float32, "bf16": torch.bfloat16, "int8": torch.int8}
+
+
+def make_store(random, heads, columns, average, period, dtype, gate_bound):
+    """A store in `dtype` whose pool holds random numbers."""
+    from lowrank_qwen.sglang_adaptive import cuda
+    from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW
+    from lowrank_qwen.sglang_kda.store import KdaStore
+
+    int8 = dtype == torch.int8
+    if int8 and cuda.ENABLED != {"decode", "fold"}:
+        pytest.skip("KDA states in int8 need LOWRANK_QWEN_CUDA=decode,fold")
+    rows = average + int8 + KdaStore.rows_of_buffer(period, int8)
+    pool = random(LAYERS, SLOTS, heads, INT8_ROW if int8 else 2 * DIM, rows).to(torch.bfloat16 if int8 else dtype)
+    return KdaStore(pool, heads, DIM, DIM, columns, period, gate_bound, int8=int8)
 
 
 class Tokens:
@@ -55,21 +76,24 @@ def size_of(states):
 
 
 @pytest.mark.parametrize("gate_bound", [None, -5.0])
-@pytest.mark.parametrize("period", [4, 8, 16])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("sizes, heads", [("uneven", 32), ("uneven", 96), ("full", 8)])
+@pytest.mark.parametrize(
+    "sizes, heads, dtype, period",
+    [
+        *itertools.product(["uneven"], [32, 96], ["fp32", "bf16"], [4, 8, 16]),
+        *itertools.product(["full"], [8], ["fp32", "bf16"], [4, 8, 16]),
+        *(("uneven", heads, "int8", 8) for heads in (16, 32, 96)),
+        ("12 heads", 12, "int8", 8),
+    ],
+)
 def test_kda_states_against_exact_arithmetic(sizes, heads, dtype, period, gate_bound):
-    from lowrank_qwen.sglang_kda.store import KdaStore
-
+    dtype = FORMATS[dtype]
     if period == 16 and gate_bound is None:
         pytest.skip("the product of 16 gates without a lower bound leaves the range of float32")
     tokens = Tokens(heads, gate_bound)
     columns = torch.tensor(SIZES[sizes] * (heads // len(SIZES[sizes])))
     columns = torch.stack([columns, columns.flip(0)])
-    average = 16 if sizes == "uneven" else DIM
-    pool = tokens.random(LAYERS, SLOTS, heads, 2 * DIM, average + period).to(dtype)
-    untouched = pool.clone()
-    store = KdaStore(pool, heads, DIM, DIM, columns, period, gate_bound)
+    store = make_store(tokens.random, heads, columns, DIM if sizes == "full" else 16, period, dtype, gate_bound)
+    pool, untouched = store.pool, store.pool.clone()
     order = torch.randperm(SLOTS, generator=torch.Generator().manual_seed(0)).to("cuda", torch.int32)
     slots, late, free = order[:12], order[12:18], order[18:].long()
     everything = slice(0, LAYERS)
@@ -83,7 +107,7 @@ def test_kda_states_against_exact_arithmetic(sizes, heads, dtype, period, gate_b
     start(slots)
     exactly = dtype == torch.float32
     tolerance = 2e-4 if exactly else 0.02
-    largest = size_of(store.expand(everything, slots))
+    largest, worst = size_of(store.expand(everything, slots)), 0.0
     for t in range(5 * period):
         if t == 2 * period + period // 2 - 1:  # some requests join halfway through a period
             start(late)
@@ -94,12 +118,13 @@ def test_kda_states_against_exact_arithmetic(sizes, heads, dtype, period, gate_b
         store.before_decode()
         for layer in range(LAYERS):
             raw, meaning = tokens.draw(len(batch))
-            out = torch.full((len(batch), heads, DIM), float("nan"), dtype=dtype, device="cuda")
+            out = torch.full((len(batch), heads, DIM), float("nan"), dtype=pool.dtype, device="cuda")
             store.decode(layer, *raw, batch, out)
             assert out[-1].abs().max() == 0
             expected, exact[layer] = kda.dense_step(exact[layer], *(x[:-1] for x in meaning))
             # Relative to what a head can give at most: outputs may cancel.
             error = (out[:-1].float() - expected).norm(dim=-1) / (largest[layer] * DIM**-0.5 + expected.norm(dim=-1))
+            worst = max(worst, error.max().item())
             assert error.max() < tolerance, f"output, token {t}, layer {layer}: {error.max()}"
         largest = torch.maximum(largest, size_of(exact))
         store.after_decode(slots)
@@ -117,13 +142,16 @@ def test_kda_states_against_exact_arithmetic(sizes, heads, dtype, period, gate_b
             best = best / largest.transpose(1, 2)[chosen]
             extra = lost.transpose(1, 2)[chosen] - best
             print(f"token {t} size {size}: best {best.mean():.4f}, extra {extra.mean():.5f}, at most {extra.max():.4f}")
-            # Rounding a state to bfloat16 costs 0.002. The kernel finds the weakest directions only nearly.
-            assert extra.mean() < (0.001 if exactly else 0.004)  # false for NaN too
+            # Rounding a state to bfloat16 costs 0.002, to int8 0.007: of 32 normal numbers the largest is about 2.3, which
+            # makes a step 0.018, and rounding at random is off by 0.4 of that. The kernel finds the weakest directions
+            # only nearly.
+            assert extra.mean() < (0.001 if exactly else 0.01 if store.int8 else 0.004)  # false for NaN too
             assert extra.quantile(0.99) < 0.03 and extra.max() < 0.1
             if size in (DIM, uneven.DENSE):
                 assert extra.max() < tolerance
         largest = size_of(new)
-    assert torch.equal(pool[:, free], untouched[:, free])
+    print(f"outputs: at most {worst:.5f} off")
+    assert torch.equal(pool[:, free].view(torch.uint8), untouched[:, free].view(torch.uint8))
 
 
 def test_prompts_leave_the_shared_random_numbers_alone():

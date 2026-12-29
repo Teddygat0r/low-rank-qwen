@@ -24,6 +24,7 @@ import torch
 from lowrank_qwen import uneven
 from lowrank_qwen.adaptive import AdaptiveState
 from lowrank_qwen.sglang_adaptive import cuda
+from lowrank_qwen.sglang_adaptive.delayed import INT8_ROW
 from lowrank_qwen.sglang_kda.store import KdaStore, layout
 
 DIM = 128
@@ -191,8 +192,11 @@ def ours(name: str, x: Inputs, path: str) -> tuple[float, float]:
     """A read and append of all layers, averaged over a period, and the write-back per token."""
     config, batch, model = AdaptiveState.parse(name), len(x.q), x.model
     columns = sizes(config, path, model)
-    pool = torch.randn(model.layers, batch, model.heads, 2 * DIM, config.columns, device="cuda", dtype=config.dtype)
-    store = KdaStore(pool, model.heads, DIM, DIM, columns, config.period, model.gate_bound)
+    int8 = config.dtype == torch.int8
+    rows = config.columns + KdaStore.rows_of_buffer(config.period, int8) - config.period
+    shape = (model.layers, batch, model.heads, INT8_ROW if int8 else 2 * DIM, rows)
+    pool = torch.randn(shape, device="cuda", dtype=torch.bfloat16 if int8 else config.dtype)
+    store = KdaStore(pool, model.heads, DIM, DIM, columns, config.period, model.gate_bound, int8=int8)
     store.reset(x.slots)
     store.marks |= (1 << config.period) - 1  # all rows of the buffers are in use
 
@@ -224,7 +228,7 @@ def main() -> None:
     # `leapquant` too, in its own environment: VENV=.venv-leapquant
     kernels = ["fused", "default float32", "default bfloat16", "helion float32", "cutedsl float32", "cutedsl bfloat16"]
     parser.add_argument("--dense", nargs="*", default=kernels)
-    parser.add_argument("--ours", nargs="*", default=["adaptive-u16-bf16-w8-r16"])
+    parser.add_argument("--ours", nargs="*", default=["adaptive-u16-bf16-w8-r16", "adaptive-u16-int8-w8-r16"])
     args = parser.parse_args()
     model = MODELS[args.model]
     if not args.ranks and args.model != "kimi-linear":

@@ -4,9 +4,9 @@
 // Compiled with -DINT8=0/1 -DPERIOD=4/8 -DHEADS -DKEY_HEADS -DBIAS_BF16=0/1, with -DRANK_16=1 for layers with states of
 // rank 16, so that the others do not pay for them, and with -DTOKENS for several tokens per request.
 //
-// With -DKDA=1 for the states of `sglang_kda.store`, in bfloat16 and for one token. Their gates have one number per key
-// coordinate, which moves from the rows to the query and the key (`gate_channels` in `decode.cu`); after that all rows
-// count the same.
+// With -DKDA=1 for the states of `sglang_kda.store`, for one token. Their gates have one number per key coordinate, which
+// moves from the rows to the query and the key (`gate_channels` in `decode.cu`); after that all rows count the same. In
+// int8 their buffers have rows of another kind (`MIXED`).
 #pragma once
 #include <cuda/ptx>
 #include <cstdint>
@@ -19,7 +19,8 @@ namespace ptx = cuda::ptx;
 #ifndef KDA
 #define KDA 0
 #endif
-static_assert(!(KDA && (INT8 || TOKENS > 1)));
+static_assert(!(KDA && TOKENS > 1));
+#define MIXED (KDA && INT8)  // the rows of a buffer are `write` in int8 and `key / D` in bfloat16, whose range int8 lacks
 
 constexpr int T = TOKENS;                    // per request in one launch
 constexpr int DIM = 128;                     // of keys and values
@@ -30,6 +31,10 @@ constexpr int GROUPS = INT8 ? 4 : 1;         // of numbers with a scale of their
 constexpr int ROW = INT8 ? 272 : 512;        // bytes of a row of the pool: `left | right`, in int8 with 8 scales behind
 constexpr int HALF = INT8 ? DIM : 2 * DIM;   // bytes of `left`, of `right`, and of a line of a full-size state
 constexpr int SCALES = 2 * DIM;              // where the scales start in a row (int8)
+constexpr int TOKEN_ROW = MIXED ? 400 : ROW;  // bytes of a row of the buffer; if mixed: `write`, its 4 scales, 8 unused
+                                              // bytes so that 16 can be loaded at once, and `key / D`
+constexpr int TOKEN_SCALES = MIXED ? DIM : SCALES, TOKEN_RIGHT = MIXED ? DIM + 16 : HALF;
+constexpr int BUFFER_ROWS = MIXED ? PERIOD * 3 / 2 : PERIOD;  // how many rows of the pool a buffer takes
 constexpr int MAX_RANK = 8;                  // of a state on one warp
 constexpr int FULL_BYTES = INT8 ? DIM / 2 * ROW : DIM * HALF;
 constexpr float EMPTY = __builtin_huge_valf();
@@ -50,9 +55,10 @@ struct Layer {
 };
 
 // Query and key, each cut into two parts that the tensor cores can take: planes 0-1 and 2-3 (see `cut`).
-struct Probe {
-    alignas(16) uint32_t planes[4][INT8 ? 32 : 64];
+template <bool BYTES> struct ProbeFor {
+    alignas(16) uint32_t planes[4][BYTES ? 32 : 64];
 };
+using Probe = ProbeFor<INT8>;
 
 // ---- small things ----
 
@@ -137,9 +143,9 @@ __device__ __forceinline__ void fetch_rows(uint64_t* arrived, char* stored, cons
                                            char* buffer, const char* tokens, int filled) {
     ptx::mbarrier_init(arrived, 1);
     ptx::mbarrier_arrive_expect_tx(ptx::sem_release, ptx::scope_cta, ptx::space_shared, arrived,
-                                   stored_bytes + filled * ROW);
+                                   stored_bytes + filled * TOKEN_ROW);
     fetch(arrived, stored, state, stored_bytes);
-    if (filled) fetch(arrived, buffer, tokens, filled * ROW);
+    if (filled) fetch(arrived, buffer, tokens, filled * TOKEN_ROW);
 }
 
 __device__ __forceinline__ void wait(uint64_t* arrived) {
@@ -155,8 +161,9 @@ __device__ __forceinline__ void wait(uint64_t* arrived) {
 constexpr float FIXED = 32639;
 
 // Cut this thread's 4 numbers, all at most `1 / per_unit` (int8), into the two parts.
-__device__ __forceinline__ void cut(Probe& probe, int plane, int lane, const float* x, float per_unit) {
-    if constexpr (INT8) {
+template <bool BYTES>
+__device__ __forceinline__ void cut(ProbeFor<BYTES>& probe, int plane, int lane, const float* x, float per_unit) {
+    if constexpr (BYTES) {
         // The sum has x * FIXED + 128 in its last 16 bits: the upper digit, and the lower one with its sign flipped.
         uint32_t digits[4];
         for (int i = 0; i < 4; i++) digits[i] = __float_as_uint(fmaf(x[i], per_unit, 12582912.f + 128.f));
@@ -173,19 +180,20 @@ __device__ __forceinline__ void cut(Probe& probe, int plane, int lane, const flo
     }
 }
 
-struct Parts {
-    uint32_t words[INT8 ? 8 : 16];
+template <bool BYTES> struct PartsFor {
+    uint32_t words[BYTES ? 8 : 16];
 
-    __device__ __forceinline__ Parts(const Probe& probe, int lane) {
+    __device__ __forceinline__ PartsFor(const ProbeFor<BYTES>& probe, int lane) {
         const bool used = lane < 16;
         const uint32_t* plane = probe.planes[(lane >> 2) & 3];
-        for (int i = 0; i < (INT8 ? 2 : 4); i++) {
-            const uint4 x = load<uint4>(INT8 ? plane + (lane & 3) * 8 + 4 * i : plane + 16 * i + (lane & 3) * 4);
+        for (int i = 0; i < (BYTES ? 2 : 4); i++) {
+            const uint4 x = load<uint4>(BYTES ? plane + (lane & 3) * 8 + 4 * i : plane + 16 * i + (lane & 3) * 4);
             words[4 * i] = used ? x.x : 0, words[4 * i + 1] = used ? x.y : 0;
             words[4 * i + 2] = used ? x.z : 0, words[4 * i + 3] = used ? x.w : 0;
         }
     }
 };
+using Parts = PartsFor<INT8>;
 
 __device__ __forceinline__ void multiply(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -196,7 +204,8 @@ __device__ __forceinline__ void multiply(float (&c)[4], const uint32_t (&a)[4], 
 
 // Rows `rows_a + i * ROW` and `rows_b + i * ROW` (i < 8, and i <= last_b) of int8 times the numbers that the parts
 // of query and key stand for. `scales_*` are those of this thread's two rows.
-__device__ __forceinline__ float2 products_int8(const Parts& parts, int lane, const char* rows_a, const char* rows_b,
+template <bool BYTES>
+__device__ __forceinline__ float2 products_int8(const PartsFor<BYTES>& parts, int lane, const char* rows_a, const char* rows_b,
                                                 uint2 scales_a, uint2 scales_b, int last_b = 7) {
     // `ldmatrix` hands every thread its part of 4 blocks of 8 rows x 16 columns; each thread names one row of a block.
     const char* row = (lane & 8 ? rows_b + min(lane & 7, last_b) * ROW : rows_a + (lane & 7) * ROW) + (lane & 16);
@@ -222,7 +231,8 @@ __device__ __forceinline__ float2 products_int8(const Parts& parts, int lane, co
 
 // The same in bfloat16, for two rows named by the thread. Of every 32 bytes x 4 that a quad reads per row, each of its
 // threads takes 16 that lie together; the order of the columns does not matter to a product.
-__device__ __forceinline__ float2 products_bf16(const Parts& parts, int lane, const char* a, const char* b) {
+template <bool BYTES>
+__device__ __forceinline__ float2 products_bf16(const PartsFor<BYTES>& parts, int lane, const char* a, const char* b) {
     float c[4] = {0, 0, 0, 0};
 #pragma unroll
     for (int i = 0; i < 4; i++) {
@@ -252,16 +262,16 @@ template <int N> __device__ __forceinline__ uint32_t pack(const float* x, uint32
     return scale;
 }
 
-// Store half a row, 4 numbers per thread.
+// Store half a row of a buffer, 4 numbers per thread.
 __device__ __forceinline__ void store_half(char* row, int half, int lane, const float* x) {
-    if constexpr (INT8) {
+    if (INT8 && !(MIXED && half)) {
         uint32_t n[4];
         const uint32_t scale = pack<4>(x, n);
         reinterpret_cast<uint32_t*>(row + half * HALF)[lane] =
             __byte_perm(__byte_perm(n[0], n[1], 0x0040), __byte_perm(n[2], n[3], 0x0040), 0x5410);
-        if ((lane & 7) == 0) reinterpret_cast<uint16_t*>(row + SCALES + half * 8)[lane >> 3] = scale;
+        if ((lane & 7) == 0) reinterpret_cast<uint16_t*>(row + TOKEN_SCALES + half * 8)[lane >> 3] = scale;
     } else {
-        reinterpret_cast<uint2*>(row + half * HALF)[lane] = {to_bf16x2(x[0], x[1]), to_bf16x2(x[2], x[3])};
+        reinterpret_cast<uint2*>(row + half * TOKEN_RIGHT)[lane] = {to_bf16x2(x[0], x[1]), to_bf16x2(x[2], x[3])};
     }
 }
 
@@ -363,7 +373,7 @@ struct Place {
         const uint32_t shift = slot * layer.slot_rows;
         state = ahead<ROW>(pool.rows, member.first_row + shift);
         strongest = ahead<ROW>(pool.rows, layer.strongest_row + shift + head);
-        tokens = ahead<ROW>(pool.rows, layer.buffer_row + shift + head * PERIOD);
+        tokens = ahead<ROW>(pool.rows, layer.buffer_row + shift + head * BUFFER_ROWS);
 #if KDA
         totals = pool.totals + (int64_t(slot) * HEADS + head) * DIM, next_copy = layer.next_copy;
 #else

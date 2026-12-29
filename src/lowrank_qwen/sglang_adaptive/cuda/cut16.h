@@ -33,6 +33,17 @@ struct Pair {
     FN Pair operator-(Pair other) const { return {x - other.x, y - other.y}; }
 };
 
+// The overlaps of all rows from those of three pairs of blocks: 0 and 1 with 0, 1 and 2 with 1, 2 and 0 with 2.
+// `c[pair]` is what a thread has of a product of 16 rows by 8.
+FN void store_overlaps(float (&to)[24][26], const float (&c)[3][4], int g, int l) {
+    UNROLL for (int pair = 0; pair < 3; pair++) {
+        const int column = 8 * pair + 2 * l, other = 8 * ((pair + 1) % 3) + g;
+        *(Pair*)&to[8 * pair + g][column] = {c[pair][0], c[pair][1]};
+        *(Pair*)&to[other][column] = {c[pair][2], c[pair][3]};
+        to[column][other] = c[pair][2], to[column + 1][other] = c[pair][3];
+    }
+}
+
 FN float dot(float4 a, const float* b) { return a.x * b[0] + a.y * b[1] + a.z * b[2] + a.w * b[3]; }
 
 template <int R, int P, bool STRONGEST_FIRST>
