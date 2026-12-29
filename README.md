@@ -90,7 +90,8 @@ as K3 and is accepted too, but we have not run it.
   of main memory for K3 or 150 for GLM. With the default 24 texts, expect about 5 hours for K3 and 2 for GLM. That is
   extrapolated from the first layers; `--count 8` takes roughly a third.
 - The states are kept in 16-bit numbers (`adaptive-u16-bf16-w8-r16`): 84 MiB per chat for K3 instead of 414,
-  and 28 MiB for GLM instead of 136. 8-bit numbers and guessing ahead are not built for these models.
+  and 28 MiB for GLM instead of 136. `--state adaptive-u16-int8-w8-r16` keeps them in 8-bit numbers, 56 and 18 MiB. No benchmark has
+  tested its answers yet, so it is not the default. Guessing ahead is not built for these models.
 - **GLM as a whole** solves 111 of 132 hard math problems (HMMT) with our states and 108 with uncompressed ones, one run each: no loss seen,
   but with so few runs a loss of up to about 5 points could hide.
 - **K3 is tested only on its first 5 layers**, with the real weights: the KL divergence is 0.009 nats per token (0.12 with rank 16
