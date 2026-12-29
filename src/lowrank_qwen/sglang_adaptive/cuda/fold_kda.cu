@@ -300,8 +300,9 @@ FN void fold(const Pool& pool) {
     }
 }
 
+// Fewer registers let more warps run at a time; these limits were the fastest of 72, 80, ..., 128, 144, 160 and 192.
 #ifndef LIMIT
-#define LIMIT 128
+#define LIMIT (RANK == 16 ? 128 : 96)
 #endif
 extern "C" __global__ __maxnreg__(LIMIT) void low_rank(ARGUMENTS) { fold(POOL); }
 

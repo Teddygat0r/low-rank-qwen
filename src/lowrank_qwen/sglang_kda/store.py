@@ -68,7 +68,7 @@ def unpack_tokens(rows: torch.Tensor) -> torch.Tensor:
     return torch.cat([unpack_int8(rows, 128), rows[..., TOKEN_RIGHT:].float()], dim=-1)
 
 
-NEEDS_CUDA = "KDA states in int8 need LOWRANK_QWEN_CUDA=decode,fold, a write-back every 8 tokens and cuts without weights"
+NEEDS_CUDA = "int8 for KDA needs LOWRANK_QWEN_CUDA=decode,fold, a write-back every 8 tokens and cuts without weights"
 
 
 @triton.jit
@@ -375,7 +375,7 @@ class KdaStore(DelayedStore):
     ):
         super().__init__(pool, key_heads, value_dim, key_dim, columns, period, int8=int8)
         if int8:
-            assert period == 8 and set(columns.unique().tolist()) <= {4, 8, 16, uneven.DENSE}, (period, columns.unique())
+            assert period == 8 and set(columns.unique().tolist()) <= {4, 8, 16, uneven.DENSE}, NEEDS_CUDA
         # Over 16 tokens `kda.bounded` allows no gate below exp(-5), and 0.7% of an old state is too much to keep.
         assert period <= 8 or (gate_bound or -torch.inf) >= -5, "16 tokens need gates with a lower bound"
         del self.totals

@@ -142,7 +142,10 @@ def test_models_with_kimi_delta_attention(tmp_path):
         assert environment["LOWRANK_QWEN_RANKS"] == str(ranks) and command[-2:] == ["--tp-size", "8"]
         assert command[command.index("--mamba-ssm-dtype") + 1] == "bfloat16"
         assert "--disable-radix-cache" in command and "--linear-attn-prefill-backend" not in command
-        for state in (DEFAULT_STATE, WITHOUT_CUDA, "adaptive-u16-bf16-w16"):
+        environment, command = server_command("adaptive-u16-int8-w8-r16", str(model), [], ranks)
+        assert environment["LOWRANK_QWEN_CUDA"] == "decode,fold"
+        assert command[command.index("--mamba-ssm-dtype") + 1] == "bfloat16"
+        for state in ("adaptive-u16-int8-w4-r16", WITH_GUESSING, WITHOUT_CUDA, "adaptive-u16-bf16-w16"):
             with pytest.raises(ValueError, match="not built for this kind of model"):
                 server_command(state, str(model), [], ranks)
         with pytest.raises(ValueError, match="guessing ahead"):

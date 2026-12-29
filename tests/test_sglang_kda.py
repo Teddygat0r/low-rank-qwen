@@ -4,6 +4,9 @@
 """
 
 import itertools
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -28,7 +31,7 @@ def make_store(random, heads, columns, average, period, dtype, gate_bound):
 
     int8 = dtype == torch.int8
     if int8 and cuda.ENABLED != {"decode", "fold"}:
-        pytest.skip("KDA states in int8 need LOWRANK_QWEN_CUDA=decode,fold")
+        pytest.skip("int8 for KDA needs LOWRANK_QWEN_CUDA=decode,fold")
     rows = average + int8 + KdaStore.rows_of_buffer(period, int8)
     pool = random(LAYERS, SLOTS, heads, INT8_ROW if int8 else 2 * DIM, rows).to(torch.bfloat16 if int8 else dtype)
     return KdaStore(pool, heads, DIM, DIM, columns, period, gate_bound, int8=int8)
@@ -227,3 +230,31 @@ def test_weighted_cuts_lose_what_counts_least(dtype):
             exact[layer] = kda.dense_step(exact[layer], *meaning)[1]
         store.after_decode(slots)
     check(exact, "fold", 0.02)
+
+
+IMPORT_PLUGIN = """
+from sglang.srt.configs.mamba_utils import KimiLinearCacheParams, KimiLinearStateShape
+from lowrank_qwen.sglang_kda import plugin
+
+shape = KimiLinearStateShape.create(tp_world_size=1, num_heads=16, head_dim=128, conv_kernel_size=4)
+params = plugin._factored_cache_params(lambda _: KimiLinearCacheParams(shape=shape, layers=[0]), None)
+print("a slot:", *params.shape.temporal, params.dtype.temporal)
+"""
+
+
+@pytest.mark.parametrize(
+    "state, kernels, weighted, expected",
+    [
+        ("adaptive-u16-int8-w8-r16", "decode,fold", "0", "a slot: 16 136 29 torch.bfloat16"),
+        ("adaptive-u16-bf16-w8-r16", "", "0", "a slot: 16 256 24 torch.bfloat16"),
+        ("adaptive-u16-int8-w8-r16", "", "0", "needs LOWRANK_QWEN_CUDA=decode,fold"),
+        ("adaptive-u16-int8-w8-r16", "decode", "0", "needs LOWRANK_QWEN_CUDA=decode,fold"),
+        ("adaptive-u16-int8-w4-r16", "decode,fold", "0", "a write-back every 8 tokens"),
+        ("adaptive-u16-int8-w8-r16", "decode,fold", "1", "cuts without weights"),
+    ],
+)
+def test_plugin_takes_int8_only_with_the_cuda_kernels(state, kernels, weighted, expected):
+    more = dict(LOWRANK_QWEN_ADAPTIVE=state, LOWRANK_QWEN_CUDA=kernels, LOWRANK_QWEN_WEIGHTED=weighted)
+    done = subprocess.run([sys.executable, "-c", IMPORT_PLUGIN], env=os.environ | more, capture_output=True, text=True)
+    assert expected in done.stdout + done.stderr[-2000:], done.stderr[-2000:]
+    assert (done.returncode == 0) == expected.startswith("a slot")
