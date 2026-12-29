@@ -13,6 +13,8 @@ split into the target's pass and the rest.
 
 With `--prompts` it records how the server reads the prompts instead, all of them and nothing else (each request asks for
 one token). The numbers are then milliseconds for all prompts together.
+
+If several GPUs share the model, the numbers are those of the first one.
 """
 
 import argparse
@@ -43,6 +45,8 @@ GROUPS = [  # the first match counts
     # In Qwen4's sparse attention (QSA) an indexer first scores all earlier tokens (`mqa`) and picks some (top-k). The
     # experts and the choice of guesses have top-k kernels of their own.
     ("attention: choosing tokens", r"qsa|mqa|indexer|^(?!.*(moe|draft)).*top_?k"),
+    ("exchange between GPUs, with waiting for them", r"all_?reduce|all_?gather|reduce_scatter|nccl"),
+    ("around the states: convolution, gated norm", r"causal_conv1d|norm_gated"),
     ("attention", r"flash|attn|attention|sdpa|scaled_dot|kv_?cache|sparse_gqa"),
     ("copies", r"^Memcpy|^Memset|copy|fill"),
 ]
@@ -81,7 +85,8 @@ def recorded_kernels(folder: str, keep: Path | None = None) -> list[dict]:
     for _ in range(90):  # the trace is written in the background
         time.sleep(1)
         try:
-            (trace,) = Path(folder).rglob("*.json.gz")
+            traces = sorted(Path(folder).rglob("*.json.gz"))
+            (trace,) = traces if len(traces) == 1 else [t for t in traces if re.search(r"TP-0\b", t.name)]
             events = json.loads(gzip.decompress(trace.read_bytes()))["traceEvents"]
             break
         except (ValueError, EOFError):  # not there, or not complete

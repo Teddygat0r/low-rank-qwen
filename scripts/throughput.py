@@ -94,6 +94,8 @@ def load_tokenizer():
     model = os.environ.get("MODEL", MODEL_NAME)
     if "Kimi" in model:
         return AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+    if "GLM" in model:
+        return AutoTokenizer.from_pretrained(model)
     return AutoTokenizer.from_pretrained(MODEL_NAME)
 
 

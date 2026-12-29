@@ -232,6 +232,34 @@ KL is a poor test for this model. `--check` gives 0.227 ± 0.042 at average 16, 
 than on the first layers. But random changes the size of a rounding error, on dense states, already give about 0.135, and the loss on the text does
 not rise (2.22 for ours, 2.26 for dense; 4 texts, job 26827). A likely reason is that tiny changes make the model choose other experts; not tested.
 
+**Speed of the kernels alone**, ms per token for all KDA layers that one GPU holds, random inputs (`scripts/kda_speed.py`, job 26850). For K3 the sizes
+of our states are those of its first 4 KDA layers, repeated.
+
+| chats | 8 | 32 | 128 | 256 |
+|---|---:|---:|---:|---:|
+| GLM on four GPUs, SGLang 32-bit | 0.206 | 0.634 | 2.365 | 4.686 |
+| SGLang 16-bit | 0.188 | 0.455 | 1.433 | 2.698 |
+| **ours, average 16** | **0.112** | **0.174** | **0.418** | **0.706** |
+| K3 on eight GPUs, SGLang 32-bit | 0.359 | 1.021 | 3.668 | 7.202 |
+| SGLang 16-bit | 0.351 | 0.618 | 2.214 | 4.211 |
+| **ours, average 16** | **0.220** | **0.317** | **0.673** | **1.120** |
+
+SGLang also has a fused kernel for these models, in 32 bits, which does the convolution before the states and the norm after them as well. It takes 0.292,
+0.827, 2.983 and 5.840 ms for GLM; ours with these two steps takes 0.228, 0.329, 0.737 and 1.217. SGLang uses it for GLM below 128 chats here.
+
+**Speed of the whole server**, GLM on four H200, prompts of 128 tokens, tokens/s while decoding (job 26851):
+
+| chats | dense, 32-bit (default) | dense, 16-bit | ours, average 16 | against the default | against 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 913 | 908 | 907 | 0.99x | 1.00x |
+| 32 | 2,034 | 2,064 | 2,095 | 1.03x | 1.02x |
+| 64 | 3,212 | 3,293 | 3,384 | 1.05x | 1.03x |
+| 128 | 5,117 | 5,320 | 5,567 | 1.09x | 1.05x |
+| 256 | 7,815 | 8,380 | 8,959 | **1.15x** | **1.07x** |
+
+The gain is small because the states are a small part of a step. At 256 chats a recorded step takes 33.6 ms with dense 32-bit states: 4.6 for the
+states and 18.9 for the experts. With ours it takes 29.4: 0.7 for the states, 18.9 for the experts (`scripts/server_profile.py`, first GPU).
+
 **A bug this run found.** On several GPUs with uneven ranks the server froze within minutes, as soon as tokens were drawn at random. After a
 prompt we rounded the states with PyTorch's shared random numbers, from which SGLang also draws the tokens. Every GPU has heads of other sizes, so each
 used up another amount of them, the GPUs drew different tokens, and then waited for each other forever. Rounding now has random
