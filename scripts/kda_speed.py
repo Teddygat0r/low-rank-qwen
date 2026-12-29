@@ -14,6 +14,7 @@ Correctness is not checked here but in `tests/test_sglang_kda.py`, which has to 
 """
 
 import argparse
+import functools
 import statistics
 import time
 from dataclasses import dataclass
@@ -58,8 +59,8 @@ class Inputs:
         self.out = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
 
 
-def milliseconds(function, prepare=lambda: None) -> float:
-    """Median over 5 rounds of at least 0.1 s each, as a recorded graph."""
+def milliseconds(function, prepare=lambda: None, period: int = 1) -> float:
+    """Median over 5 rounds of at least 0.1 s each and of whole periods, as a recorded graph."""
     prepare(), function()  # compiles
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -73,7 +74,7 @@ def milliseconds(function, prepare=lambda: None) -> float:
         torch.cuda.synchronize()
         return (time.perf_counter() - started) / repeats * 1e3
 
-    repeats = max(10, round(100 / timed(10)))
+    repeats = -(-max(10, round(100 / timed(10))) // period) * period
     return statistics.median(timed(repeats) for _ in range(5))
 
 
@@ -86,6 +87,8 @@ def sglang(name: str, x: Inputs) -> float:
     model = x.model
     if name == "fused":
         return fused(x)
+    if name == "leapquant":
+        return leapquant(x)
     kernel, _, dtype = name.partition(" ")
     kernel = {"default": TritonKDAKernel, "helion": HelionKDAKernel, "cutedsl": CuteDSLKDAKernel}[kernel]()
     states = torch.zeros(model.layers, len(x.q), model.heads, DIM, DIM, dtype=getattr(torch, dtype), device="cuda")
@@ -125,6 +128,34 @@ def fused(x: Inputs) -> float:
             )
 
     return milliseconds(step)
+
+
+def leapquant(x: Inputs) -> float:
+    """The authors' own kernels, unchanged: 8-bit states and a buffer of 16 tokens. The write-back is a kernel that runs after
+    every token and has work every 16th time; `milliseconds` times whole periods. Needs the environment of setup_leapquant.sh."""
+    from leapquant import kernels
+    from leapquant.state import LeapQuantState
+
+    for name in ("make_kda_step", "make_flush"):  # all layers have the same shape, so they can share the compiled kernels
+        if not hasattr(getattr(kernels, name), "cache_info"):
+            setattr(kernels, name, functools.lru_cache(maxsize=None)(getattr(kernels, name)))
+    model, batch = x.model, len(x.q)
+    slots = x.slots + 1  # it takes slot 0 for padding
+    pool = torch.zeros(model.layers, batch + 1, model.heads, DIM, DIM, device="cuda")
+    options = dict(H=model.heads, kda=True, gate_lower_bound=model.gate_bound or 0.0, nmax=batch)
+    states = [LeapQuantState(layer, **options) for layer in pool]
+    for state, layer in zip(states, pool, strict=True):
+        for some in slots.split(32):
+            layer[some.long()] = torch.randn(len(some), *layer.shape[1:], device="cuda")
+            state.quantize(layer, some)
+
+    def step():
+        for state, layer in zip(states, pool, strict=True):
+            state.decode(layer, x.mixed, x.a, x.b, x.A_log, x.dt_bias, slots, x.out)
+
+    time = milliseconds(step, period=16)
+    assert x.out.isfinite().all() and x.out.any(), "LeapQuant's kernel gave no numbers"
+    return time
 
 
 def around(x: Inputs) -> float:
@@ -190,6 +221,7 @@ def main() -> None:
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[8, 32, 128, 256])
     parser.add_argument("--model", choices=MODELS, default="kimi-linear")
     parser.add_argument("--ranks", help="what lowrank_qwen.calibrate wrote for this model")
+    # `leapquant` too, in its own environment: VENV=.venv-leapquant
     kernels = ["fused", "default float32", "default bfloat16", "helion float32", "cutedsl float32", "cutedsl bfloat16"]
     parser.add_argument("--dense", nargs="*", default=kernels)
     parser.add_argument("--ours", nargs="*", default=["adaptive-u16-bf16-w8-r16"])
