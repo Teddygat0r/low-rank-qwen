@@ -90,11 +90,12 @@ as K3 and is accepted too, but we have not run it.
   of main memory for K3 or 150 for GLM. With the default 24 texts, expect about 5 hours for K3 and 2 for GLM. That is
   extrapolated from the first layers; `--count 8` takes roughly a third.
 - The states are kept in 16-bit numbers (`adaptive-u16-bf16-w8-r16`): 84 MiB per chat for K3 instead of 414,
-  and 28 MiB for GLM instead of 136. `--state adaptive-u16-int8-w8-r16` keeps them in 8-bit numbers, 57 and 19 MiB. With an
-  earlier 8-bit format GLM lost about 6 points on HMMT. The present one is more exact but not measured there yet, so it is not the
-  default. Guessing ahead is not built for these models.
-- **GLM as a whole** solves 111 of 132 hard math problems (HMMT) with our states and 108 with uncompressed ones, one run each: no loss seen,
-  but with so few runs a loss of up to about 5 points could hide.
+  and 28 MiB for GLM instead of 136. `--state adaptive-u16-int8-w8-r16` keeps them in 8-bit numbers, 57 and 19 MiB. Both are equally
+  fast in the server. Guessing ahead is not built for these models.
+- **GLM as a whole** solves 111 and 112 of 132 hard math problems (HMMT) with our 16-bit states, 109 and 109 with the 8-bit ones, and 108
+  with uncompressed ones (one run): no loss seen, but with so few runs a loss of a few points could hide.
+- **GLM's speed** on four H200 with 512 chats: about 14,000 tokens/s with either, 21% more than SGLang's default and 9 to 10% more than SGLang with
+  16-bit states. With 256 chats it is 15% more than the default, with 8 chats nothing.
 - **K3 is tested only on its first 5 layers**, with the real weights: the KL divergence is 0.009 nats per token (0.12 with rank 16
   everywhere). No benchmark, so run one before you rely on it. [docs/kimi-linear.md](docs/kimi-linear.md#6-kimi-k3-and-glm-53-flash) has the details.
 - **Serving all of K3 takes many GPUs.** On an H200, SGLang 1.0.1 unpacks K3's 4-bit experts to 16 bits, 55 GiB per layer. GLM runs on

@@ -84,7 +84,7 @@ The write-back multiplies `right` by `D` and sets `D` to 1. The reading itself i
   the model has a lower bound for its gates, as Kimi K3 (-5).
 - **Two copies of `D`**, used in turn: several GPU programs read a state while one writes the next `D`. This is 0.6 MiB per request.
 - **int8** (`adaptive-u16-int8-w8-r16`) is built for the CUDA kernels only, and only for a write-back every 8 tokens. bf16 stays the
-  default, because int8 in its present form has not been tested on answers yet. After a write-back `D` is 1, so the stored rows are plain numbers
+  default: int8 is as fast in the server and level with dense on HMMT, but 1.9 ± 2.4 points behind bf16 there (section 6). After a write-back `D` is 1, so the stored rows are plain numbers
   and those of low-rank states look like Qwen3.5's: int8 with a scale per 32 numbers, the strongest direction in bf16. In the buffer only the
   written value is int8. `key / D` stays in bf16, because under one scale for 32 numbers it would lose the slow channels next to the fast ones.
   (LeapQuant also keeps the keys of its buffer in bf16.)
@@ -138,7 +138,7 @@ Our kernels and bf16 cost nothing measurable, the ranks do. The weighted cut kee
 
 That test did not see a problem which HMMT saw: GLM as a whole solved 102 and 106 of 132 problems with int8, and 111 and 112 with bf16. Full-size
 states, the heads that matter most, had one scale per 32 numbers then, and the error of what they read grew with the text. They now have
-the format of section 3. **It has not been measured on HMMT yet.** What is measured is the squared error of a head's output, relative to its size, in
+the format of section 3, and with it GLM solved 109 and 109 (section 6). The reason shows in the squared error of a head's output, relative to its size, in
 1e-4, on the first 6 layers of GLM with the real kernels (jobs 27216, 27238, 27239 and 27242; 1,024 tokens: 2 chats and 2 GSM8K texts,
 8,192: 2 chats, 16,384: one):
 
@@ -148,6 +148,9 @@ the format of section 3. **It has not been measured on HMMT yet.** What is measu
 | int8, the earlier format | 11.35 | 16.07 | 24.39 | 27.27 | | |
 | **int8, now** | **1.14** | **1.53** | **2.47** | **2.84** | **3.34** | **3.65** |
 | LeapQuant's kernels | 0.52 | 0.77 | 1.47 | 1.90 | | |
+
+On all 34 KDA layers of GLM, with 4 texts of 2,048 tokens, it was 0.93 for bf16, 38.4 for the earlier int8 and 1.20 for LeapQuant's kernels (job 27167).
+The present format was not part of that run.
 
 About 0.3 of what is left at 1,024 tokens comes from the written values in the buffer, which stay in int8. Heads with low-rank states lose nothing
 measurable to int8: with rank 16 their error is 78.1 at 8,192 tokens, and 77.3 in bf16.
@@ -255,15 +258,16 @@ or without our states; `lowrank_qwen.serve` works around it. The first start wit
 
 **The whole GLM-5.3-Flash**, on four H200. Ranks from 12 texts of 4,096 tokens took 78 minutes on one GPU, with `--check` (job 26814).
 
-| | dense, 32-bit | ours, average 16 |
-|---|---:|---:|
-| HMMT February 2026, 33 problems, 4 answers each, at most 81,920 tokens | 108 of 132 (81.8%) | **111 of 132 (84.1%)** |
-| cut off at the limit | 21 | 15 |
-| tokens per answer | 32,559 | 28,039 |
-| GSM8K, greedy | 198 of 200 | 199 of 200 |
+| | dense, 32-bit | ours, bf16 | ours, int8 | int8, the earlier format |
+|---|---:|---:|---:|---:|
+| HMMT February 2026, 33 problems, 4 answers each, at most 81,920 tokens | 108 of 132 | **111, 112** | **109, 109** | 102, 106 |
+| cut off at the limit | 21 | 15, 15 | 21, 18 | 26, 21 |
+| tokens per answer | 32,559 | 28,039, 27,036 | 29,291, 26,950 | 30,006, 28,723 |
+| states per chat | 136 MiB | 28 MiB | 19 MiB | 18 MiB |
 
-(Jobs 26821, 26829 and 26834.) Paired by problem that is +2.3 ± 3.5 points on HMMT, from one run each: no loss seen, but a loss below about 5 points
-could hide.
+(Average 16. Jobs 26821, 26829 and 26834; 27137; 27247 and 27248; 26982 and 27136.) Paired by problem, in points: bf16 against dense +2.7 ± 2.5, int8 against
+dense +0.8 ± 2.5, int8 against bf16 -1.9 ± 2.4, int8 against its earlier format +3.8 ± 1.8. So no loss against dense is seen, but dense had one run only,
+and a loss of a few points could hide. GSM8K, greedy, 200 problems: 197 to 199 right for all of them.
 
 KL is a poor test for this model. `--check` gives 0.227 ± 0.042 at average 16, 0.284 at average 12 and 0.371 with rank 16 everywhere, far more
 than on the first layers. But random changes the size of a rounding error, on dense states, already give about 0.135, and the loss on the text does
@@ -296,6 +300,15 @@ So int8 saves a third of the memory, not time: it is between 3% faster and 12% s
 that of full-size states 3.7 times (job 27230), because their strong directions are found anew. Reading is up to 13% faster than in bf16 with many chats,
 and up to 9% slower with 8.
 
+**LeapQuant's own KDA kernels** (version 2.1, 8-bit states of full size, written back every 16 tokens), timed the same way (job 26855), take 2.5 to 3.1 times as long as ours in
+bf16. Against ours in int8, from job 27226, it is 2.5 to 2.8 times for GLM, 2.5 to 2.8 for K3 and 2.5 to 2.7 for Kimi Linear:
+
+| chats | 8 | 32 | 128 | 256 |
+|---|---:|---:|---:|---:|
+| GLM on four GPUs | 0.348 | 0.523 | 1.144 | 1.923 |
+| K3 on eight GPUs | 0.688 | 0.928 | 1.901 | 3.153 |
+| Kimi Linear on one GPU | 0.230 | 0.415 | 1.101 | 1.987 |
+
 SGLang also has a fused kernel for these models, in 32 bits, which does the convolution before the states and the norm after them as well. It takes 0.292,
 0.827, 2.983 and 5.840 ms for GLM; ours with these two steps takes 0.228, 0.329, 0.737 and 1.217. SGLang uses it for GLM below 128 chats here.
 
@@ -312,6 +325,20 @@ SGLang also has a fused kernel for these models, in 32 bits, which does the conv
 The gain is small because the states are a small part of a step. At 256 chats a recorded step takes 33.6 ms with dense 32-bit states: 4.6 for the
 states and 18.9 for the experts. With ours it takes 29.4: 0.7 for the states, 18.9 for the experts (`scripts/server_profile.py`, first GPU).
 
+**With 512 chats** the states weigh more. The official checkpoint (its weights are FP8) and NVIDIA's NVFP4 one (about 95% of the weights in 4 bits), four H200, tokens/s:
+
+| checkpoint | chats | dense, 32-bit (default) | dense, 16-bit | ours, bf16 | ours, int8 | job |
+|---|---:|---:|---:|---:|---:|---|
+| official | 256 | 7,855 | 8,408 | 8,996 | | 26858 |
+| official | 512 | 11,568 | 12,763 | **13,962** | | 26858 |
+| official | 256 | | | 8,969 | 8,979 | 27249 |
+| official | 512 | | | 13,931 | **13,989** | 27249 |
+| NVFP4 | 256 | 6,932 | 7,438 | 8,034 | | 26866 |
+| NVFP4 | 512 | 10,317 | 11,344 | **12,415** | | 26866 |
+
+So ours is 1.21x the default and 1.09x to 1.10x SGLang with 16-bit states at 512 chats, and int8 is as fast as bf16. A recorded step at 512 chats takes 44.5 ms by default, 9.3 of
+them for the states; 40.3 and 5.4 with 16-bit states; 36.4 and 1.4 with ours in bf16 (job 26858). The step was not recorded for int8.
+
 **A bug this run found.** On several GPUs with uneven ranks the server froze within minutes, as soon as tokens were drawn at random. After a
 prompt we rounded the states with PyTorch's shared random numbers, from which SGLang also draws the tokens. Every GPU has heads of other sizes, so each
 used up another amount of them, the GPUs drew different tokens, and then waited for each other forever. Rounding now has random
@@ -327,8 +354,7 @@ machine that holds the whole model.
   states, mostly in loops. No coding benchmark was run.
 - **Average 12 with weighted cuts** looks as good as average 16. Its write-back is not in the CUDA kernels, so it has no speed yet.
 - **Kimi K3** ran only cut to its first layers (section 6).
-- **int8** in its present form was only compared kernel by kernel and by the error of the heads: no server run and no benchmark yet. On HMMT the earlier
-  format of full-size states lost about 6 points on GLM.
+- **int8** in its present form ran as a whole only with GLM. For Kimi Linear and K3 only the kernels were timed and tested.
 - **Not built**: speculative decoding, reuse of prompts (the server needs `--disable-radix-cache`).
 - SGLang's buffered states (ReplaySSM) and its Helion kernel (not installed) were not timed.
 - The ranks come from 10 chats and 12 worked GSM8K answers of the training split. GSM8K is thus the friendliest test for them.
