@@ -36,7 +36,7 @@ Every option that `lowrank_qwen.serve` does not know goes to `sglang.launch_serv
 | `adaptive-r16-bf16` | rank 16 for every state, needs no measured ranks; 2.4 ± 3.5 points below uncompressed on HMMT | 6 MiB | any Qwen3.5 with Gated DeltaNet layers | any, tested on H200 |
 
 *Rank 16 on average* means that every state gets the rank it needs: 4, 8 or 16, and the most demanding ones stay
-uncompressed. The ranks for the 4B, the 9B and GLM-5.3-Flash come with the package. This table is
+uncompressed. The ranks for the 4B, 9B and 27B, Qwen4-35B-A3B and GLM-5.3-Flash come with the package. This table is
 about Qwen3.5; for Kimi and GLM see [below](#kimi-k3-and-glm-53-flash).
 
 ## Kimi K3 and GLM-5.3-Flash
@@ -82,7 +82,7 @@ uv run python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ra
 ```
 
 - It works for dense models with the architecture of Qwen3.5 (`qwen3_5_text`), at any size. Mixture-of-experts models
-  such as 35B-A3B are refused. For Qwen4-35B-A3B use `scripts/calibrate_ranks.py` ([how](results.md#uneven-ranks)).
+  such as 35B-A3B are refused. For a fine-tuned Qwen4-35B-A3B use `scripts/calibrate_ranks.py` ([how](results.md#uneven-ranks)).
 - The file holds what every state costs at every rank. The server picks the ranks from it, so the same file serves every
   average rank and every `-w` setting.
 - By default it reads 24 texts: long chats and worked math problems. With `--texts my-texts.jsonl` it reads yours, one
@@ -136,7 +136,7 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
   is over 90% sure of the next token, ours prefers another one 11 (4B) to 18 (9B) times in 1,000.
 - **Lower ranks lose**: an average of 8 loses 10 points on HMMT, and so does a cheaper rule for dropping directions.
 
-**Other models** need [ranks of their own](#your-own-model), which the package does not bring, except for GLM-5.3-Flash. We measured them for these:
+**Other models:**
 
 | | state per chat | uncompressed | right answers, against uncompressed |
 |---|---:|---:|---|

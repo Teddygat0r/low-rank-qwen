@@ -1,11 +1,12 @@
 # low-rank-qwen
 
-**Faster decoding with much smaller states for Qwen3.5, GLM-5.3-Flash and Kimi**, as a drop-in
+**Faster decoding with much smaller states for Qwen3.5, Qwen4, GLM-5.3-Flash and Kimi**, as a drop-in
 [SGLang](https://github.com/sgl-project/sglang) server.
 
 | | tokens per second, against SGLang as shipped | state memory per chat |
 |---|---|---|
 | Qwen3.5-4B, one H200, 256 chats | **1.8x** | 48 → 5 MiB, **9.6x smaller** |
+| Qwen4-35B-A3B, one H200, 512 chats | **1.26x** (SGLang set to 16-bit states) | 60 → 6.2 MiB, **9.7x smaller** |
 | GLM-5.3-Flash, four H200, 512 chats | **1.2x** | 136 → 19 MiB, **7.2x smaller** |
 
 No measurable loss of right answers on hard math problems (HMMT). With only a few chats the speed is about the same.
@@ -32,9 +33,11 @@ curl http://localhost:30000/v1/chat/completions -H "Content-Type: application/js
 
 ## Models
 
-**Ready to serve:** Qwen3.5-4B, Qwen3.5-9B and GLM-5.3-Flash.
+**Ready to serve:** Qwen3.5-4B, 9B and 27B, Qwen4-35B-A3B, and GLM-5.3-Flash.
 
 ```bash
+uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-27B
+uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen4-35B-A3B --qsa-indexer-dtype fp8_e4m3
 uv run python -m lowrank_qwen.serve --model-path zai-org/GLM-5.3-Flash --tp-size 4 --state adaptive-u16-int8-w8-r16
 ```
 

@@ -209,7 +209,7 @@ This is what the profiler records on the GPU during one step. The 24 blue blocks
 
 - On the 4B, about 4 points more answers hit the token limit than with the original. We see no such difference on the 9B.
 - The speedup shrinks with long prompts, because the attention layers take over. With 16,000-token prompts we are 1.06 times as fast as SGLang with 16-bit states.
-- A model needs its own measured ranks. We ship them for the 4B and 9B, and for GLM-5.3-Flash. For other Qwen3.5-type models without mixture-of-experts layers, `python -m lowrank_qwen.calibrate` measures them in 4 to 12 minutes on one H200, for sizes from 0.8B to 27B.
+- A model needs its own measured ranks. We ship them for the 4B, 9B and 27B, Qwen4-35B-A3B and GLM-5.3-Flash. For other Qwen3.5-type models without mixture-of-experts layers, `python -m lowrank_qwen.calibrate` measures them in 4 to 12 minutes on one H200, for sizes from 0.8B to 27B.
 
 ## Conclusion
 

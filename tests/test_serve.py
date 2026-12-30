@@ -126,7 +126,7 @@ def test_unknown_formats_and_uncalibrated_models_are_refused(tmp_path, monkeypat
     with pytest.raises(ValueError, match="not a state format"):
         server_command("dense", "Qwen/Qwen3.5-4B", [])
     with pytest.raises(FileNotFoundError, match="lowrank_qwen.calibrate"):
-        server_command(DEFAULT_STATE, "Qwen/Qwen3.5-27B", [])
+        server_command(DEFAULT_STATE, "Qwen/Qwen3.5-0.8B", [])
 
 
 def test_models_with_kimi_delta_attention(tmp_path):

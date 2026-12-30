@@ -21,7 +21,7 @@ DENSE = 64
 """Columns of a dense 128 x 128 state."""
 
 SHIPPED = Path(__file__).parent / "ranks"
-"""Measured costs of Qwen3.5-4B and 9B and GLM-5.3-Flash, so that uneven ranks work without a calibration."""
+"""Measured costs of Qwen3.5-4B, 9B and 27B, Qwen4-35B-A3B and GLM-5.3-Flash, so that uneven ranks work without a calibration."""
 
 RANKS = (4, 8, 16)
 """Ranks to choose from besides dense. The fused kernel needs powers of two, and is slow above 16.

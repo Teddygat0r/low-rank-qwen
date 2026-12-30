@@ -107,6 +107,19 @@ def test_ranks_of_the_served_formats(model, average, sizes):
     assert {size: int((columns == size).sum()) for size in columns.unique().tolist()} == sizes
 
 
+@pytest.mark.parametrize(
+    "model, states, sizes",
+    [
+        ("Qwen/Qwen3.5-27B", 48 * 48, {4: 1054, 8: 489, 16: 416, 64: 345}),
+        ("Qwen/Qwen4-35B-A3B", 30 * 32, {4: 306, 8: 243, 16: 294, 64: 117}),
+    ],
+)
+def test_ranks_of_larger_models(model, states, sizes, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    columns = uneven.load_columns(uneven.cost_file(model), 16, layers=states, heads=1, period=8, rank_16=True)
+    assert {size: int((columns == size).sum()) for size in columns.unique().tolist()} == sizes
+
+
 def test_ranks_of_glm(tmp_path, monkeypatch):
     """The ones measured on HMMT, on four GPUs that each chose for 16 heads. Found by the model's name."""
     monkeypatch.chdir(tmp_path)
@@ -128,8 +141,8 @@ def test_shipped_costs(model, period, tmp_path, monkeypatch):
     own.touch()
     assert uneven.cost_file("Qwen/Qwen3.5-4B").resolve() == own
     with pytest.raises(FileNotFoundError, match="lowrank_qwen.calibrate"):
-        uneven.cost_file("Qwen/Qwen3.5-27B")
-    assert uneven.calibrated_file("Qwen/Qwen3.5-27B").resolve() == own.with_name("Qwen3.5-27B.pt")
+        uneven.cost_file("Qwen/Qwen3.5-0.8B")
+    assert uneven.calibrated_file("Qwen/Qwen3.5-0.8B").resolve() == own.with_name("Qwen3.5-0.8B.pt")
 
 
 def test_costs_of_a_text(tiny_model):

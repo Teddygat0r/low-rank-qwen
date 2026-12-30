@@ -1,4 +1,4 @@
-"""Serve Qwen3.5, Kimi K3 and K3.1, Kimi Linear or GLM-5.3-Flash with SGLang and per-request low-rank states.
+"""Serve Qwen3.5, Qwen4, Kimi K3 and K3.1, Kimi Linear or GLM-5.3-Flash with SGLang and per-request low-rank states.
 
     python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
     python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ranks.pt
@@ -7,8 +7,8 @@
     python -m lowrank_qwen.serve --state adaptive-r16-bf16 --model-path Qwen/Qwen3.5-27B
 
 `--state` names the state format (`lowrank_qwen.adaptive.AdaptiveState`). `--ranks` is a file that
-`lowrank_qwen.calibrate` wrote; Qwen3.5-4B, 9B and GLM-5.3-Flash come with theirs. Everything else goes to
-`sglang.launch_server` as it is. The default format needs an H100 or H200; the formats of the last two
+`lowrank_qwen.calibrate` wrote; Qwen3.5-4B, 9B and 27B, Qwen4-35B-A3B and GLM-5.3-Flash come with
+theirs. Everything else goes to `sglang.launch_server` as it is. The default format needs an H100 or H200; the formats of the last two
 examples do not. With speculative decoding (`--speculative-algorithm NEXTN`) the default is another one, `WITH_GUESSING`.
 """
 
