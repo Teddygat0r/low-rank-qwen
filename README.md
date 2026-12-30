@@ -1,24 +1,71 @@
 # low-rank-qwen
 
-Smaller recurrent states for **Qwen3.5**, **Kimi K3** and **GLM-5.3-Flash**, served with
-[SGLang](https://github.com/sgl-project/sglang).
+**Faster decoding with much smaller states for Qwen3.5 and GLM-5.3-Flash**, as a drop-in [SGLang](https://github.com/sgl-project/sglang)
+server. Kimi K3 and Kimi Linear work too, after a measurement.
 
-**Any of these models takes two commands**: one measures which rank every state needs, the other serves with these ranks.
+| model | many chats at once, against SGLang as shipped | state memory per chat |
+|---|---|---|
+| Qwen3.5-4B, one H200 | **1.8x** the tokens per second (256 chats) | 48 → 5 MiB, **9.6x smaller** |
+| GLM-5.3-Flash, four H200 | **1.2x** the tokens per second (512 chats) | 136 → 19 MiB, **7.2x smaller** (8-bit; 28 MiB by default) |
+
+On long competition problems (HMMT) we measure no loss of right answers ([tests and their limits](#what-was-tested)). With only a few chats
+the speed is about the same as SGLang's.
+
+## Quick start
+
+You need Linux on x86-64, an NVIDIA H100 or H200 with a driver for CUDA 13, `gcc`, and [uv](https://docs.astral.sh/uv/).
+
+**1. Install**
 
 ```bash
-uv run python -m lowrank_qwen.calibrate --model-path zai-org/GLM-5.3-Flash --out ranks.pt --check
-uv run python -m lowrank_qwen.serve     --model-path zai-org/GLM-5.3-Flash --ranks ranks.pt --tp-size 4
+git clone https://github.com/Teddygat0r/low-rank-qwen && cd low-rank-qwen
+uv sync
 ```
 
-Measuring needs **one GPU, even for Kimi K3** with its 1.6 TB: the model is read from disk one layer at a time
-([more](#kimi-k3-and-glm-53-flash)). For Qwen3.5-4B and 9B the ranks come with the package. GLM is tested as a whole,
-K3 only on its first layers so far.
+**2. Start a server.** It is ready after a few minutes, when the log says `The server is fired up and ready to roll!`
 
-Three quarters of Qwen3.5's layers are Gated DeltaNet layers, a kind of linear attention. They keep a fixed-size
+```bash
+uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
+```
+
+**3. Ask it something**, from another terminal. It speaks the OpenAI API, so your existing client works too: set its base URL to
+`http://localhost:30000/v1`.
+
+```bash
+curl http://localhost:30000/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "Qwen/Qwen3.5-4B",
+  "messages": [{"role": "user", "content": "What is 17 * 23?"}]
+}'
+```
+
+### Which command for which model?
+
+| model | command |
+|---|---|
+| Qwen3.5-4B, 9B | `uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-9B` |
+| GLM-5.3-Flash (four H200) | `uv run python -m lowrank_qwen.serve --model-path zai-org/GLM-5.3-Flash --tp-size 4` |
+| the same, smallest states | add `--state adaptive-u16-int8-w8-r16` |
+| another Qwen3.5, or your fine-tuned one | [measure it once](#your-own-model) (4 to 12 minutes), then serve |
+| Kimi K3, Kimi Linear | [measure it once](#kimi-k3-and-glm-53-flash) (hours for K3), then serve |
+| Qwen3.5 on another GPU | add `--state adaptive-u16-bf16` (slower, tested on an H200 only) |
+
+Every option that `lowrank_qwen.serve` does not know goes to `sglang.launch_server`, so your usual SGLang options work. Not supported: reuse of
+prompts that share a beginning ([all limits](#limits)).
+
+- **For more than 512 chats at once, add `--cuda-graph-max-bs-decode` with your number.** SGLang records its decoding steps in
+  advance, and with more chats than recorded ours falls to less than half of its speed. The launcher has it record up to 512
+  chats, unless your options say otherwise.
+- For Qwen3.5 with 128 chats or more, or with long prompts, add `--decode-attention-backend flashinfer`. It made decoding up to 1.15x faster.
+- The first start of GLM takes longer, about ten minutes more, because SGLang compiles kernels for it.
+- To see that our states are in use, look for `State format: adaptive-...` at the top of the log.
+- `uv run pytest` checks the installation: 1 minute, or 15 and more with a GPU, where it also checks the kernels.
+
+## What is this?
+
+Three quarters of Qwen3.5's layers are Gated DeltaNet layers, a kind of linear attention; Kimi and GLM have a relative of it. They keep a fixed-size
 memory, the *recurrent state*, instead of a growing key-value cache: 48 MiB per chat on Qwen3.5-4B and 9B, all of it
 read and written for every token. This repository stores each state as two thin matrices (a *low-rank* form) that follow
-the chat as it is decoded. The states get almost 10 times smaller. With 256 chats at once, decoding is 1.8 times as fast as
-in SGLang as shipped, and on long competition problems (HMMT) we measure no loss of right answers.
+the chat as it is decoded.
 
 | Qwen3.5-4B on one H200 | state per chat | HMMT: right of 132, two runs | tokens/s, 1 chat | 32 chats | 256 chats |
 |---|---:|---:|---:|---:|---:|
@@ -35,33 +82,7 @@ Tokens per second of all chats together, prompts of 128 tokens, SGLang 1.0.1, me
 long prompts**, because the attention layers then take most of the time: with 16,000 prompt tokens ours is 1.07 times as fast
 as the second row at 32 chats and 1.06 times at 128.
 
-## Install
-
-You need Linux on x86-64, an NVIDIA H100 or H200 with a driver for CUDA 13, `gcc`, and
-[uv](https://docs.astral.sh/uv/). Other GPUs need [another state format](#state-formats).
-
-```bash
-git clone https://github.com/Teddygat0r/low-rank-qwen && cd low-rank-qwen
-uv sync            # Python 3.12, SGLang 1.0.1, torch 2.15.0 (CUDA 13.4), transformers 5.19.0
-uv run pytest      # optional: 1 minute, or 15 with a GPU, where it also checks the kernels
-```
-
-## Use
-
-```bash
-uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
-```
-
-This is a normal SGLang server, also for `Qwen/Qwen3.5-9B`. Options it does not know go to `sglang.launch_server`. It is
-ready after about 2 minutes; the first start also compiles our kernels, which takes a few seconds of that. The log then
-says `Kernels in plain CUDA: decode, fold` and `Gated DeltaNet state format active: adaptive-u16-int8-w8-r16`.
-
-- **For more than 512 chats at once, add `--cuda-graph-max-bs-decode` with your number.** SGLang records its decoding steps in
-  advance, and with more chats than recorded ours falls to less than half of its speed. The launcher has it record up to 512
-  chats, unless your options say otherwise.
-- For 128 chats or more, or for long prompts, add `--decode-attention-backend flashinfer`. It made decoding up to 1.15x faster.
-
-### State formats
+## State formats
 
 `--state` picks the format:
 
@@ -76,17 +97,23 @@ says `Kernels in plain CUDA: decode, fold` and `Gated DeltaNet state format acti
 *Rank 16 on average* means that every state gets the rank it needs: 4, 8 or 16, and the most demanding ones stay
 uncompressed. The ranks for the 4B and the 9B come with the package.
 
-### Kimi K3 and GLM-5.3-Flash
+## Kimi K3 and GLM-5.3-Flash
 
-The two commands above work for Kimi K3, Kimi Linear and GLM-5.3-Flash. Kimi needs `--trust-remote-code` in both, because
-its tokenizer is Python code in the model's repository. We do not ship ranks for these models. Kimi K3.1 Pro has the same layers
-as K3 and is accepted too, but we have not run it.
+The ranks for GLM-5.3-Flash come with the package. For Kimi K3 and Kimi Linear, measure them first:
+
+```bash
+uv run python -m lowrank_qwen.calibrate --model-path moonshotai/Kimi-K3 --out ranks.pt --check --trust-remote-code
+uv run python -m lowrank_qwen.serve     --model-path moonshotai/Kimi-K3 --ranks ranks.pt --trust-remote-code
+```
+
+Kimi needs `--trust-remote-code` in both, because its tokenizer is Python code in the model's repository. Kimi K3.1 Pro has the same layers
+as K3 and is accepted too, but we have not run it. The same two commands measure a fine-tuned GLM.
 
 - **Try it first on a few layers**: `--layers 5` takes minutes instead of hours and reads only the first files. Its ranks are for
   a model cut the same way (`scripts/cut_model.py`), not for the whole one.
 - **`--check`** then compares low-rank with uncompressed states on other texts and prints how far the next-word probabilities
   move (KL divergence, 0 = not at all).
-- **What it needs**: one GPU, tested on an H200 (K3 used 82 GiB of it), the weights on disk (K3 1.6 TB, GLM 330 GB), and about 170 GiB
+- **What measuring needs**: one GPU even for K3, because the model is read from disk one layer at a time; tested on an H200 (K3 used 82 GiB of it), the weights on disk (K3 1.6 TB, GLM 330 GB), and about 170 GiB
   of main memory for K3 or 150 for GLM. With the default 24 texts, expect about 5 hours for K3 and 2 for GLM. That is
   extrapolated from the first layers; `--count 8` takes roughly a third.
 - The states are kept in 16-bit numbers (`adaptive-u16-bf16-w8-r16`): 84 MiB per chat for K3 instead of 414,
@@ -102,7 +129,7 @@ as K3 and is accepted too, but we have not run it.
   four H200.
 - From Python: `lowrank_qwen.calibrate.calibrate(model_path, layers=5)`, then `check(model_path, path)`.
 
-### Your own model
+## Your own model
 
 For another Qwen3.5, or a fine-tuned one, measure it once on a GPU (4 minutes for the 0.8B, 6 for the 4B, 12 for the 27B on an
 H200):
@@ -161,7 +188,7 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
   is over 90% sure of the next token, ours prefers another one 11 (4B) to 18 (9B) times in 1,000.
 - **Lower ranks lose**: an average of 8 loses 10 points on HMMT, and so does a cheaper rule for dropping directions.
 
-**Other models** need [ranks of their own](#your-own-model), which the package does not bring. We measured them for these:
+**Other models** need [ranks of their own](#your-own-model), which the package does not bring, except for GLM-5.3-Flash. We measured them for these:
 
 | | state per chat | uncompressed | right answers, against uncompressed |
 |---|---:|---:|---|

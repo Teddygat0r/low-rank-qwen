@@ -107,6 +107,14 @@ def test_ranks_of_the_served_formats(model, average, sizes):
     assert {size: int((columns == size).sum()) for size in columns.unique().tolist()} == sizes
 
 
+def test_ranks_of_glm(tmp_path, monkeypatch):
+    """The ones measured on HMMT, found by the model's name."""
+    monkeypatch.chdir(tmp_path)
+    path = uneven.cost_file("zai-org/GLM-5.3-Flash")
+    columns = uneven.load_columns(path, 16, layers=34, heads=64, period=8, rank_16=True)
+    assert {size: int((columns == size).sum()) for size in columns.unique().tolist()} == {4: 542, 8: 549, 16: 858, 64: 227}
+
+
 @pytest.mark.parametrize("model", ["Qwen/Qwen3.5-4B", "/models/Qwen3.5-9B/"])
 @pytest.mark.parametrize("period", [1, 8])
 def test_shipped_costs(model, period, tmp_path, monkeypatch):

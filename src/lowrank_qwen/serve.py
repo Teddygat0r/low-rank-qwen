@@ -2,12 +2,12 @@
 
     python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
     python -m lowrank_qwen.serve --model-path my-org/my-qwen3.5 --ranks my-ranks.pt
-    python -m lowrank_qwen.serve --model-path zai-org/GLM-5.3-Flash --ranks glm.pt --tp-size 4
+    python -m lowrank_qwen.serve --model-path zai-org/GLM-5.3-Flash --tp-size 4
     python -m lowrank_qwen.serve --state adaptive-u16-bf16 --model-path Qwen/Qwen3.5-4B
     python -m lowrank_qwen.serve --state adaptive-r16-bf16 --model-path Qwen/Qwen3.5-27B
 
 `--state` names the state format (`lowrank_qwen.adaptive.AdaptiveState`). `--ranks` is a file that
-`lowrank_qwen.calibrate` wrote; Qwen3.5-4B and 9B come with theirs. Everything else goes to
+`lowrank_qwen.calibrate` wrote; Qwen3.5-4B, 9B and GLM-5.3-Flash come with theirs. Everything else goes to
 `sglang.launch_server` as it is. The default format needs an H100 or H200; the formats of the last two
 examples do not. With speculative decoding (`--speculative-algorithm NEXTN`) the default is another one, `WITH_GUESSING`.
 """
@@ -33,8 +33,8 @@ WITHOUT_CUDA = "adaptive-u16-bf16"
 """Average rank 16 too, but written back at every token, by Triton kernels, which are compiled for the GPU at hand."""
 
 KDA_STATE = "adaptive-u16-bf16-w8-r16"
-"""The default for models with Kimi Delta Attention. `DEFAULT_STATE` works for them too, in two thirds of the memory, but its
-accuracy is not measured on answers yet."""
+"""The default for models with Kimi Delta Attention. `DEFAULT_STATE` works for them too, in two thirds of the memory and as
+fast, and is level with dense states on HMMT for GLM, but 1.9 ± 2.4 points behind this one."""
 
 PLUGIN, KDA_PLUGIN = "lowrank_qwen.sglang_adaptive", "lowrank_qwen.sglang_kda"
 MODULES = {PLUGIN: "gdn_adaptive", KDA_PLUGIN: "plugin"}
