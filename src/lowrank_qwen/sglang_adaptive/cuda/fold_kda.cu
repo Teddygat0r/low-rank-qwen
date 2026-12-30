@@ -1,6 +1,6 @@
-// The write-back of low-rank KDA states in int8 (`sglang_kda.store`): `fold.cu` and `fold16.cu` for rows of two kinds. The
-// stored rows are in int8, but the first, the strongest direction, is in bfloat16. A token is `write` in int8 and `key / D` in
-// bfloat16 (`MIXED` in `state.h`).
+// The write-back of low-rank KDA states in int8 (`sglang_kda.store`): `fold.cu` and `fold16.cu` for rows of two kinds.
+// The stored rows are in int8, but the first, the strongest direction, is in bfloat16. A token is `write` in int8 and
+// `key / D` in bfloat16 (`MIXED` in `state.h`).
 //
 // Every row becomes numbers in bfloat16 as soon as it is read, `right` already multiplied by `D`. From there on it is the
 // write-back in bfloat16. f16, which that of Gated DeltaNet in int8 uses, has more digits but not the range: `D` makes some

@@ -47,4 +47,5 @@ def fold(store, slots: torch.Tensor) -> None:
         parts = store.value_dim // (32 if store.int8 else 16)
         grid = (parts, len(slots), len(table[0])) if dense and not whole else (len(slots), len(table[0]), 1)
         seed = ctypes.c_uint32(next(_seeds) * 0x9E3779B1 & 0xFFFFFFFF)
-        launch(kernel, grid, (128 if whole else 32, 1, 1), store.pool, totals, slots, *table, store.slot_rows, store.heads, seed, *more)
+        block = (128 if whole else 32, 1, 1)
+        launch(kernel, grid, block, store.pool, totals, slots, *table, store.slot_rows, store.heads, seed, *more)

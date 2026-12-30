@@ -88,7 +88,7 @@ def _shifts(starts: torch.Tensor) -> torch.Tensor:
 
 
 def _reordered(numbers: torch.Tensor) -> torch.Tensor:
-    """The numbers of every line `[..., 128, 8, 16]` from their own order to that of the pool, or back, which is the same."""
+    """The numbers of every line `[..., 128, 8, 16]` from their own order to that of the pool, or back: the same."""
     lines = torch.arange(128, device=numbers.device)[:, None]
     return numbers[..., lines, torch.arange(8, device=numbers.device) ^ (lines & 7), :]
 
@@ -96,9 +96,9 @@ def _reordered(numbers: torch.Tensor) -> torch.Tensor:
 def pack_full(states: torch.Tensor) -> torch.Tensor:
     """States `[..., 128, 128]` as `[..., FULL_ROW]` bfloat16 numbers.
 
-    A number n stands for `(n - shift) by_line by_key`. With another shift at every write-back, rounding to the nearest is
-    right on average, with half the squared error of rounding at random. Without the shift, channels that fade slowly would
-    not fade: rounding would undo every change below half a step, always.
+    A number n stands for `(n - shift) by_line by_key`. With another shift at every write-back, rounding to the nearest
+    is right on average, with half the squared error of rounding at random. Without the shift, channels that fade slowly
+    would not fade: rounding would undo every change below half a step, always.
     """
     states, device, generator = states.float(), states.device, adaptive.rounding_generator(states.device)
     left, right = (x.bfloat16() for x in adaptive.factor(states.contiguous(), DIRECTIONS, orthonormal=gram_schmidt))
@@ -517,7 +517,7 @@ class KdaStore(DelayedStore):
 
     @classmethod
     def rows_of_slot(cls, columns: torch.Tensor, stored: int, period: int, int8: bool) -> int:
-        """Rows of the pool per layer and slot for states of these sizes `[layers, heads]`, with `stored` for their columns."""
+        """Rows of the pool per layer and slot for states of these sizes `[layers, heads]`: `stored` for the columns."""
         return stored + cls.rows_beside(columns, int8) + columns.shape[1] * cls.rows_of_buffer(period, int8)
 
     def _full_index(self, layers: slice, layer: torch.Tensor, head: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:

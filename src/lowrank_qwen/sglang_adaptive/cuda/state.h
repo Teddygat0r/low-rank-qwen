@@ -262,7 +262,8 @@ __device__ __forceinline__ float2 products_bf16(const PartsFor<BYTES>& parts, in
 }
 
 #if MIXED
-// 16 lines of a full-size state, the first a multiple of 16, times the numbers that the parts of query and key stand for.
+// 16 lines of a full-size state, the first a multiple of 16, times the numbers that the parts of query and key stand
+// for.
 __device__ __forceinline__ float2 products_lines(const Parts& parts, int lane, const char* numbers, int first) {
     const int line = first + (lane & 15);
     int c[4] = {0, 0, 0, 0};

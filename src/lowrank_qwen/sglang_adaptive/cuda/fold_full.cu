@@ -1,8 +1,9 @@
-// The write-back of KDA states of full size in int8, in the format of `full_layout.h`. A block of four warps has one state:
-// it puts `(stored + sum_n left_n right_n^T) D` together in shared memory, finds its strongest directions and stores it.
+// The write-back of KDA states of full size in int8, in the format of `full_layout.h`. A block of four warps has one
+// state: it puts `(stored + sum_n left_n right_n^T) D` together in shared memory, finds its strongest directions and
+// stores it.
 //
-// The directions change little in 8 tokens. So the search starts from the old ones and takes two rounds; it loses no more
-// than three rounds from random ones. Some noise next to them lets a state start from nothing.
+// The directions change little in 8 tokens. So the search starts from the old ones and takes two rounds; it loses no
+// more than three rounds from random ones. Some noise next to them lets a state start from nothing.
 //
 // Compiled with -DKDA=1. The buffer has 8 rows, of which `fold_kda.cu` describes the format.
 #include "full.h"
@@ -36,9 +37,9 @@ FN void fold(const Pool& pool, const float* probe) {
     const Channels channels(pool, member, slot);
     Random random = {pool.seed ^ (blockIdx.y * 0x85ebca6b + blockIdx.x * 0xc2b2ae35 + t) * 0x27d4eb2f};
 
-    // All reads first, so that they wait for memory together. A warp has 32 lines, in two halves of 16; a thread has lines g
-    // and g + 8 of each and the channels 16 l to 16 l + 15 of every 64. For the tensor cores it also has `right` of
-    // tokens 2 l and 2 l + 1, and of directions 2 l and 2 l + 1, at the channels of its group.
+    // All reads first, so that they wait for memory together. A warp has 32 lines, in two halves of 16; a thread has
+    // lines g and g + 8 of each and the channels 16 l to 16 l + 15 of every 64. For the tensor cores it also has
+    // `right` of tokens 2 l and 2 l + 1, and of directions 2 l and 2 l + 1, at the channels of its group.
     u32 numbers[4][2][4], by_line[4], keys[2][16], rights[2][16];
     float token_left[4][2], left[4][2];
     auto line_of = [&](int i) { return 32 * warp + 8 * i + g; };
@@ -49,12 +50,14 @@ FN void fold(const Pool& pool, const float* probe) {
     const u32 raw_by_key = *(const u16*)state.at(BY_KEY + 2 * t), start = *(const u32*)state.at(SHIFT);
     const float own_decay = channels.decay[t];
     float begin[DIRECTIONS];
-    UNROLL for (int n = 0; n < DIRECTIONS; n++) begin[n] = real(*(const u16*)state.at(LEFTS + 2 * DIM * n + 2 * t) << 16);
+    UNROLL for (int n = 0; n < DIRECTIONS; n++)
+        begin[n] = real(*(const u16*)state.at(LEFTS + 2 * DIM * n + 2 * t) << 16);
     UNROLL for (int n = 0; n < 2; n++) {
         const char* from = buffer + (2 * l + n) * TOKEN_ROW;
         const u32 here = channels.tokens >> (2 * l + n) & 1 ? ~0u : 0u;  // if not, anything may be there
         const float scale = real((u32) * (const u16*)(from + DIM + 2 * warp) << 16 & here);
-        UNROLL for (int i = 0; i < 4; i++) token_left[i][n] = here ? (float)*(const signed char*)(from + line_of(i)) * scale : 0;
+        UNROLL for (int i = 0; i < 4; i++)
+            token_left[i][n] = here ? (float)*(const signed char*)(from + line_of(i)) * scale : 0;
         UNROLL for (int k = 0; k < 16; k += 4) {
             const int column = 128 * (k >> 3) + 4 * (k & 7) + 32 * (g >> 1);  // in bytes
             load(&keys[n][k], from + TOKEN_RIGHT + column);
@@ -63,7 +66,8 @@ FN void fold(const Pool& pool, const float* probe) {
             else UNROLL for (int i = 0; i < 4; i++) rights[n][k + i] = 0;
         }
         UNROLL for (int i = 0; i < 4; i++)
-            left[i][n] = l < 2 ? real(*(const u16*)state.at(LEFTS + 2 * DIM * (2 * l + n) + 2 * line_of(i)) << 16) : 0.f;
+            left[i][n] =
+                l < 2 ? real(*(const u16*)state.at(LEFTS + 2 * DIM * (2 * l + n) + 2 * line_of(i)) << 16) : 0.f;
     }
 
     sm.decay[t] = own_decay, sm.by_key[t] = real(raw_by_key << 16) * own_decay;
@@ -74,7 +78,8 @@ FN void fold(const Pool& pool, const float* probe) {
     __syncthreads();
     UNROLL for (int n = 0; n < DIRECTIONS; n++) {
         const float most = larger(sm.strongest[0][n], sm.strongest[1][n], sm.strongest[2][n], sm.strongest[3][n]);
-        number(sm.cut.left, n, t) = begin[n] * reciprocal(fmaxf(most, 1e-30f)) + NOISE_AT_START * probe[t * DIRECTIONS + n];
+        number(sm.cut.left, n, t) =
+            begin[n] * reciprocal(fmaxf(most, 1e-30f)) + NOISE_AT_START * probe[t * DIRECTIONS + n];
     }
 
     float largest = 0;
@@ -102,7 +107,8 @@ FN void fold(const Pool& pool, const float* probe) {
             UNROLL for (int k = 0; k < 16; k += 4) {
                 const int column = 64 * h + 16 * l + k;
                 const float4 decay = *(const float4*)&sm.decay[column], by_key = *(const float4*)&sm.by_key[column];
-                const float d[4] = {decay.x, decay.y, decay.z, decay.w}, scale[4] = {by_key.x, by_key.y, by_key.z, by_key.w};
+                const float d[4] = {decay.x, decay.y, decay.z, decay.w};
+                const float scale[4] = {by_key.x, by_key.y, by_key.z, by_key.w};
                 UNROLL for (int s = 0; s < 2; s++) {
                     const int i = 2 * half + s;
                     const int word = (int)numbers[i][h][k >> 2];
@@ -126,7 +132,8 @@ FN void fold(const Pool& pool, const float* probe) {
                 // At random: f16 would undo a slow decay of a state whose rest is much smaller than its directions.
                 const u32 low = random.next(), high = random.next();
                 sm.cut.state[line][chunk_at(line, (k >> 4) * 16 + 4 * l + (k >> 2 & 3))] = {
-                    round_factors(x[0] * to_line, x[1] * to_line, low), round_factors(x[2] * to_line, x[3] * to_line, high)};
+                    round_factors(x[0] * to_line, x[1] * to_line, low),
+                    round_factors(x[2] * to_line, x[3] * to_line, high)};
             }
         }
     }
@@ -138,6 +145,6 @@ FN void fold(const Pool& pool, const float* probe) {
     store_full(sm.cut, state, ROUNDS, common.next());
 }
 
-// With 128 registers a core has four blocks at once. With fewer it has five, but they move so much out of registers and back
-// that it takes longer.
+// With 128 registers a core has four blocks at once. With fewer it has five, but they move so much out of registers and
+// back that it takes longer.
 extern "C" __global__ __maxnreg__(128) void dense(ARGUMENTS, const float* probe) { fold(POOL, probe); }

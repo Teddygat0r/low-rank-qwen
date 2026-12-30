@@ -185,7 +185,8 @@ extern "C" __global__ void first_cut(char* rows, const float4* dense, const int*
 #if RANK == 0 && KDA && INT8
     __shared__ Space<DIRECTIONS> sm;
     load_state(sm, in, probe);
-    Random random = {seed ^ (blockIdx.y * 0x85ebca6b + blockIdx.x * 0xc2b2ae35 + 128) * 0x27d4eb2f};  // the same for the block
+    // The same bits for the whole block.
+    Random random = {seed ^ (blockIdx.y * 0x85ebca6b + blockIdx.x * 0xc2b2ae35 + 128) * 0x27d4eb2f};
     store_full(sm, {in.row(first_rows), in.row(strongest_rows)}, 3, random.next());
 #elif RANK == 0
     round_state(in);

@@ -13,9 +13,9 @@ uneven ranks are chosen for such cuts; their write-back always runs in Triton.
 
 The counterpart of `sglang_adaptive.gdn_adaptive` for Qwen3.5, with the same names of configurations. Built are the
 `weakest` rule in float32 and bfloat16, cut back every 4 or 8 tokens (`-w4`, `-w8`): ranks 4, 8 and 16 or
-uneven ones (`store`). `adaptive-u16-int8-w8-r16` keeps them in int8, except for the strongest directions and the keys in the
-buffer; only the CUDA kernels can do that, every 8 tokens and without weights. `adaptive-r128-w8` cuts nothing off, and `adaptive-r64-...` keeps every state dense
-next to its buffer: both must answer like the dense model.
+uneven ones (`store`). `adaptive-u16-int8-w8-r16` keeps them in int8, except for the strongest directions and the keys
+in the buffer; only the CUDA kernels can do that, every 8 tokens and without weights. `adaptive-r128-w8` cuts nothing
+off, and `adaptive-r64-...` keeps every state dense next to its buffer: both must answer like the dense model.
 
 The number of heads and the lower bound on the gates (K3, GLM) come from the model's configuration. If several GPUs share the
 model, each holds the states of some heads (`--tp-size`) or layers (`--pp-size`) and finds their ranks in the same file.
@@ -97,8 +97,9 @@ class StoreKDAKernel(TritonKDAKernel):
 
 @functools.cache
 def _rows_of_slot(all_layers: tuple[int, ...], model_layers: int, all_heads: int, tp_size: int, pp_size: int) -> int:
-    """Rows of the pool per layer and slot in int8. States of full size take more than the others, and how many there are
-    differs between the GPUs. All of them must have the same number of slots, so all make room for the one that needs most."""
+    """Rows of the pool per layer and slot in int8. States of full size take more than the others, and how many there
+    are differs between the GPUs. All of them must have the same number of slots, so all make room for the one that needs
+    most."""
     heads, needed = all_heads // tp_size, []
     for stage in range(pp_size):
         start, end = get_pp_indices(model_layers, stage, pp_size)

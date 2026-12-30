@@ -1,14 +1,15 @@
 // How a KDA state of full size is stored in int8 (`sglang_kda.store`), for the kernels that read and write it.
 //
-// `state = left right^T + rest`: 4 strong directions in bfloat16, and what they leave in int8 with a scale per line and one
-// per key channel. Both ideas are LeapQuant's (arXiv 2609.38166, Apache-2.0), also `by_key = sqrt(mean |rest|)`; the code
-// is ours. What differs is the rounding: number n of channel c stands for `(n - shift) by_line by_key`, where the shift is
-// between -1/2 and 1/2, another one for every channel and at every write-back. So rounding to the nearest is right on
-// average, and a channel that fades slowly does fade. Rounding at random is so too, but with twice the squared error.
+// `state = left right^T + rest`: 4 strong directions in bfloat16, and what they leave in int8 with a scale per line and
+// one per key channel. Both ideas are LeapQuant's (arXiv 2609.38166, Apache-2.0), also `by_key = sqrt(mean |rest|)`;
+// the code is ours. What differs is the rounding: number n of channel c stands for `(n - shift) by_line by_key`, where
+// the shift is between -1/2 and 1/2, another one for every channel and at every write-back. So rounding to the nearest
+// is right on average, and a channel that fades slowly does fade. Rounding at random is so too, but with twice the
+// squared error.
 //
-// The bytes are in two pieces, as the first is what `uneven.places` has for a full-size state: 64 rows, then 6 more. The
-// numbers of a line are in 8 parts of 16, part i at place `i ^ (line & 7)`: threads that load the same part of 8 lines
-// find them in different banks of the shared memory.
+// The bytes are in two pieces, as the first is what `uneven.places` has for a full-size state: 64 rows, then 6 more.
+// The numbers of a line are in 8 parts of 16, part i at place `i ^ (line & 7)`: threads that load the same part of 8
+// lines find them in different banks of the shared memory.
 #pragma once
 #include <cstdint>
 

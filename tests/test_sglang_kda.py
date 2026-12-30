@@ -269,7 +269,7 @@ def test_plugin_takes_int8_only_with_the_cuda_kernels(state, kernels, weighted, 
     more = dict(LOWRANK_QWEN_ADAPTIVE=state, LOWRANK_QWEN_CUDA=kernels, LOWRANK_QWEN_WEIGHTED=weighted)
     more["LOWRANK_QWEN_RANKS"] = str(tmp_path / "ranks.pt")
     write_ranks(more["LOWRANK_QWEN_RANKS"])
-    # 16 heads: 16 rows for each, 12 for its buffer, one more, and 5 more for every full-size state of the GPU with most.
+    # 16 heads: 16 rows for each, 12 for its buffer, one more, and 5 more for every full-size state of the fullest GPU.
     from lowrank_qwen import adaptive
     from lowrank_qwen.sglang_kda.store import layout
 

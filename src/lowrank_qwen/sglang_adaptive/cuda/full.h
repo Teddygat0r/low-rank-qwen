@@ -67,13 +67,15 @@ FN void store_full(Space<DIRECTIONS>& sm, const Pieces& to, int rounds, u32 rand
     u32 by_key[4];
     {
         const float4 a = found.sums[0][lane], b = found.sums[1][lane], c = found.sums[2][lane], d = found.sums[3][lane];
-        const float sum[4] = {a.x + b.x + c.x + d.x, a.y + b.y + c.y + d.y, a.z + b.z + c.z + d.z, a.w + b.w + c.w + d.w};
+        const float sum[4] = {a.x + b.x + c.x + d.x, a.y + b.y + c.y + d.y,  //
+                              a.z + b.z + c.z + d.z, a.w + b.w + c.w + d.w};
         UNROLL for (int k = 0; k < 4; k++) {
             const float mean = fmaxf(sum[k] * (1.f / DIM), 1e-30f), scale = nearest_bf16(mean * reciprocal_root(mean));
             by_key[k] = bits(scale), to_steps[k] = -reciprocal(scale), shift[k] = shift_of(random, 4 * lane + k);
         }
     }
-    if (warp == 0) *(uint2*)to.at(BY_KEY + 8 * lane) = {bytes(by_key[0], by_key[1], 0x7632), bytes(by_key[2], by_key[3], 0x7632)};
+    if (warp == 0)
+        *(uint2*)to.at(BY_KEY + 8 * lane) = {bytes(by_key[0], by_key[1], 0x7632), bytes(by_key[2], by_key[3], 0x7632)};
     if (t == 0) *(u32*)to.at(SHIFT) = random;
 
     UNROLL for (int i = 0; i < 32; i++) {
@@ -85,7 +87,8 @@ FN void store_full(Space<DIRECTIONS>& sm, const Pieces& to, int rounds, u32 rand
         // At most 126 steps, a little more as both scales are rounded, and the shift.
         const float by_line = nearest_bf16(fmaxf(most * (1 / 126.f), 1e-30f)), per_step = reciprocal(by_line);
         u32 n[4];
-        UNROLL for (int k = 0; k < 4; k++) n[k] = bits(fmaf(x[k], per_step, shift[k]) + 12582912.f);  // in the last byte
+        UNROLL for (int k = 0; k < 4; k++)
+            n[k] = bits(fmaf(x[k], per_step, shift[k]) + 12582912.f);  // the number is in the last byte
         *(u32*)(to.first + part_at(line, lane >> 2) + 4 * (lane & 3)) =
             bytes(bytes(n[0], n[1], 0x0040), bytes(n[2], n[3], 0x0040), 0x5410);
         if (lane == 0) found.by_line[line] = by_line;

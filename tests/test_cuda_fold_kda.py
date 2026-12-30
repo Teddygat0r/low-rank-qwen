@@ -177,8 +177,9 @@ def test_gates_close_to_one_are_not_lost():
 
 
 def errors_of_full_states(write_backs, gates, writes, every=1):
-    """States of full size over many write-backs with the kernels, in the format they had before (a scale per 32 numbers) and
-    in bfloat16. Returns by kind how much there is of what should be, per group of channels, and the squared error of all."""
+    """States of full size over many write-backs with the kernels, in the format they had before (a scale per 32
+    numbers) and in bfloat16. Returns by kind how much there is of what should be, per group of channels, and the squared
+    error of all."""
     from lowrank_qwen.sglang_adaptive.delayed import pack_int8, unpack_int8
 
     heads, everything = 8, slice(0, LAYERS)
@@ -211,8 +212,10 @@ def errors_of_full_states(write_backs, gates, writes, every=1):
         exact = (exact + new) * decay
         for kind, x in others.items():
             x = ((x + new) * decay).float()
-            packed = unpack_int8(pack_int8(x.unflatten(-2, (-1, 2)).flatten(-2))).view(x.shape) if kind == "before" else None
-            others[kind] = adaptive.round_factors(x, torch.bfloat16) if packed is None else packed
+            if kind == "before":
+                others[kind] = unpack_int8(pack_int8(x.unflatten(-2, (-1, 2)).flatten(-2))).view(x.shape)
+            else:
+                others[kind] = adaptive.round_factors(x, torch.bfloat16)
     others["now"], found = store.expand(everything, slots), {}
     for kind, x in others.items():
         kept = [
@@ -234,8 +237,8 @@ def test_full_states_are_nearly_as_exact_as_in_bfloat16():
 
 @pytest.mark.parametrize("every", [0, 50], ids=["nothing new", "rarely something new"])
 def test_channels_fade_over_2500_write_backs(every):
-    """In a simulation, rounding to the nearest without a shift kept 1.2 times as much as it should have for the gate 0.9999,
-    and 27 times for 0.9997."""
+    """In a simulation, rounding to the nearest without a shift kept 1.2 times as much as it should have for the gate
+    0.9999, and 27 times for 0.9997."""
     found = errors_of_full_states(2500, (0.9999, 0.9998, 0.9997), writes=0.05 * bool(every), every=max(every, 1))
     assert all(abs(x - 1) < 0.02 for x in found["now"][0]), found["now"]
 
