@@ -108,11 +108,13 @@ def test_ranks_of_the_served_formats(model, average, sizes):
 
 
 def test_ranks_of_glm(tmp_path, monkeypatch):
-    """The ones measured on HMMT, found by the model's name."""
+    """The ones measured on HMMT, on four GPUs that each chose for 16 heads. Found by the model's name."""
     monkeypatch.chdir(tmp_path)
-    path = uneven.cost_file("zai-org/GLM-5.3-Flash")
-    columns = uneven.load_columns(path, 16, layers=34, heads=64, period=8, rank_16=True)
-    assert {size: int((columns == size).sum()) for size in columns.unique().tolist()} == {4: 542, 8: 549, 16: 858, 64: 227}
+    cost = torch.load(uneven.cost_file("zai-org/GLM-5.3-Flash"), weights_only=True)["costs"]["output"].view(34, 64, -1)
+    ranks = uneven.ranks_for(8, True)
+    parts = [uneven.allocate(part.flatten(0, 1), 16, ranks, most_dense=34 * 4) for part in cost.split(16, dim=1)]
+    columns = torch.cat(parts)
+    assert {size: int((columns == size).sum()) for size in columns.unique().tolist()} == {4: 546, 8: 561, 16: 839, 64: 230}
 
 
 @pytest.mark.parametrize("model", ["Qwen/Qwen3.5-4B", "/models/Qwen3.5-9B/"])
