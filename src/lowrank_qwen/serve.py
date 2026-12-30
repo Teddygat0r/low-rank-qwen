@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 import torch
+from huggingface_hub import snapshot_download
 
 from lowrank_qwen import layerwise, uneven
 from lowrank_qwen.adaptive import AdaptiveState
@@ -73,6 +74,32 @@ def cuda_kernels(config: AdaptiveState, guessing: bool) -> str:
     if config.period == 12:  # only the kernel that checks guesses can read 12 rows
         return "decode" if guessing else ""
     return "decode,fold" if config.period in (4, 8) else ""
+
+
+def is_qwen4(model: str) -> bool:
+    try:
+        return layerwise.read_config(model).get("model_type") == "qwen4_moe"
+    except (OSError, ValueError):
+        return "qwen4" in model.lower()
+
+
+def qwen4_flags(model: str, options: Options) -> list[str]:
+    """What Qwen4 needs besides our states, as in all our tests: the plain tokenizer that lies next to its own one. Its own
+    one, and what reads its images, are Python code in the model's repository, which runs only if the user allows it."""
+    flags = []
+    if options.get("--tokenizer-path") is None and options.get("--trust-remote-code") is None:
+        folder = Path(model)
+        if not folder.is_dir():
+            folder = Path(snapshot_download(model, allow_patterns=["tokenizer-compat/*"]))
+        flags += ["--tokenizer-path", str(folder / "tokenizer-compat")]
+        if options.get("--disable-multimodal") is None:
+            flags += ["--disable-multimodal"]
+        print("Qwen4 with its plain tokenizer, for text only. For images add --trust-remote-code (not tested).", flush=True)
+    if options.get("--qsa-indexer-dtype") is None:
+        flags += ["--qsa-indexer-dtype", "fp8_e4m3"]
+    if options.get("--weight-loader-disable-mmap") is None:  # its 256 experts take 7 minutes to load otherwise
+        flags += ["--weight-loader-disable-mmap"]
+    return flags
 
 
 def has_kda(model: str) -> bool:
@@ -147,6 +174,8 @@ def server_command(
     flags = ["--disable-radix-cache"]  # prefix caching of recurrent states is not supported
     if config.dtype != torch.float32:  # int8 states are packed into bfloat16 numbers
         flags += ["--mamba-ssm-dtype", "bfloat16"]
+    if is_qwen4(model):
+        flags += qwen4_flags(model, options)
     if config.rule == "svd":  # its solver cannot be recorded into a CUDA graph
         flags += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
     trusted = 1 <= int(options.get("--chunked-prefill-size") or 8192) <= FLASHINFER_TOKENS

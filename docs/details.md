@@ -4,6 +4,7 @@ The [front page](../README.md) has the quick start. This page has the rest.
 
 - [Server options](#server-options)
 - [State formats](#state-formats)
+- [Qwen4-35B-A3B](#qwen4-35b-a3b)
 - [Kimi K3 and GLM-5.3-Flash](#kimi-k3-and-glm-53-flash)
 - [Your own model](#your-own-model)
 - [Speed](#speed)
@@ -38,6 +39,12 @@ Every option that `lowrank_qwen.serve` does not know goes to `sglang.launch_serv
 *Rank 16 on average* means that every state gets the rank it needs: 4, 8 or 16, and the most demanding ones stay
 uncompressed. The ranks for the 4B, 9B and 27B, Qwen4-35B-A3B and GLM-5.3-Flash come with the package. This table is
 about Qwen3.5; for Kimi and GLM see [below](#kimi-k3-and-glm-53-flash).
+
+## Qwen4-35B-A3B
+
+The launcher adds what our tests used: `--qsa-indexer-dtype fp8_e4m3`, and the plain tokenizer that comes with the model
+(`tokenizer-compat/`), for text only. Qwen4's own tokenizer and its image reader are Python code in the model's repository. They run only if you add
+`--trust-remote-code`, which we have not tested. Guessing ahead is not supported for this model.
 
 ## Kimi K3 and GLM-5.3-Flash
 

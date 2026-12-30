@@ -37,7 +37,7 @@ curl http://localhost:30000/v1/chat/completions -H "Content-Type: application/js
 
 ```bash
 uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-27B
-uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen4-35B-A3B --qsa-indexer-dtype fp8_e4m3
+uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen4-35B-A3B
 uv run python -m lowrank_qwen.serve --model-path zai-org/GLM-5.3-Flash --tp-size 4 --state adaptive-u16-int8-w8-r16
 ```
 
