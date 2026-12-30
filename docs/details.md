@@ -46,6 +46,9 @@ The launcher adds what our tests used: `--qsa-indexer-dtype fp8_e4m3`, `--mem-fr
 (`tokenizer-compat/`), for text only. Qwen4's own tokenizer and its image reader are Python code in the model's repository. They run only if you add
 `--trust-remote-code`, which we have not tested. Guessing ahead is not supported for this model.
 
+On one H200 with 512 chats it decodes 18,686 tokens/s: 1.56 times SGLang as shipped, and 1.26 times SGLang with 16-bit states and its fastest kernel
+([more](results.md#qwen4-35b-a3b)).
+
 ## Kimi K3 and GLM-5.3-Flash
 
 The ranks for GLM-5.3-Flash come with the package. For Kimi K3 and Kimi Linear, measure them first:

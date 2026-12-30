@@ -1375,6 +1375,16 @@ with `--qsa-indexer-dtype fp8_e4m3`:
 
 Each server was started once, dense at 32 to 256 requests twice (within 1%).
 
+Against SGLang as shipped, with float32 states, in one job (27277, prompts of 128 tokens, median of 3 runs, `--qsa-indexer-dtype fp8_e4m3` for all):
+
+| requests | 32 | 256 | 512 |
+|---|---:|---:|---:|
+| SGLang as shipped | 2602 | 8826 | 11984 |
+| dense, bf16, FlashInfer kernel | 2767 | 10365 | 14866 |
+| **ours, int8** | 2881 | 12097 | **18686** |
+| *ours against as shipped* | 1.11x | 1.37x | **1.56x** |
+| *ours against bf16* | 1.04x | 1.17x | 1.26x |
+
 **Reading the prompts is as fast as in SGLang** since the changes [described for the 4B](#other-engines-small-batches-and-long-prompts).
 Seconds until all are read, median of 5 runs (3 to 7 for long ones and the old code):
 

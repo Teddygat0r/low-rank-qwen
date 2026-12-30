@@ -6,7 +6,7 @@
 | | tokens per second, against SGLang as shipped | state memory per chat |
 |---|---|---|
 | Qwen3.5-4B, one H200, 256 chats | **1.8x** | 48 → 5 MiB, **9.6x smaller** |
-| Qwen4-35B-A3B, one H200, 512 chats | **1.26x** (SGLang set to 16-bit states) | 60 → 6.2 MiB, **9.7x smaller** |
+| Qwen4-35B-A3B, one H200, 512 chats | **1.56x** | 60 → 6.2 MiB, **9.7x smaller** |
 | GLM-5.3-Flash, four H200, 512 chats | **1.2x** | 136 → 19 MiB, **7.2x smaller** |
 
 No measurable loss of right answers on hard math problems (HMMT). With only a few chats the speed is about the same.
@@ -22,7 +22,7 @@ uv sync
 uv run python -m lowrank_qwen.serve --model-path Qwen/Qwen3.5-4B --port 30000
 ```
 
-When the log says `The server is fired up and ready to roll!`, ask it something. It speaks the OpenAI API:
+After a few minutes (10 to 15 for GLM) the log says `The server is fired up and ready to roll!` Then ask it something. It speaks the OpenAI API:
 
 ```bash
 curl http://localhost:30000/v1/chat/completions -H "Content-Type: application/json" -d '{
