@@ -72,7 +72,7 @@ as K3 and is accepted too, but we have not run it. The same two commands measure
   and 28 MiB for GLM instead of 136. `--state adaptive-u16-int8-w8-r16` keeps them in 8-bit numbers, 57 and 19 MiB. Both are equally
   fast in the server. Guessing ahead is not built for these models.
 - **GLM as a whole** solves 111 and 112 of 132 hard math problems (HMMT) with our 16-bit states, 109 and 109 with the 8-bit ones, and 108
-  with uncompressed ones (one run): no loss seen, but with so few runs a loss of a few points could hide.
+  and 107 with uncompressed ones: no loss seen, but with so few runs a loss of a few points could hide.
 - **GLM's speed** on four H200 with 512 chats: about 14,000 tokens/s with either, 21% more than SGLang's default and 9 to 10% more than SGLang with
   16-bit states. With 256 chats it is 15% more than the default, with 8 chats nothing.
 - **K3 is tested only on its first 5 layers**, with the real weights: the KL divergence is 0.009 nats per token (0.12 with rank 16

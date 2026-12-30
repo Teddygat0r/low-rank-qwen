@@ -260,14 +260,14 @@ or without our states; `lowrank_qwen.serve` works around it. The first start wit
 
 | | dense, 32-bit | ours, bf16 | ours, int8 | int8, the earlier format |
 |---|---:|---:|---:|---:|
-| HMMT February 2026, 33 problems, 4 answers each, at most 81,920 tokens | 108 of 132 | **111, 112** | **109, 109** | 102, 106 |
-| cut off at the limit | 21 | 15, 15 | 21, 18 | 26, 21 |
-| tokens per answer | 32,559 | 28,039, 27,036 | 29,291, 26,950 | 30,006, 28,723 |
+| HMMT February 2026, right of 132 (33 problems, 4 answers each, at most 81,920 tokens) | 108, 107 | **111, 112** | **109, 109** | 102, 106 |
+| cut off at the limit | 21, 25 | 15, 15 | 21, 18 | 26, 21 |
+| tokens per answer | 32,559, 34,070 | 28,039, 27,036 | 29,291, 26,950 | 30,006, 28,723 |
 | states per chat | 136 MiB | 28 MiB | 19 MiB | 18 MiB |
 
-(Average 16. Jobs 26821, 26829 and 26834; 27137; 27247 and 27248; 26982 and 27136.) Paired by problem, in points: bf16 against dense +2.7 ± 2.5, int8 against
-dense +0.8 ± 2.5, int8 against bf16 -1.9 ± 2.4, int8 against its earlier format +3.8 ± 1.8. So no loss against dense is seen, but dense had one run only,
-and a loss of a few points could hide. GSM8K, greedy, 200 problems: 197 to 199 right for all of them.
+(Average 16. Jobs 26821, 26829 and 26834; 27288; 27137; 27247 and 27248; 26982 and 27136.) Paired by problem, in points: bf16 against dense +3.0 ± 2.5, int8 against
+dense +1.1 ± 2.3, int8 against bf16 -1.9 ± 2.4, int8 against its earlier format +3.8 ± 1.8. So no loss against dense is seen, but with two runs each
+a loss of a few points could hide. GSM8K, greedy, 200 problems: 196 to 199 right for all of them.
 
 KL is a poor test for this model. `--check` gives 0.227 ± 0.042 at average 16, 0.284 at average 12 and 0.371 with rank 16 everywhere, far more
 than on the first layers. But random changes the size of a rounding error, on dense states, already give about 0.135, and the loss on the text does
