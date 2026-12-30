@@ -35,7 +35,7 @@ from throughput import SGLang, decode, prompts, text_statistics
 GROUPS = [  # the first match counts
     (
         "state: write back",
-        r"^(low_rank|rank_16|dense)_(bf16|int8)$|^close$|_fold_kernel|_fold_dense|_rebase_|_small_svd|_local_svd|flush|replay.*(write|commit|fold|materiali)",
+        r"^(low_rank|rank_16|dense)(_(bf16|int8))?$|^close$|_fold_kernel|_fold_dense|_rebase_|_small_svd|_local_svd|flush|replay.*(write|commit|fold|materiali)",
     ),
     ("state: undo wrong guesses", r"^accept$|_recon_kernel|_fused_mamba_state_scatter|_fused_conv_window_scatter|spec_fold|compact_commit|exact_fold"),
     ("state: check guesses", r"fused_sigmoid_gating|^check$|spec_circular|_check_kernel"),

@@ -337,7 +337,8 @@ states and 18.9 for the experts. With ours it takes 29.4: 0.7 for the states, 18
 | NVFP4 | 512 | 10,317 | 11,344 | **12,415** | | 26866 |
 
 So ours is 1.21x the default and 1.09x to 1.10x SGLang with 16-bit states at 512 chats, and int8 is as fast as bf16. A recorded step at 512 chats takes 44.5 ms by default, 9.3 of
-them for the states; 40.3 and 5.4 with 16-bit states; 36.4 and 1.4 with ours in bf16 (job 26858). The step was not recorded for int8.
+them for the states; 40.3 and 5.4 with 16-bit states; 36.4 and 1.4 with ours in bf16 (job 26858). In int8 it
+takes 36.6, and the states 1.4 again: 0.91 for reading and 0.51 for the write-back (job 27289, where the default took 44.3 and 9.3).
 
 **A bug this run found.** On several GPUs with uneven ranks the server froze within minutes, as soon as tokens were drawn at random. After a
 prompt we rounded the states with PyTorch's shared random numbers, from which SGLang also draws the tokens. Every GPU has heads of other sizes, so each
