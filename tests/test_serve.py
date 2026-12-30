@@ -170,7 +170,8 @@ def test_qwen4_runs_no_code_of_the_model_unless_allowed(tmp_path):
     _, command = server_command(None, str(folder), [])
     assert command[command.index("--tokenizer-path") + 1] == str(folder / "tokenizer-compat")
     assert command[command.index("--qsa-indexer-dtype") + 1] == "fp8_e4m3" and "--disable-multimodal" in command
-    _, command = server_command(None, str(folder), ["--trust-remote-code", "--qsa-indexer-dtype", "bfloat16"])
+    assert command[command.index("--mem-fraction-static") + 1] == "0.85"
+    _, command = server_command(None, str(folder), ["--trust-remote-code", "--qsa-indexer-dtype", "bfloat16", "--mem-fraction-static=0.8"])
     assert "--tokenizer-path" not in command and "--disable-multimodal" not in command
-    assert command.count("--qsa-indexer-dtype") == 1
+    assert command.count("--qsa-indexer-dtype") == 1 and "--mem-fraction-static" not in command
     assert "--qsa-indexer-dtype" not in server_command(None, "Qwen/Qwen3.5-4B", [])[1]

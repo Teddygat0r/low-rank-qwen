@@ -42,7 +42,7 @@ about Qwen3.5; for Kimi and GLM see [below](#kimi-k3-and-glm-53-flash).
 
 ## Qwen4-35B-A3B
 
-The launcher adds what our tests used: `--qsa-indexer-dtype fp8_e4m3`, and the plain tokenizer that comes with the model
+The launcher adds what our tests used: `--qsa-indexer-dtype fp8_e4m3`, `--mem-fraction-static 0.85`, and the plain tokenizer that comes with the model
 (`tokenizer-compat/`), for text only. Qwen4's own tokenizer and its image reader are Python code in the model's repository. They run only if you add
 `--trust-remote-code`, which we have not tested. Guessing ahead is not supported for this model.
 

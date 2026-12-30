@@ -99,6 +99,8 @@ def qwen4_flags(model: str, options: Options) -> list[str]:
         flags += ["--qsa-indexer-dtype", "fp8_e4m3"]
     if options.get("--weight-loader-disable-mmap") is None:  # its 256 experts take 7 minutes to load otherwise
         flags += ["--weight-loader-disable-mmap"]
+    if options.get("--mem-fraction-static") is None:  # with the 0.9 that SGLang chooses, an H200 is full before it is ready
+        flags += ["--mem-fraction-static", "0.85"]
     return flags
 
 
