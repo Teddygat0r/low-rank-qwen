@@ -1,7 +1,7 @@
 // The write-back of KDA states of full size in int8, in the format of `full_layout.h`. A block of four warps has one state:
 // it puts `(stored + sum_n left_n right_n^T) D` together in shared memory, finds its strongest directions and stores it.
 //
-// The directions change little in 8 tokens. So the search starts from the old ones and takes one round; it loses no more
+// The directions change little in 8 tokens. So the search starts from the old ones and takes two rounds; it loses no more
 // than three rounds from random ones. Some noise next to them lets a state start from nothing.
 //
 // Compiled with -DKDA=1. The buffer has 8 rows, of which `fold_kda.cu` describes the format.
@@ -9,9 +9,7 @@
 
 static_assert(KDA && PERIOD == 8);
 constexpr int TOKEN_ROW = 400, TOKEN_RIGHT = DIM + 16;  // bytes: `write`, its 4 scales, 8 unused ones, `key / D`
-#ifndef ROUNDS
-#define ROUNDS 2
-#endif
+constexpr int ROUNDS = 2;
 constexpr float NOISE_AT_START = 0.02f;                 // next to 1, the largest number of a direction
 
 struct alignas(16) Shared {
@@ -140,7 +138,6 @@ FN void fold(const Pool& pool, const float* probe) {
     store_full(sm.cut, state, ROUNDS, common.next());
 }
 
-#ifndef LIMIT
-#define LIMIT 128
-#endif
-extern "C" __global__ __maxnreg__(LIMIT) void dense(ARGUMENTS, const float* probe) { fold(POOL, probe); }
+// With 128 registers a core has four blocks at once. With fewer it has five, but they move so much out of registers and back
+// that it takes longer.
+extern "C" __global__ __maxnreg__(128) void dense(ARGUMENTS, const float* probe) { fold(POOL, probe); }

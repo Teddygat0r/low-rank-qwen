@@ -228,8 +228,8 @@ def test_full_states_are_nearly_as_exact_as_in_bfloat16():
     """What they had before, a scale per 32 numbers and random rounding, must not pass."""
     found = errors_of_full_states(300, (0.9999, 0.999, 0.99, 0.9), writes=0.3)
     now, before, bf16 = (found[kind][1] for kind in ("now", "before", "bf16"))
-    limit = 12 * bf16
-    assert now < limit < before / 1.5
+    limit = 2 * bf16
+    assert now < limit < before / 2
 
 
 @pytest.mark.parametrize("every", [0, 50], ids=["nothing new", "rarely something new"])
