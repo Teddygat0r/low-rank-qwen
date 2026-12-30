@@ -173,10 +173,15 @@ unfinished at the limit. "/" separates runs, and the 16-bit column is SGLang's o
 
 ## Related work
 
-**The core idea is not new.** [ReBasis](https://arxiv.org/abs/2612.27979) (December 2026) published it before us: it also
-keeps a low-rank state per request and updates it at every token. Its authors have released no code that we know of. We found
-it after building our first version, and rebuilt its rule for which direction to drop at every token. The default format does
-not use that rule: it cuts 8 tokens at once, in its own way. New here are, as far as we know, choosing uneven ranks by their effect on
-the model's output, and the repair that makes the rule of ReBasis work in 16-bit numbers. Also compared: [SPARE](https://arxiv.org/abs/2611.07552) (one fixed basis),
+**What is ours.** We came to low-rank states per chat, updated at every token, on our own, and had them running before we knew
+[ReBasis](https://arxiv.org/abs/2612.27979) (December 2026), which published the same core idea before us. Also our own: the default cut, which
+merges 8 tokens at once, and the CUDA kernels. New, as far as we know: choosing uneven ranks by their effect on the model's output, and
+a repair that makes the rule of ReBasis work in 16-bit numbers.
+
+**What we took from others.** After finding ReBasis we rebuilt its rule for which direction to drop, as our own first rule lost points on long
+answers. The formats that cut at every token still use it; the default does not. ReBasis has released no code that we know of. The 8-bit form of the
+full-size states of GLM and Kimi follows [LeapQuant](https://arxiv.org/abs/2609.38166), with our own code and rounding.
+
+**Also compared:** [SPARE](https://arxiv.org/abs/2611.07552) (one fixed basis),
 [SinkState](https://arxiv.org/abs/2611.14246), [FastRebase](https://arxiv.org/abs/2612.28739) (both rebuilt from their
 papers; they collect tokens in a buffer too) and [LeapQuant](https://arxiv.org/abs/2609.38166) (its authors' kernels).

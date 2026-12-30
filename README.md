@@ -63,7 +63,7 @@ merged in every 8 tokens. [The idea step by step, with figures](docs/writeup.md)
 
 - [Details](docs/details.md): state formats, other GPUs, options, tests, limits
 - [Every experiment](docs/results.md), and [Kimi and GLM](docs/kimi-linear.md)
-- Built on ideas from [ReBasis](https://arxiv.org/abs/2612.27979), which published low-rank states first, and
-  [LeapQuant](https://arxiv.org/abs/2609.38166) ([related work](docs/details.md#related-work))
+- We started from our own idea of low-rank states per chat, and later also built on [ReBasis](https://arxiv.org/abs/2612.27979) and
+  [LeapQuant](https://arxiv.org/abs/2609.38166): [what is ours and what is theirs](docs/details.md#related-work)
 
 [MIT license](LICENSE). SGLang is installed separately and keeps its own license, Apache-2.0.

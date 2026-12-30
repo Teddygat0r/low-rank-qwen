@@ -131,7 +131,7 @@ We don't need all the directions in perfect order, though. Because each token ad
 
 The number of steps is fixed, and all of them are small matrix products or eliminations. Each state is handled by one group of 32 GPU threads, without waiting for any other state. We wrote this as hand-tuned kernels (programs that run on the GPU) in CUDA.
 
-The starting point for this was [ReBasis](https://arxiv.org/abs/2612.27979), which published a low-rank state per chat, updated at every token, before us. It finds the single weakest direction and drops it after each token. Our first working version followed that rule. The cut above does the same job for 8 tokens at once.
+We had low-rank states per chat, updated at every token, running before we found [ReBasis](https://arxiv.org/abs/2612.27979), which published the same core idea before us. Our own first rule for what to drop lost points on long answers (see [What did not work](#what-did-not-work)). ReBasis finds the single weakest direction and drops it after each token, and our first version that held up on long answers followed that rule. The cut above is our own, and does the same job for 8 tokens at once.
 
 ### Not every state needs the same rank
 

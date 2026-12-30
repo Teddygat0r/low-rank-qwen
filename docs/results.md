@@ -87,8 +87,8 @@ Per-request state (our follow-up):
 - **In the same server, on Qwen3.5-4B, 27B and 35B-A3B, the bf16 states are faster than LeapQuant**
   (rank 16 by 3 to 10%, rank 8 by 8 to 20%) and smaller. Both beat our rebuilds of SinkState and
   FastRebase, which released no code: [comparison](#compared-with-sinkstate-fastrebase-and-leapquant).
-- **The idea is not new.** ReBasis ([arXiv 2612.27979](https://arxiv.org/abs/2612.27979), December
-  2026) published the same core idea: it also keeps a fixed-rank basis per request and updates it on every token.
+- **ReBasis has the same core idea.** We found it ([arXiv 2612.27979](https://arxiv.org/abs/2612.27979), December
+  2026) after building our first version: it also keeps a fixed-rank basis per request and updates it on every token.
 - **One compression per prompt remains**, at the end of prefill. It is a short Gram-Schmidt
   iteration over all layers in one call and takes 0.3 ms for a single prompt.
 
