@@ -84,15 +84,24 @@ The write-back multiplies `right` by `D` and sets `D` to 1. The reading itself i
   the model has a lower bound for its gates, as Kimi K3 (-5).
 - **Two copies of `D`**, used in turn: several GPU programs read a state while one writes the next `D`. This is 0.6 MiB per request.
 - **int8** (`adaptive-u16-int8-w8-r16`) is built for the CUDA kernels only, and only for a write-back every 8 tokens. bf16 stays the
-  default, because int8 has not been tested on answers yet. After a write-back `D` is 1, so the stored rows are plain numbers and look like
-  Qwen3.5's: int8 with a scale per 32 numbers, the strongest direction in bf16. In the buffer only the written value is int8. `key / D` stays in
-  bf16, because under one scale for 32 numbers it would lose the slow channels next to the fast ones. (LeapQuant also keeps
-  the keys of its buffer in bf16.) A head takes 8,912 bytes instead of 13,312: 4,624 for the stored rows, 3,264 for the buffer, 1,024 for `D`.
+  default, because int8 in its present form has not been tested on answers yet. After a write-back `D` is 1, so the stored rows are plain numbers
+  and those of low-rank states look like Qwen3.5's: int8 with a scale per 32 numbers, the strongest direction in bf16. In the buffer only the
+  written value is int8. `key / D` stays in bf16, because under one scale for 32 numbers it would lose the slow channels next to the fast ones.
+  (LeapQuant also keeps the keys of its buffer in bf16.)
+- **Full-size states in int8** are stored the way of [LeapQuant](https://arxiv.org/abs/2609.38166): 4 strong directions in bf16, found anew at
+  every write-back, and what they leave in int8, with a scale per line and one per key channel. The idea is theirs, the code is ours. One thing
+  differs: every write-back shifts the grid that a number is rounded to by a random part of a step, another one per channel, and the reader takes the shift out
+  again. Rounding to the nearest without that never lets go of a channel that fades by less than half a step per write-back: after 3,750 write-backs
+  with nothing new, 1.2 times as much was left as should be, and 27 times for the gate 0.9997. Rounding at random forgets as it should, with
+  twice the squared error of ours.
+- **Memory in int8**: a GLM head on four GPUs takes 9,065 bytes instead of 13,312: 4,777 for the stored rows, 3,264 for the buffer, 1,024 for `D`. A
+  full-size state needs 5 rows (1,360 bytes) more than its 64. The GPUs hold 56 to 59 such states each, and all make room for as many as the
+  fullest one has, because SGLang's slots must be equally large everywhere.
 - **Prompts** are read with dense states by SGLang's own kernel, then compressed, as for Qwen3.5.
 
 Code: `lowrank_qwen/kda.py` (reference in PyTorch), `lowrank_qwen/sglang_kda/` (store and plug-in), and a switch `KDA` in the
 CUDA kernels `decode.cu`, `fold.cu` and `fold16.cu`. Without the switch they compile to the same bytes as before. The write-back in
-int8 has a file of its own, `fold_kda.cu`.
+int8 has files of its own, `fold_kda.cu` for low-rank states and `fold_full.cu` for full-size ones, whose format is in `full_layout.h`.
 
 ## 4. Is it right?
 
@@ -120,12 +129,28 @@ The floor is high, probably because tiny rounding differences already change whi
 Our kernels and bf16 cost nothing measurable, the ranks do. The weighted cut keeps what later tokens read
 (`docs/hmmt-analysis.md`, section 3). It is built for the Triton write-back only.
 
-**int8 against bf16**, both with the CUDA kernels (jobs 26900 and 26901). GLM is cut to its first 6 layers here, as in section 6:
+**int8 against bf16**, both with the CUDA kernels (jobs 26900 and 26901, still with the earlier format of full-size states in int8, see below). GLM is cut to its first 6 layers here, as in section 6:
 
 | | Kimi Linear, chats | GSM8K | GLM, first layers, chats | GSM8K |
 |---|---|---|---|---|
 | average 16, bf16 | 0.0097 ± 0.0009 | 0.0100 ± 0.0004 | 0.0003 | 0.0004 |
 | average 16, int8 | 0.0099 ± 0.0009 | 0.0108 ± 0.0006 | 0.0004 | 0.0004 |
+
+That test did not see a problem which HMMT saw: GLM as a whole solved 102 and 106 of 132 problems with int8, and 111 and 112 with bf16. Full-size
+states, the heads that matter most, had one scale per 32 numbers then, and the error of what they read grew with the text. They now have
+the format of section 3. **It has not been measured on HMMT yet.** What is measured is the squared error of a head's output, relative to its size, in
+1e-4, on the first 6 layers of GLM with the real kernels (jobs 27216, 27238, 27239 and 27242; 1,024 tokens: 2 chats and 2 GSM8K texts,
+8,192: 2 chats, 16,384: one):
+
+| full-size states | 1,024 tokens | last quarter | 8,192 tokens | last quarter | 16,384 tokens | last quarter |
+|---|---:|---:|---:|---:|---:|---:|
+| bf16 | 0.39 | 0.58 | 1.01 | 1.23 | 1.32 | 1.73 |
+| int8, the earlier format | 11.35 | 16.07 | 24.39 | 27.27 | | |
+| **int8, now** | **1.14** | **1.53** | **2.47** | **2.84** | **3.34** | **3.65** |
+| LeapQuant's kernels | 0.52 | 0.77 | 1.47 | 1.90 | | |
+
+About 0.3 of what is left at 1,024 tokens comes from the written values in the buffer, which stay in int8. Heads with low-rank states lose nothing
+measurable to int8: with rank 16 their error is 78.1 at 8,192 tokens, and 77.3 in bf16.
 
 ## 5. In the server
 
@@ -256,16 +281,20 @@ of our states are those of its first 4 KDA layers, repeated.
 | SGLang 16-bit | 0.351 | 0.618 | 2.214 | 4.211 |
 | **ours, average 16** | **0.220** | **0.317** | **0.673** | **1.120** |
 
-**int8 against bf16**, ms per token, our kernels alone (job 26902):
+**int8 against bf16**, ms per token, our kernels alone (job 27226):
 
 | chats | 8 | 32 | 128 | 256 | states per chat |
 |---|---:|---:|---:|---:|---:|
-| GLM on four GPUs, bf16 | 0.112 | 0.174 | 0.418 | 0.709 | 28 MiB |
-| GLM, int8 | 0.115 | 0.167 | 0.370 | 0.635 | 18 MiB |
-| K3 on eight GPUs, bf16 | 0.220 | 0.317 | 0.673 | 1.123 | 84 MiB |
-| K3, int8 | 0.225 | 0.312 | 0.596 | 1.017 | 56 MiB |
-| Kimi Linear on one GPU, bf16 | 0.079 | 0.154 | 0.437 | 0.783 | 8.1 MiB |
-| Kimi Linear, int8 | 0.078 | 0.143 | 0.397 | 0.692 | 5.4 MiB |
+| GLM on four GPUs, bf16 | 0.112 | 0.174 | 0.417 | 0.710 | 28 MiB |
+| GLM, int8 | 0.123 | 0.189 | 0.433 | 0.757 | 19 MiB |
+| K3 on eight GPUs, bf16 | 0.221 | 0.318 | 0.674 | 1.123 | 84 MiB |
+| K3, int8 | 0.248 | 0.355 | 0.709 | 1.241 | 57 MiB |
+| Kimi Linear on one GPU, bf16 | 0.079 | 0.154 | 0.436 | 0.781 | 8.1 MiB |
+| Kimi Linear, int8 | 0.085 | 0.159 | 0.436 | 0.759 | 5.5 MiB |
+
+So int8 saves a third of the memory, not time: it is between 3% faster and 12% slower. Its write-back takes 1.2 to 1.8 times as long:
+that of full-size states 3.7 times (job 27230), because their strong directions are found anew. Reading is up to 13% faster than in bf16 with many chats,
+and up to 9% slower with 8.
 
 SGLang also has a fused kernel for these models, in 32 bits, which does the convolution before the states and the norm after them as well. It takes 0.292,
 0.827, 2.983 and 5.840 ms for GLM; ours with these two steps takes 0.228, 0.329, 0.737 and 1.217. SGLang uses it for GLM below 128 chats here.
@@ -298,7 +327,8 @@ machine that holds the whole model.
   states, mostly in loops. No coding benchmark was run.
 - **Average 12 with weighted cuts** looks as good as average 16. Its write-back is not in the CUDA kernels, so it has no speed yet.
 - **Kimi K3** ran only cut to its first layers (section 6).
-- **int8** was only compared kernel by kernel and by its drift: no server run and no benchmark yet.
+- **int8** in its present form was only compared kernel by kernel and by the error of the heads: no server run and no benchmark yet. On HMMT the earlier
+  format of full-size states lost about 6 points on GLM.
 - **Not built**: speculative decoding, reuse of prompts (the server needs `--disable-radix-cache`).
 - SGLang's buffered states (ReplaySSM) and its Helion kernel (not installed) were not timed.
 - The ranks come from 10 chats and 12 worked GSM8K answers of the training split. GSM8K is thus the friendliest test for them.

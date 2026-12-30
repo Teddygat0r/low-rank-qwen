@@ -234,7 +234,8 @@ def test_full_states_are_nearly_as_exact_as_in_bfloat16():
 
 @pytest.mark.parametrize("every", [0, 50], ids=["nothing new", "rarely something new"])
 def test_channels_fade_over_2500_write_backs(every):
-    """Rounding to the nearest without a shift would keep 1.1 to 3 times as much as it should."""
+    """In a simulation, rounding to the nearest without a shift kept 1.2 times as much as it should have for the gate 0.9999,
+    and 27 times for 0.9997."""
     found = errors_of_full_states(2500, (0.9999, 0.9998, 0.9997), writes=0.05 * bool(every), every=max(every, 1))
     assert all(abs(x - 1) < 0.02 for x in found["now"][0]), found["now"]
 
