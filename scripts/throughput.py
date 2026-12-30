@@ -100,15 +100,15 @@ def load_tokenizer():
 
 
 def gsm8k_prompts(count: int, length: int) -> list[list[int]]:
-    """GSM8K questions in a row, cut off anywhere."""
+    """GSM8K questions in a row, cut off anywhere. When they run out, every further prompt has them in its own order."""
     tokenizer = load_tokenizer()
     problems = [problem.prompt + "\n\n" for problem in BENCHMARKS["gsm8k"](1000).problems]
+    batch = []
     if length <= PROMPT_TOKENS:
         ids = tokenizer("".join(problems), add_special_tokens=False).input_ids
-        return [ids[i * length : (i + 1) * length] for i in range(count)]
+        batch = [ids[i * length : (i + 1) * length] for i in range(min(count, len(ids) // length))]
     questions = tokenizer(problems, add_special_tokens=False).input_ids
-    batch = []
-    for i in range(count):  # every prompt has the questions in its own order
+    for i in range(len(batch), count):
         shuffled = random.Random(i).sample(questions, len(questions))
         batch.append([token for question in shuffled for token in question][:length])
     assert all(len(prompt) == length for prompt in batch)
