@@ -32,8 +32,8 @@ def make_store(random, heads, columns, average, period, dtype, gate_bound):
     int8 = dtype == torch.int8
     if int8 and cuda.ENABLED != {"decode", "fold"}:
         pytest.skip("int8 for KDA needs LOWRANK_QWEN_CUDA=decode,fold")
-    rows = average + int8 + KdaStore.rows_of_buffer(period, int8)
-    pool = random(LAYERS, SLOTS, heads, INT8_ROW if int8 else 2 * DIM, rows).to(torch.bfloat16 if int8 else dtype)
+    rows = KdaStore.rows_of_slot(columns, average * heads, period, int8)
+    pool = random(LAYERS, SLOTS, 1, INT8_ROW if int8 else 2 * DIM, rows).to(torch.bfloat16 if int8 else dtype)
     return KdaStore(pool, heads, DIM, DIM, columns, period, gate_bound, int8=int8)
 
 
@@ -233,19 +233,31 @@ def test_weighted_cuts_lose_what_counts_least(dtype):
 
 
 IMPORT_PLUGIN = """
+import types
 from sglang.srt.configs.mamba_utils import KimiLinearCacheParams, KimiLinearStateShape
 from lowrank_qwen.sglang_kda import plugin
 
-shape = KimiLinearStateShape.create(tp_world_size=1, num_heads=16, head_dim=128, conv_kernel_size=4)
-params = plugin._factored_cache_params(lambda _: KimiLinearCacheParams(shape=shape, layers=[0]), None)
+# two layers of 32 heads on two GPUs
+plugin.linear_attn_tp_size, plugin.get_parallel = lambda: 2, lambda: types.SimpleNamespace(pp_size=1)
+shape = KimiLinearStateShape.create(tp_world_size=2, num_heads=32, head_dim=128, conv_kernel_size=4)
+config = types.SimpleNamespace(linear_layer_ids=[1, 3], num_hidden_layers=4, linear_attn_config={"num_heads": 32})
+params = plugin._factored_cache_params(lambda _: KimiLinearCacheParams(shape=shape, layers=[0]), config)
 print("a slot:", *params.shape.temporal, params.dtype.temporal)
 """
+
+
+def write_ranks(path):
+    """Costs with which three states on the second GPU stay full size, and none on the first."""
+    cost = 1e-3 * torch.rand(2 * 32, DIM + 1, generator=torch.Generator().manual_seed(0)).cumsum(-1).flip(-1)
+    cost[torch.tensor([16, 17, 32 + 20])] *= 1e6
+    cost[:16], cost[32:48] = 0, 0
+    torch.save({"costs": {"output": cost}}, path)
 
 
 @pytest.mark.parametrize(
     "state, kernels, weighted, expected",
     [
-        ("adaptive-u16-int8-w8-r16", "decode,fold", "0", "a slot: 16 136 29 torch.bfloat16"),
+        ("adaptive-u16-int8-w8-r16", "decode,fold", "0", "a slot: 1 136 ROWS torch.bfloat16"),
         ("adaptive-u16-bf16-w8-r16", "", "0", "a slot: 16 256 24 torch.bfloat16"),
         ("adaptive-u16-int8-w8-r16", "", "0", "needs LOWRANK_QWEN_CUDA=decode,fold"),
         ("adaptive-u16-int8-w8-r16", "decode", "0", "needs LOWRANK_QWEN_CUDA=decode,fold"),
@@ -253,8 +265,19 @@ print("a slot:", *params.shape.temporal, params.dtype.temporal)
         ("adaptive-u16-int8-w8-r16", "decode,fold", "1", "cuts without weights"),
     ],
 )
-def test_plugin_takes_int8_only_with_the_cuda_kernels(state, kernels, weighted, expected):
+def test_plugin_takes_int8_only_with_the_cuda_kernels(state, kernels, weighted, expected, tmp_path):
     more = dict(LOWRANK_QWEN_ADAPTIVE=state, LOWRANK_QWEN_CUDA=kernels, LOWRANK_QWEN_WEIGHTED=weighted)
+    more["LOWRANK_QWEN_RANKS"] = str(tmp_path / "ranks.pt")
+    write_ranks(more["LOWRANK_QWEN_RANKS"])
+    # 16 heads: 16 rows for each, 12 for its buffer, one more, and 5 more for every full-size state of the GPU with most.
+    from lowrank_qwen import adaptive
+    from lowrank_qwen.sglang_kda.store import layout
+
+    config, halves = adaptive.AdaptiveState.parse("adaptive-u16-int8-w8-r16"), (slice(0, 16), slice(16, 32))
+    parts = [layout(config, more["LOWRANK_QWEN_RANKS"], False, 2, 32, (slice(0, 2), heads))[0] for heads in halves]
+    full = [int((columns == uneven.DENSE).sum()) for columns in parts]
+    assert full[0] != full[1]
+    expected = expected.replace("ROWS", str(16 * (16 + 12 + 1) + -(-5 * max(full) // 2)))
     done = subprocess.run([sys.executable, "-c", IMPORT_PLUGIN], env=os.environ | more, capture_output=True, text=True)
     assert expected in done.stdout + done.stderr[-2000:], done.stderr[-2000:]
     assert (done.returncode == 0) == expected.startswith("a slot")

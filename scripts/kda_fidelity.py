@@ -57,7 +57,7 @@ def through_store(config: AdaptiveState, columns: torch.Tensor, weights) -> kda_
         heads, tokens, dim = key.shape
         rows = -(-int(columns[layer].sum()) // uneven.DENSE) * uneven.DENSE  # of this layer, not of the average one
         int8 = config.dtype == torch.int8
-        rows += heads * (KdaStore.rows_of_buffer(config.period, int8) + int8)
+        rows = KdaStore.rows_of_slot(columns[layer][None], rows, config.period, int8)
         shape, dtype = (1, 1, rows, INT8_ROW if int8 else 2 * dim), torch.bfloat16 if int8 else config.dtype
         pool = torch.zeros(shape, dtype=dtype, device=key.device)
         of_layer = weights and [x[layer][None] for x in weights]

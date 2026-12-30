@@ -193,8 +193,8 @@ def ours(name: str, x: Inputs, path: str) -> tuple[float, float]:
     config, batch, model = AdaptiveState.parse(name), len(x.q), x.model
     columns = sizes(config, path, model)
     int8 = config.dtype == torch.int8
-    rows = config.columns + KdaStore.rows_of_buffer(config.period, int8) - config.period
-    shape = (model.layers, batch, model.heads, INT8_ROW if int8 else 2 * DIM, rows)
+    rows = KdaStore.rows_of_slot(columns, model.heads * (config.columns - config.period - int8), config.period, int8)
+    shape = (model.layers, batch, 1, INT8_ROW if int8 else 2 * DIM, rows)
     pool = torch.randn(shape, device="cuda", dtype=torch.bfloat16 if int8 else config.dtype)
     store = KdaStore(pool, model.heads, DIM, DIM, columns, config.period, model.gate_bound, int8=int8)
     store.reset(x.slots)

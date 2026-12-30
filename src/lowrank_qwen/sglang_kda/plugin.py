@@ -13,7 +13,7 @@ uneven ranks are chosen for such cuts; their write-back always runs in Triton.
 
 The counterpart of `sglang_adaptive.gdn_adaptive` for Qwen3.5, with the same names of configurations. Built are the
 `weakest` rule in float32 and bfloat16, cut back every 4 or 8 tokens (`-w4`, `-w8`): ranks 4, 8 and 16 or
-uneven ones (`store`). `adaptive-u16-int8-w8-r16` keeps them in int8, except for the strongest direction and the keys in the
+uneven ones (`store`). `adaptive-u16-int8-w8-r16` keeps them in int8, except for the strongest directions and the keys in the
 buffer; only the CUDA kernels can do that, every 8 tokens and without weights. `adaptive-r128-w8` cuts nothing off, and `adaptive-r64-...` keeps every state dense
 next to its buffer: both must answer like the dense model.
 
@@ -32,9 +32,10 @@ import torch
 from sglang.kernels.ops.attention.fla.kda import chunk_kda
 from sglang.srt.configs.glm5_next import Glm5NextTextConfig
 from sglang.srt.configs.kimi_linear import KimiLinearConfig  # also the text model of Kimi K3 and K3.1
+from sglang.srt.distributed import get_pp_indices
 from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
-from sglang.srt.runtime_context import linear_attn_tp_rank, linear_attn_tp_size
+from sglang.srt.runtime_context import get_parallel, linear_attn_tp_rank, linear_attn_tp_size
 
 from lowrank_qwen import sglang_states
 from lowrank_qwen.adaptive import AdaptiveState
@@ -94,14 +95,32 @@ class StoreKDAKernel(TritonKDAKernel):
         raise NotImplementedError("speculative decoding is not supported with a custom state format")
 
 
+@functools.cache
+def _rows_of_slot(all_layers: tuple[int, ...], model_layers: int, all_heads: int, tp_size: int, pp_size: int) -> int:
+    """Rows of the pool per layer and slot in int8. States of full size take more than the others, and how many there are
+    differs between the GPUs. All of them must have the same number of slots, so all make room for the one that needs most."""
+    heads, needed = all_heads // tp_size, []
+    for stage in range(pp_size):
+        start, end = get_pp_indices(model_layers, stage, pp_size)
+        layers = [i for i, layer in enumerate(all_layers) if start <= layer < end]
+        for first in range(0, all_heads, heads) if layers else ():
+            part = slice(layers[0], layers[-1] + 1), slice(first, first + heads)
+            columns, _ = layout(CONFIG, os.environ.get(RANKS_ENV, ""), WEIGHTED, len(all_layers), all_heads, part)
+            needed.append(KdaStore.rows_of_slot(columns, CONFIG.rank * heads, CONFIG.period, True))
+    return max(needed)
+
+
 def _factored_cache_params(dense_cache_params, config):
     """State-pool layout holding the factors of every state and its buffer."""
     params = dense_cache_params(config)
     heads, value_dim, key_dim = params.shape.temporal
-    row, columns = INT8_ROW if INT8 else value_dim + key_dim, CONFIG.columns
-    columns += KdaStore.rows_of_buffer(CONFIG.period, INT8) - CONFIG.period
-    shape = dataclasses.replace(params.shape, temporal=(heads, row, columns))
-    dtype = torch.bfloat16 if INT8 else CONFIG.dtype  # int8 is packed into bfloat16 numbers
+    if INT8:  # packed into bfloat16 numbers
+        sizes = config.num_hidden_layers, config.linear_attn_config["num_heads"], linear_attn_tp_size()
+        rows = _rows_of_slot(tuple(config.linear_layer_ids), *sizes, get_parallel().pp_size)
+        temporal, dtype = (1, INT8_ROW, rows), torch.bfloat16
+    else:
+        temporal, dtype = (heads, value_dim + key_dim, CONFIG.columns), CONFIG.dtype
+    shape = dataclasses.replace(params.shape, temporal=temporal)
     return dataclasses.replace(params, shape=shape, dtype=dataclasses.replace(params.dtype, temporal=dtype))
 
 

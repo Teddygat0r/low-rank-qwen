@@ -19,8 +19,12 @@ class _Member(ctypes.Structure):
     _fields_ = [("first_row", ctypes.c_uint32), ("head", ctypes.c_int32), ("rank", ctypes.c_int32)]
 
 
+class _MemberInTwoPieces(ctypes.Structure):  # KDA in int8
+    _fields_ = [*_Member._fields_, ("second_row", ctypes.c_uint32)]
+
+
 @functools.cache
-def _layer_type(heads: int, kda: bool):
+def _layer_type(heads: int, kda: bool, member: type):
     copies = [("next_copy", ctypes.c_int64)] if kda else []
 
     class Layer(ctypes.Structure):
@@ -28,7 +32,7 @@ def _layer_type(heads: int, kda: bool):
             *((name, ctypes.c_uint32) for name in ("slot_rows", "buffer_row", "strongest_row")),
             *((name, ctypes.c_int32) for name in ("full", "middle", "low")),
             *copies,
-            ("members", _Member * heads),
+            ("members", member * heads),
         ]
 
     return Layer
@@ -38,13 +42,18 @@ def _plan(store):
     """For every layer: the table that the kernel takes, and `append_groups` of the states it cannot read."""
     plan = []
     first_rows, kda = store.first_rows.tolist(), hasattr(store, "marks")
+    second_rows = store.strongest_rows.tolist() if kda and store.int8 else None
     for layer, columns in enumerate(store.columns.tolist()):
         full = [head for head, size in enumerate(columns) if size == uneven.DENSE]
         middle = [head for head, size in enumerate(columns) if size == 16]
         low = [head for head, size in enumerate(columns) if size in RANKS]
         buffer_row = store.layer_buffers[layer]
-        members = [_Member(first_rows[layer][head], head, columns[head]) for head in full + middle + low]
-        table = _layer_type(store.heads, kda)(
+        member = _MemberInTwoPieces if second_rows else _Member
+        members = [
+            member(first_rows[layer][head], head, columns[head], *([second_rows[layer][head]] if second_rows else []))
+            for head in full + middle + low
+        ]
+        table = _layer_type(store.heads, kda, member)(
             *(store.slot_rows, buffer_row, buffer_row - store.heads),
             *(len(full), len(middle), len(low)),
             *((store.decays[layer, 0].numel(),) if kda else ()),

@@ -23,8 +23,8 @@ def make_store(columns, layers, slots, fill=0.0):
     from lowrank_qwen.sglang_kda.store import KdaStore
 
     heads = columns.shape[1]
-    rows = -(-int(columns.sum()) // (layers * heads)) + 1 + KdaStore.rows_of_buffer(PERIOD, True)
-    pool = torch.full((layers, slots, heads, INT8_ROW, rows), fill, dtype=torch.bfloat16, device="cuda")
+    rows = KdaStore.rows_of_slot(columns, heads * -(-int(columns.sum()) // (layers * heads)), PERIOD, True)
+    pool = torch.full((layers, slots, 1, INT8_ROW, rows), fill, dtype=torch.bfloat16, device="cuda")
     return KdaStore(pool, heads, DIM, DIM, columns, PERIOD, int8=True)
 
 
@@ -174,6 +174,69 @@ def test_gates_close_to_one_are_not_lost():
         some = kept[(store.columns == size).to("cuda")[:, None].expand(kept.shape)]
         print(f"size {size}: kept {some.mean():.4f} of what should be left, {some.min():.4f} to {some.max():.4f}")
         assert (some.mean() - 1).abs() < 0.01  # of 0.06 that were to be forgotten
+
+
+def errors_of_full_states(write_backs, gates, writes, every=1):
+    """States of full size over many write-backs with the kernels, in the format they had before (a scale per 32 numbers) and
+    in bfloat16. Returns by kind how much there is of what should be, per group of channels, and the squared error of all."""
+    from lowrank_qwen.sglang_adaptive.delayed import pack_int8, unpack_int8
+
+    heads, everything = 8, slice(0, LAYERS)
+    store, slots = make_store(torch.full((LAYERS, heads), uneven.DENSE), LAYERS, 4), torch.tensor([2, 0], device="cuda")
+    slots, generator = slots.int(), torch.Generator("cuda").manual_seed(0)
+
+    def random(*shape):
+        return torch.randn(*shape, generator=generator, device="cuda")
+
+    batch, log_gates = (LAYERS, len(slots), heads), torch.tensor(gates, device="cuda").double().log()
+    decay = (log_gates[torch.arange(DIM, device="cuda") % len(gates)] * PERIOD).exp()
+    sizes = 0.5 ** torch.arange(DIM, device="cuda") + 0.02  # a few strong directions, as in the models
+    state = random(*batch, DIM, DIM) * sizes @ torch.linalg.qr(random(DIM, DIM))[0]
+    store.compress(everything, slots, state)
+    common = random(*batch, 1, DIM)
+    exact, others = state.double(), {"before": state, "bf16": state}
+    for n in range(write_backs):
+        rows, marks = torch.zeros(*batch, PERIOD, 2 * DIM, device="cuda"), 0
+        if writes and n % every == 0:  # keys have much in common, as in the models
+            keys = torch.nn.functional.normalize(random(*batch, PERIOD, DIM) + 4 * common, dim=-1)
+            rows, marks = torch.cat([writes * random(*batch, PERIOD, DIM), keys / decay.float()], dim=-1), ALL
+        if marks:
+            store.write_tokens(store.buffer_rows.flatten(), slots, rows.transpose(1, 2).flatten(0, 1))
+        store.decays[:], store.marks[:] = decay.float(), marks
+        from lowrank_qwen.sglang_adaptive.cuda.fold import fold
+
+        fold(store, slots)
+        store.reset(slots)
+        new = rows[..., :DIM].double().mT @ rows[..., DIM:].double()
+        exact = (exact + new) * decay
+        for kind, x in others.items():
+            x = ((x + new) * decay).float()
+            packed = unpack_int8(pack_int8(x.unflatten(-2, (-1, 2)).flatten(-2))).view(x.shape) if kind == "before" else None
+            others[kind] = adaptive.round_factors(x, torch.bfloat16) if packed is None else packed
+    others["now"], found = store.expand(everything, slots), {}
+    for kind, x in others.items():
+        kept = [
+            ((x * exact)[..., i :: len(gates)].sum() / exact[..., i :: len(gates)].square().sum()).item()
+            for i in range(len(gates))
+        ]
+        found[kind] = kept, ((x - exact).square().sum() / exact.square().sum()).item()
+        print(f"{kind:6s} kept", *(f"{x:.4f}" for x in kept), f"squared error {found[kind][1]:.2e}")
+    return found
+
+
+def test_full_states_are_nearly_as_exact_as_in_bfloat16():
+    """What they had before, a scale per 32 numbers and random rounding, must not pass."""
+    found = errors_of_full_states(300, (0.9999, 0.999, 0.99, 0.9), writes=0.3)
+    now, before, bf16 = (found[kind][1] for kind in ("now", "before", "bf16"))
+    limit = 12 * bf16
+    assert now < limit < before / 1.5
+
+
+@pytest.mark.parametrize("every", [0, 50], ids=["nothing new", "rarely something new"])
+def test_channels_fade_over_2500_write_backs(every):
+    """Rounding to the nearest without a shift would keep 1.1 to 3 times as much as it should."""
+    found = errors_of_full_states(2500, (0.9999, 0.9998, 0.9997), writes=0.05 * bool(every), every=max(every, 1))
+    assert all(abs(x - 1) < 0.02 for x in found["now"][0]), found["now"]
 
 
 def test_rows_gigabytes_apart(monkeypatch):

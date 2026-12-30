@@ -577,17 +577,17 @@ class DelayedStore(StateStore):
         self.heads, self.row = heads, INT8_ROW if int8 else value_dim + key_dim
         self.slot_rows = pool[0, 0].numel() // self.row
         # Per layer and slot: the stored rows, in int8 a row per state for its strongest direction, and the buffers.
-        of_buffer = self.rows_of_buffer(period, int8)
+        of_buffer, beside = self.rows_of_buffer(period, int8), self.rows_beside(self.columns, int8)
         buffers = self.slot_rows - heads * of_buffer
-        stored_rows = buffers - heads if int8 else buffers
-        places = uneven.places(self.columns, stored_rows)
+        places, places_beside = uneven.places(self.columns, buffers - beside), self.places_beside(self.columns, int8)
         # The first row of every state and of its buffer in slot 0, `[layers, heads]`.
         self.first_rows = (places[..., 0] * slots * self.slot_rows + places[..., 1]).to(device)
         self.layer_buffers = [layer * slots * self.slot_rows + buffers for layer in range(layers)]
         self.buffer_rows = torch.tensor(self.layer_buffers, device=device)[:, None] + torch.arange(
             0, heads * of_buffer, of_buffer, device=device
         )
-        self.strongest_rows = self.buffer_rows[:, :1] - heads + torch.arange(heads, device=device)
+        rows_beside = places_beside[..., 0] * slots * self.slot_rows + buffers - beside + places_beside[..., 1]
+        self.strongest_rows = rows_beside.to(device)
         self.states = torch.arange(layers, device=device)[:, None] * slots * heads + torch.arange(heads, device=device)
         self.totals = torch.full((layers, slots, heads, period), EMPTY, device=device)
         self.members = {}  # see `_members`
@@ -617,6 +617,16 @@ class DelayedStore(StateStore):
     def rows_of_buffer(period: int, int8: bool) -> int:
         """How many rows of the pool the buffer of a state takes."""
         return period
+
+    @staticmethod
+    def rows_beside(columns: torch.Tensor, int8: bool) -> int:
+        """How many rows a layer has, per slot, for what its states `[layers, heads]` keep apart from the others."""
+        return columns.shape[1] if int8 else 0
+
+    @classmethod
+    def places_beside(cls, columns: torch.Tensor, int8: bool) -> torch.Tensor:
+        """Where they are, as `uneven.places` returns it."""
+        return torch.stack(torch.meshgrid(*map(torch.arange, columns.shape), indexing="ij"), dim=-1)
 
     def _table(self, layer: int, mask: torch.Tensor):
         heads = mask.nonzero()[:, 0].to(self.pool.device)

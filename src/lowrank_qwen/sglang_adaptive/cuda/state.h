@@ -6,10 +6,12 @@
 //
 // With -DKDA=1 for the states of `sglang_kda.store`, for one token. Their gates have one number per key coordinate, which
 // moves from the rows to the query and the key (`gate_channels` in `decode.cu`); after that all rows count the same. In
-// int8 their buffers have rows of another kind (`MIXED`).
+// int8 their buffers have rows of another kind (`MIXED`), and states of full size the format of `full_layout.h`.
 #pragma once
 #include <cuda/ptx>
 #include <cstdint>
+
+#include "full_layout.h"
 
 namespace ptx = cuda::ptx;
 
@@ -42,6 +44,9 @@ constexpr float EMPTY = __builtin_huge_valf();
 struct Member {
     uint32_t first_row;  // of the state, in slot 0
     int head, rank;
+#if MIXED
+    uint32_t second_row;  // of the strongest direction, or the second piece of a full-size state
+#endif
 };
 
 struct Layer {
@@ -137,6 +142,19 @@ __device__ __forceinline__ void fetch(uint64_t* arrived, void* to, const void* f
                  :: "r"(uint32_t(__cvta_generic_to_shared(to))), "l"(from), "r"(bytes),
                  "r"(uint32_t(__cvta_generic_to_shared(arrived))), "l"(policy) : "memory");
 }
+
+#if MIXED
+// A state of full size without its scales per channel, which a warp needs earlier, and its tokens.
+__device__ __forceinline__ void fetch_full(uint64_t* arrived, char* stored, const char* first, const char* second,
+                                           char* buffer, const char* tokens, int filled) {
+    ptx::mbarrier_init(arrived, 1);
+    ptx::mbarrier_arrive_expect_tx(ptx::sem_release, ptx::scope_cta, ptx::space_shared, arrived,
+                                   BY_KEY + filled * TOKEN_ROW);
+    fetch(arrived, stored, first, FIRST_PIECE);
+    fetch(arrived, stored + FIRST_PIECE, second, BY_KEY - FIRST_PIECE);
+    if (filled) fetch(arrived, buffer, tokens, filled * TOKEN_ROW);
+}
+#endif
 
 // The rows of a state: `stored_bytes` at `state`, and its tokens.
 __device__ __forceinline__ void fetch_rows(uint64_t* arrived, char* stored, const char* state, uint32_t stored_bytes,
@@ -242,6 +260,27 @@ __device__ __forceinline__ float2 products_bf16(const PartsFor<BYTES>& parts, in
     }
     return {c[0] + c[1], c[2] + c[3]};
 }
+
+#if MIXED
+// 16 lines of a full-size state, the first a multiple of 16, times the numbers that the parts of query and key stand for.
+__device__ __forceinline__ float2 products_lines(const Parts& parts, int lane, const char* numbers, int first) {
+    const int line = first + (lane & 15);
+    int c[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        uint32_t a[4];
+        asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+            : "r"(uint32_t(__cvta_generic_to_shared(numbers + part_at(line, 2 * i + (lane >> 4)))))
+            : "memory");
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(parts.words[2 * i]), "r"(parts.words[2 * i + 1]));
+    }
+    return {float(c[0] + c[1] * 256), float(c[2] + c[3] * 256)};
+}
+#endif
 
 // ---- a new row ----
 
@@ -354,7 +393,7 @@ struct Place {
     int request, head, rank, slot, filled;
     uint32_t line;  // the first of the token's `NUMBERS / DIM` lines of `mixed`
     uint16_t* results;
-    const char *state, *strongest;
+    const char *state, *strongest;  // full-size KDA states in int8 have their second piece at `strongest`
     char* tokens;  // the buffer in the pool
     float* totals;  // of the tokens in the buffer; KDA: the products of the gates, one per key coordinate
 #if KDA
@@ -372,7 +411,11 @@ struct Place {
         results = reinterpret_cast<uint16_t*>(ahead<2 * DIM>(out, request * (T * HEADS) + head));
         const uint32_t shift = slot * layer.slot_rows;
         state = ahead<ROW>(pool.rows, member.first_row + shift);
+#if MIXED
+        strongest = ahead<ROW>(pool.rows, member.second_row + shift);
+#else
         strongest = ahead<ROW>(pool.rows, layer.strongest_row + shift + head);
+#endif
         tokens = ahead<ROW>(pool.rows, layer.buffer_row + shift + head * BUFFER_ROWS);
 #if KDA
         totals = pool.totals + (int64_t(slot) * HEADS + head) * DIM, next_copy = layer.next_copy;

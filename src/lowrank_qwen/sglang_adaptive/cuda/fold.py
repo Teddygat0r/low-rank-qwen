@@ -1,13 +1,15 @@
 """Write the buffers of a `DelayedStore` back with the kernels in `fold.cu`, for rank 16 `fold16.cu`, and for KDA states
-in int8 `fold_kda.cu`."""
+in int8 `fold_kda.cu` and, if they are of full size, `fold_full.cu`."""
 
 import ctypes
 import itertools
 
 import torch
 
-from lowrank_qwen import uneven
+from lowrank_qwen import adaptive, uneven
 from lowrank_qwen.sglang_adaptive.cuda.launch import function, launch
+
+DIRECTIONS = 4  # of `full_layout.h`
 
 _seeds = itertools.count(1)  # so that every fold rounds with other random numbers
 
@@ -31,15 +33,18 @@ def fold(store, slots: torch.Tensor) -> None:
         name, defines = f"{kind}_{'int8' if store.int8 else 'bf16'}", (f"PERIOD={store.period}",)
         defines += ("KDA=1",) if kda else ()
         more = (store.marks, store.layer_marks[size], store.marks.shape[1]) if kda else ()
-        if kda and store.int8:
-            source, name = "fold_kda.cu", "dense" if dense else "low_rank"
-            kernel = function(source, name, (f"RANK={0 if dense else size}", *defines))
+        whole = kda and store.int8 and dense  # a block has a whole state
+        if whole:
+            kernel = function("fold_full.cu", "dense", defines)
+            more += (adaptive._probe(store.value_dim, DIRECTIONS, store.pool.device),)
+        elif kda and store.int8:
+            kernel = function("fold_kda.cu", "low_rank", (f"RANK={size}", *defines))
         elif size == 16:
             kernel = function("fold16.cu", name, defines)
         else:
             kernel = function("fold.cu", name, (f"RANK={8 if dense else size}", *defines))
         # Blocks of the same dense state follow each other, so that they find its buffer in a cache.
-        parts = store.value_dim // (32 if store.int8 and not kda else 16)
-        grid = (parts, len(slots), len(table[0])) if dense else (len(slots), len(table[0]), 1)
+        parts = store.value_dim // (32 if store.int8 else 16)
+        grid = (parts, len(slots), len(table[0])) if dense and not whole else (len(slots), len(table[0]), 1)
         seed = ctypes.c_uint32(next(_seeds) * 0x9E3779B1 & 0xFFFFFFFF)
-        launch(kernel, grid, (32, 1, 1), store.pool, totals, slots, *table, store.slot_rows, store.heads, seed, *more)
+        launch(kernel, grid, (128 if whole else 32, 1, 1), store.pool, totals, slots, *table, store.slot_rows, store.heads, seed, *more)

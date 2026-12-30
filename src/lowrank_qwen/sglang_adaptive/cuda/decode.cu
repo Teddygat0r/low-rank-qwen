@@ -45,11 +45,17 @@ struct Middle {  // rank 16
 };
 
 struct Full {
+#if MIXED
+    alignas(16) char stored[BY_KEY];  // see `full_layout.h`
+#else
     alignas(16) char stored[FULL_BYTES];
+#endif
     alignas(16) char buffer[(PERIOD - 1) * TOKEN_ROW];
     Probe probe;
 #if MIXED
     ProbeFor<false> token_probe;
+    float2 direction_weights[DIRECTIONS];
+    float2 shifts;  // what all lines have too much of, for the query and the key
 #endif
     float2 weights[8][GROUPS];  // of the tokens
     alignas(16) Gates gates;
@@ -422,6 +428,104 @@ __device__ __forceinline__ void rank_16(Middle& shared, const Place& at, const I
     }
 }
 
+#if MIXED
+// A state is `(n - shift) by_line by_key + left right^T`. So the scales of the channels go into query and key, those of the
+// lines come last, and the shifts take one sum per query and key. The directions share a product with the tokens.
+__device__ __forceinline__ void full_size(Full& shared, const Place& at, const Inputs& in) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, quad = lane >> 2, slot = lane & 3;
+    const int line = 32 * warp + quad + 8 * slot;  // of this thread; its quad gets the products of its 4 lines
+    const uint32_t raw_value = load_raw_value<1, uint16_t>(in, at, line);
+    RawKey raw_key;
+    RawDecay raw_decay;
+    if (same(warp == 0))
+        raw_key = load_raw_key(in, at, lane);
+    else if (same(warp == 1))
+        raw_decay = load_raw_decay(in, at.request, at.head);
+    if (same(at.slot < 0)) {
+        at.results[threadIdx.x] = 0;
+        return;
+    }
+    char* new_row = ahead<TOKEN_ROW>(at.tokens, at.filled);
+    if (same(warp == 0)) {
+        if (lane == 0) fetch_full(&shared.arrived, shared.stored, at.state, at.strongest, shared.buffer, at.tokens, at.filled);
+        const uint2 raw_by_key = reinterpret_cast<const uint2*>(at.strongest + BY_KEY - FIRST_PIECE)[lane];
+        const uint32_t start = load<uint32_t>(at.strongest + SHIFT - FIRST_PIECE);
+        Key probe = unit_key(raw_key, in.query_scale);
+        float new_key[4];
+        gate_channels(probe, new_key, at, in, in.marks[at.slot], lane);
+        cut(shared.token_probe, 0, lane, probe.query, 1);
+        cut(shared.token_probe, 2, lane, probe.key, 1);
+        const Four by_key(raw_by_key);
+        float most = 0, with_query = 0, with_key = 0;
+        for (int i = 0; i < 4; i++) {
+            const float shift = shift_of(start, 4 * lane + i);
+            probe.query[i] *= by_key[i], probe.key[i] *= by_key[i];
+            most = fmaxf(most, fmaxf(fabsf(probe.query[i]), fabsf(probe.key[i])));
+            with_query += shift * probe.query[i], with_key += shift * probe.key[i];
+        }
+        most = fmaxf(largest(most), 1e-30f) * 1.000001f;
+        const float per_unit = FIXED * inverse(most);
+        cut(shared.probe, 0, lane, probe.query, per_unit);
+        cut(shared.probe, 2, lane, probe.key, per_unit);
+        with_query = sum(with_query) * in.query_scale, with_key = sum(with_key);
+        if (lane == 0) {
+            shared.gates.overlap = probe.overlap, shared.gates.unit = most * (1 / FIXED);
+            shared.shifts = {with_query, with_key};
+        }
+        store_half(new_row, 1, lane, new_key);
+    } else if (same(warp == 1)) {
+        share_gates(shared.gates, shared.token_weights, at, in, raw_decay, lane);
+    }
+    __syncthreads();
+    const Parts parts(shared.probe, lane);
+    const Gates gates = shared.gates;
+    const float token_unit = slot & 1 ? 1.f : in.query_scale, shift = slot & 1 ? shared.shifts.y : shared.shifts.x;
+    wait(&shared.arrived);
+
+    if (warp == 3) {
+        const char* token = shared.buffer + min(quad, PERIOD - 2) * TOKEN_ROW + TOKEN_RIGHT;
+        const char* direction = shared.stored + RIGHTS + min(quad, DIRECTIONS - 1) * 2 * DIM;
+        const float2 found = products_bf16(PartsFor<false>(shared.token_probe, lane), lane, token, direction);
+        if (slot < 2) {
+            if (quad < PERIOD - 1)
+                store_weights<TOKEN_SCALES>(shared.weights[quad], shared.buffer + quad * TOKEN_ROW, lane,
+                                            found.x * token_unit * shared.token_weights[quad]);
+            if (quad < DIRECTIONS) reinterpret_cast<float*>(&shared.direction_weights[quad])[slot] = found.y * token_unit;
+        }
+    }
+    const float2 upper = products_lines(parts, lane, shared.stored, 32 * warp);
+    const float2 lower = products_lines(parts, lane, shared.stored, 32 * warp + 16);
+    // Each quad has the products of its 4 lines, one thread those with the query and one those with the key. Hand them out,
+    // by way of this warp's part of the numbers, which are no longer needed.
+    const float times = token_unit * gates.unit;
+    float4(*handed)[2] = reinterpret_cast<float4(*)[2]>(shared.stored + warp * (DIM * DIM / WARPS));
+    if (slot < 2)
+        handed[quad][slot] = {upper.x * times - shift, upper.y * times - shift, lower.x * times - shift, lower.y * times - shift};
+    __syncthreads();
+    const float by_line = low_bf16(load<uint16_t>(shared.stored + BY_LINE + 2 * line));
+    float at_query = reinterpret_cast<const float*>(&handed[quad][0])[slot] * by_line;
+    float at_key = reinterpret_cast<const float*>(&handed[quad][1])[slot] * by_line;
+#pragma unroll
+    for (int i = 0; i < DIRECTIONS; i++) {
+        const float x = low_bf16(load<uint16_t>(shared.stored + LEFTS + 2 * DIM * i + 2 * line));
+        at_query += x * shared.direction_weights[i].x, at_key += x * shared.direction_weights[i].y;
+    }
+#pragma unroll 1
+    for (int i = 0; i < at.filled; i++) {
+        const float2 weight = shared.weights[i][warp];
+        const float x = load<int8_t>(shared.buffer + i * TOKEN_ROW + line);
+        at_query += x * weight.x, at_key += x * weight.y;
+    }
+
+    // The delta rule S <- S + write key^T, with write = beta (value - S key); the decay is in query and key already.
+    const float write = gates.beta * (low_bf16(raw_value) - at_key);
+    at.results[line] = to_bf16x2(at_query + write * gates.overlap, 0);
+    uint32_t number[1];
+    const uint32_t scale = pack<1>(&write, number);
+    new_row[line] = number[0];
+    if (lane == 0) reinterpret_cast<uint16_t*>(new_row + TOKEN_SCALES)[warp] = scale;
+}
+#else
 __device__ __forceinline__ void full_size(Full& shared, const Place& at, const Inputs& in) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, quad = lane >> 2, slot = lane & 3;
     // The line of this thread. The quad's 4 lines are those whose products its threads get.
@@ -511,6 +615,7 @@ __device__ __forceinline__ void full_size(Full& shared, const Place& at, const I
         reinterpret_cast<uint16_t*>(new_row)[line] = to_bf16x2(write, 0);
     }
 }
+#endif
 
 extern "C" __global__ void decode(const uint16_t* __restrict__ mixed, const uint16_t* __restrict__ a,
                                   const uint16_t* __restrict__ b, const float* __restrict__ A_log,

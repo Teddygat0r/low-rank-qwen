@@ -1,12 +1,12 @@
-// The write-back of KDA states in int8 (`sglang_kda.store`): `fold.cu` and `fold16.cu` for rows of two kinds. The stored
-// rows are in int8, but the first, the strongest direction, is in bfloat16. A token is `write` in int8 and `key / D` in
+// The write-back of low-rank KDA states in int8 (`sglang_kda.store`): `fold.cu` and `fold16.cu` for rows of two kinds. The
+// stored rows are in int8, but the first, the strongest direction, is in bfloat16. A token is `write` in int8 and `key / D` in
 // bfloat16 (`MIXED` in `state.h`).
 //
 // Every row becomes numbers in bfloat16 as soon as it is read, `right` already multiplied by `D`. From there on it is the
 // write-back in bfloat16. f16, which that of Gated DeltaNet in int8 uses, has more digits but not the range: `D` makes some
 // rows and channels smaller than others by many powers of ten. The new numbers go from float32 to int8 directly.
 //
-// Compiled with -DKDA=1 and -DRANK=4, 8 or 16, or 0 for full-size states. The buffer has 8 rows.
+// Compiled with -DKDA=1 and -DRANK=4, 8 or 16. The buffer has 8 rows. For full-size states see `fold_full.cu`.
 #include "cut16.h"
 #include "rows.h"
 
@@ -82,8 +82,7 @@ FN float largest_of(const float* x) {  // of 16
                  fmaxf(larger(x[8], x[9], x[10], x[11]), larger(x[12], x[13], x[14], x[15])));
 }
 
-#if RANK
-// ---- low-rank states ----
+// ---- the write-back ----
 
 // The rows form blocks of 8: the tokens, then the stored rows. For rank 4 the last 4 rows of a block do not exist.
 constexpr int BLOCKS = R == 16 ? 3 : 2;
@@ -305,86 +304,3 @@ FN void fold(const Pool& pool) {
 #define LIMIT (RANK == 16 ? 128 : 96)
 #endif
 extern "C" __global__ __maxnreg__(LIMIT) void low_rank(ARGUMENTS) { fold(POOL); }
-
-#else
-// ---- full-size states ----
-
-// `(stored + sum_n left_n right_n^T) D`. A block has 16 of the 128 lines, of which two share a row of the pool.
-FN void fold(const Pool& pool) {
-    const int t = threadIdx.x, g = t >> 2, l = t & 3;
-    const int lines = 16 * blockIdx.x, slot = pool.slots[blockIdx.y], member = blockIdx.z;
-    const Rows rows(pool, member, slot);
-    const Channels channels(pool, member, slot);
-
-    // All reads first, so that they wait for memory together. Lines g and g + 8 of the block, columns 16 l to 16 l + 15 of
-    // every 64, and tokens 2 l and 2 l + 1: `left` at these lines, `right` at the columns of this group.
-    char *line[2], *line_scales[2];
-    uint2 old_scales[2];
-    u32 state[2][2][4], right[2][16];
-    float decay[2][16], left[2][2];
-    UNROLL for (int s = 0; s < 2; s++) {
-        const int at = lines + g + 8 * s;
-        char* row = rows.first + (at >> 1) * INT8_ROW;
-        line[s] = row + (at & 1) * DIM + 16 * l, line_scales[s] = row + 2 * DIM + (at & 1) * 8;
-        old_scales[s] = *(const uint2*)line_scales[s];
-        UNROLL for (int h = 0; h < 2; h++) load(state[s][h], line[s] + 64 * h);
-    }
-    UNROLL for (int h = 0; h < 2; h++)
-        UNROLL for (int k = 0; k < 16; k += 4) load_floats(&decay[h][k], channels.decay + 16 * l + 64 * h + k);
-    UNROLL for (int n = 0; n < 2; n++) {
-        const char* from = rows.token(2 * l + n);
-        const bool here = channels.tokens >> (2 * l + n) & 1;  // if not, anything may be there
-        const float scale = here ? real((u32) * (const u16*)(from + DIM + 2 * (lines >> 5)) << 16) : 0.f;
-        UNROLL for (int s = 0; s < 2; s++) left[n][s] = (float)*(const signed char*)(from + lines + g + 8 * s) * scale;
-        UNROLL for (int k = 0; k < 16; k += 4) {
-            load(&right[n][k], from + TOKEN_RIGHT + 128 * (k >> 3) + 4 * (k & 7) + 32 * (g >> 1));
-            UNROLL for (int i = 0; i < 4; i++) right[n][k + i] &= here ? ~0u : 0u;
-        }
-    }
-
-    // `left` as a sum of two bfloat16 numbers.
-    u32 a[4];
-    UNROLL for (int s = 0; s < 2; s++) {
-        const u32 upper0 = bits(left[0][s]) & 0xffff0000, upper1 = bits(left[1][s]) & 0xffff0000;
-        a[s] = bytes(upper0, upper1, 0x7632);
-        a[2 + s] = bytes(bits(left[0][s] - real(upper0)) + 0x8000, bits(left[1][s] - real(upper1)) + 0x8000, 0x7632);
-    }
-    Random random = {pool.seed ^ (member * 0x85ebca6b + blockIdx.y * 0xc2b2ae35 + lines * 32 + t) * 0x27d4eb2f};
-    u32 new_scales[2][2];
-    UNROLL for (int h = 0; h < 2; h++) {
-        float made[2][16];
-        UNROLL for (int k = 0; k < 8; k++) {
-            const u32 b = bytes(right[0][8 * h + k], right[1][8 * h + k], g & 1 ? 0x7632 : 0x5410);
-            float c[4] = {0, 0, 0, 0};
-            mma_bf16(c, a[0], a[1], a[2], a[3], b, b);
-            UNROLL for (int s = 0; s < 2; s++) made[s][2 * k] = c[2 * s], made[s][2 * k + 1] = c[2 * s + 1];
-        }
-        UNROLL for (int s = 0; s < 2; s++) {
-            const u32 both = h ? old_scales[s].y : old_scales[s].x;
-            const Step step(real(l & 2 ? both & 0xffff0000 : both << 16));
-            float* x = made[s];
-            UNROLL for (int k = 0; k < 16; k += 4) {
-                const u32 old = state[s][h][k >> 2] ^ FLIP;
-                x[k] = (x[k] + step.number<0>(old)) * decay[h][k];
-                x[k + 1] = (x[k + 1] + step.number<1>(old)) * decay[h][k + 1];
-                x[k + 2] = (x[k + 2] + step.number<2>(old)) * decay[h][k + 2];
-                x[k + 3] = (x[k + 3] + step.number<3>(old)) * decay[h][k + 3];
-            }
-            float most = largest_of(x);
-            most = fmaxf(most, __shfl_sync(ALL, most, t ^ 1));
-            const float scale = scale_of(most), per_step = reciprocal(scale);
-            new_scales[s][h] = bits(scale);
-            u32 numbers[4];
-            UNROLL for (int k = 0; k < 4; k++) numbers[k] = narrow(&x[4 * k], per_step, random.next());
-            store(line[s] + 64 * h, numbers);
-        }
-    }
-    UNROLL for (int s = 0; s < 2; s++) {
-        const u32 mine = bytes(new_scales[s][0], new_scales[s][1], 0x7632);  // of columns 32 (l / 2) and + 64
-        const u32 others = __shfl_sync(ALL, mine, t ^ 2);
-        if (l == 0) *(uint2*)line_scales[s] = make_uint2(bytes(mine, others, 0x5410), bytes(mine, others, 0x7632));
-    }
-}
-
-extern "C" __global__ void dense(ARGUMENTS) { fold(POOL); }
-#endif

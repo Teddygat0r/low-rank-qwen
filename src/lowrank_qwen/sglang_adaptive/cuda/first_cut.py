@@ -6,6 +6,7 @@ import itertools
 import torch
 
 from lowrank_qwen import adaptive, uneven
+from lowrank_qwen.sglang_adaptive.cuda.fold import DIRECTIONS
 from lowrank_qwen.sglang_adaptive.cuda.launch import function, launch
 
 _seeds = itertools.count(1)  # so that every cut rounds with other random numbers
@@ -29,8 +30,11 @@ def first_cut(store, layers: slice, slots: torch.Tensor, dense: torch.Tensor) ->
             continue
         states, first_rows, strongest_rows = (x[before : before + here] for x in (states, first_rows, strongest_rows))
         rank = 0 if size == uneven.DENSE else size
-        kernel = function("first_cut.cu", "first_cut", (f"RANK={rank}", f"INT8={int(store.int8)}"))
-        probe = adaptive._probe(store.value_dim, max(rank, 1), dense.device)
+        defines = (f"RANK={rank}", f"INT8={int(store.int8)}")
+        if not rank and store.int8 and hasattr(store, "decays"):
+            defines += ("KDA=1",)
+        kernel = function("first_cut.cu", "first_cut", defines)
+        probe = adaptive._probe(store.value_dim, rank or DIRECTIONS, dense.device)
         seed = ctypes.c_uint32(next(_seeds) * 0x9E3779B1 & 0xFFFFFFFF)
         tables = (dense, slots, states, first_rows, strongest_rows)
         numbers = (store.slot_rows, store.heads, pool_slots, layers.start, seed)

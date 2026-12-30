@@ -23,6 +23,11 @@ numbers `key / D` would lose the channels that remember next to those that forge
 int8 and `key / D` in bfloat16, `TOKEN_ROW` numbers, and 8 of them take the space of 12 stored rows. (LeapQuant, which has
 8-bit KDA states too, also keeps the keys of its buffer in bfloat16, but undecayed and next to the decays of every token.)
 Only the CUDA kernels read and write this format, with a buffer of 8 rows.
+
+States of full size, those that matter most to the output, need more digits than one scale per 32 numbers leaves them:
+the error of their heads was 30 times that of bfloat16 and grew with the text. They follow LeapQuant (arXiv
+2609.38166): 4 strong directions in bfloat16, found anew at every write-back, and the rest in int8 with a scale per line
+and one per key channel (`pack_full`). That takes 5 rows more, for which `rows_beside` makes room.
 """
 
 from __future__ import annotations
@@ -66,6 +71,54 @@ def pack_tokens(rows: torch.Tensor) -> torch.Tensor:
 
 def unpack_tokens(rows: torch.Tensor) -> torch.Tensor:
     return torch.cat([unpack_int8(rows, 128), rows[..., TOKEN_RIGHT:].float()], dim=-1)
+
+
+# A state of full size in int8, in bfloat16 numbers: 128 lines of 128 int8 numbers, a scale per line, `right` of the
+# directions, `left`, a scale per key channel, and 32 bits from which the shifts are made (`cuda/full_layout.h`).
+DIRECTIONS = 4
+FULL_PARTS = (128 * 64, 128, DIRECTIONS * 128, DIRECTIONS * 128, 128, 2)
+SECOND_PIECE = 6  # rows, next to the `uneven.DENSE` that every full-size state has
+FULL_ROW = (uneven.DENSE + SECOND_PIECE) * INT8_ROW
+
+
+def _shifts(starts: torch.Tensor) -> torch.Tensor:
+    """What the numbers of every key channel are shifted by `[..., 1, 128]`, from -1/2 to 1/2, for 32 bits `[...]`."""
+    spread = (starts.long()[..., None, None] + torch.arange(128, device=starts.device) * 0x9E3779B9) % 2**32
+    return torch.where(spread < 2**31, spread, spread - 2**32).float() / 2**32
+
+
+def _reordered(numbers: torch.Tensor) -> torch.Tensor:
+    """The numbers of every line `[..., 128, 8, 16]` from their own order to that of the pool, or back, which is the same."""
+    lines = torch.arange(128, device=numbers.device)[:, None]
+    return numbers[..., lines, torch.arange(8, device=numbers.device) ^ (lines & 7), :]
+
+
+def pack_full(states: torch.Tensor) -> torch.Tensor:
+    """States `[..., 128, 128]` as `[..., FULL_ROW]` bfloat16 numbers.
+
+    A number n stands for `(n - shift) by_line by_key`. With another shift at every write-back, rounding to the nearest is
+    right on average, with half the squared error of rounding at random. Without the shift, channels that fade slowly would
+    not fade: rounding would undo every change below half a step, always.
+    """
+    states, device, generator = states.float(), states.device, adaptive.rounding_generator(states.device)
+    left, right = (x.bfloat16() for x in adaptive.factor(states.contiguous(), DIRECTIONS, orthonormal=gram_schmidt))
+    rest = states - left.float() @ right.float().mT
+    by_key = rest.abs().mean(-2, keepdim=True).clamp_min(1e-30).sqrt().bfloat16()
+    scaled = rest / by_key.float()
+    by_line = (scaled.abs().amax(-1, keepdim=True) / 126).clamp_min(1e-30).bfloat16()
+    starts = torch.randint(-(2**31), 2**31, states.shape[:-2], generator=generator, dtype=torch.int32, device=device)
+    numbers = (scaled / by_line.float() + _shifts(starts)).round().to(torch.int8).unflatten(-1, (8, 16))
+    parts = [_reordered(numbers).flatten(-3).contiguous().view(torch.bfloat16), by_line, right.mT, left.mT, by_key]
+    parts = [x.flatten(states.dim() - 2) for x in parts] + [starts[..., None].view(torch.bfloat16)]
+    return F.pad(torch.cat(parts, dim=-1), (0, FULL_ROW - sum(FULL_PARTS)))
+
+
+def unpack_full(packed: torch.Tensor) -> torch.Tensor:
+    numbers, by_line, right, left, by_key, starts = packed[..., : sum(FULL_PARTS)].split(FULL_PARTS, dim=-1)
+    numbers = _reordered(numbers.contiguous().view(torch.int8).unflatten(-1, (128, 8, 16))).flatten(-2).float()
+    rest = (numbers - _shifts(starts.contiguous().view(torch.int32)[..., 0])) * by_line.float()[..., None]
+    left, right = (x.float().unflatten(-1, (DIRECTIONS, 128)) for x in (left, right))
+    return rest * by_key.float()[..., None, :] + left.mT @ right
 
 
 NEEDS_CUDA = "int8 for KDA needs LOWRANK_QWEN_CUDA=decode,fold, a write-back every 8 tokens and cuts without weights"
@@ -449,6 +502,29 @@ class KdaStore(DelayedStore):
     def rows_of_buffer(period: int, int8: bool) -> int:
         return -(-period * TOKEN_ROW // INT8_ROW) if int8 else period
 
+    @staticmethod
+    def rows_beside(columns: torch.Tensor, int8: bool) -> int:
+        """For the strongest directions of low-rank states, and the second pieces of the full-size ones."""
+        layers, full = len(columns), int((columns == uneven.DENSE).sum())
+        rows = columns.numel() + (SECOND_PIECE - 1) * full
+        # A state may sit in another layer's rows, but not in the rows of two layers.
+        return max(-(-rows // layers), -(-full // layers) * SECOND_PIECE) if int8 else 0
+
+    @classmethod
+    def places_beside(cls, columns: torch.Tensor, int8: bool) -> torch.Tensor:
+        sizes = torch.where(columns == uneven.DENSE, SECOND_PIECE, 1)
+        return uneven.places(sizes, cls.rows_beside(columns, True))
+
+    @classmethod
+    def rows_of_slot(cls, columns: torch.Tensor, stored: int, period: int, int8: bool) -> int:
+        """Rows of the pool per layer and slot for states of these sizes `[layers, heads]`, with `stored` for their columns."""
+        return stored + cls.rows_beside(columns, int8) + columns.shape[1] * cls.rows_of_buffer(period, int8)
+
+    def _full_index(self, layers: slice, layer: torch.Tensor, head: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+        """The rows of full-size states in int8, both pieces, `[states, requests, rows]`."""
+        tables = (self.first_rows, uneven.DENSE), (self.strongest_rows, SECOND_PIECE)
+        return torch.cat([self._rows(rows[layers][layer, head], count, slots) for rows, count in tables], dim=-1)
+
     def fold_group(self, group, slots):
         if self.int8:
             raise NotImplementedError(NEEDS_CUDA)
@@ -524,15 +600,15 @@ class KdaStore(DelayedStore):
         decays = self._decays(layers, slots).transpose(1, 2)  # [layers, heads, requests, key_dim]
         dense = torch.empty(*decays.shape[:3], self.value_dim, self.key_dim, device=self.pool.device)
         for size, layer, head in self._members(layers):
-            stored, decay = (
-                self._read(self._rows(self.first_rows[layers][layer, head], size, slots)),
-                decays[layer, head],
-            )
-            if size == uneven.DENSE:
-                states = stored.reshape(*stored.shape[:2], self.value_dim, self.key_dim) * decay[..., None, :]
+            index, decay = self._rows(self.first_rows[layers][layer, head], size, slots), decays[layer, head]
+            if size == uneven.DENSE and self.int8:
+                packed = self.pool.view(-1, self.row)[self._full_index(layers, layer, head, slots)]
+                states = unpack_full(packed.flatten(-2)) * decay[..., None, :]
+            elif size == uneven.DENSE:
+                states = self._read(index).reshape(*index.shape[:2], self.value_dim, self.key_dim) * decay[..., None, :]
             else:
+                stored = self._read(index)
                 if self.int8:
-                    index = self._rows(self.first_rows[layers][layer, head], size, slots)
                     stored[..., 0, :] = self._read_strongest(index, self.strongest_rows[layers][layer, head], slots)
                 states = self._product(stored, decay)
             buffer_rows, marks = self.buffer_rows[layers][layer, head], self.marks[layers][layer]
@@ -553,10 +629,12 @@ class KdaStore(DelayedStore):
         dense = dense.transpose(1, 2)
         for size, layer, head in self._members(layers):
             states, index = dense[layer, head], self._rows(self.first_rows[layers][layer, head], size, slots)
-            if self.int8:
-                if size != uneven.DENSE:
-                    factors = _strongest_column_first(*adaptive.factor(states, size, orthonormal=gram_schmidt))
-                    states = torch.cat(factors, dim=-2).mT
+            if self.int8 and size == uneven.DENSE:
+                index = self._full_index(layers, layer, head, slots)
+                self.pool.view(-1, self.row)[index] = pack_full(states).unflatten(-1, (-1, self.row))
+            elif self.int8:
+                factors = _strongest_column_first(*adaptive.factor(states, size, orthonormal=gram_schmidt))
+                states = torch.cat(factors, dim=-2).mT
                 self._write_int8(index, self.strongest_rows[layers][layer, head], size, slots, states)
             elif size == uneven.DENSE:
                 stored = adaptive.round_factors(states.float(), self.pool.dtype).to(self.pool.dtype)

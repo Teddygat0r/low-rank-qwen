@@ -29,10 +29,10 @@ def test_first_cut_loses_no_more_than_the_one_in_pytorch(case, HEADS, kda, int8,
         return torch.randn(*shape, generator=generator, device="cuda")
 
     sizes = torch.tensor([4, 8, 16, uneven.DENSE, 4, 8, 16, 4] * (HEADS // 8))
-    buffer = (KdaStore if kda else DelayedStore).rows_of_buffer(8, int8)
-    shape = (INT8_ROW, 16 + buffer + 1) if int8 else (2 * DIM, 16 + buffer)
-    pool = torch.zeros(LAYERS, SLOTS, HEADS, *shape, dtype=torch.bfloat16, device="cuda")
     columns = torch.stack([sizes.roll(layer) for layer in range(LAYERS)])
+    kind = KdaStore if kda else DelayedStore
+    rows = HEADS * (16 + kind.rows_of_buffer(8, int8)) + kind.rows_beside(columns, int8)
+    pool = torch.zeros(LAYERS, SLOTS, INT8_ROW if int8 else 2 * DIM, rows, dtype=torch.bfloat16, device="cuda")
     if kda:
         store = KdaStore(pool, HEADS, DIM, DIM, columns, 8, int8=int8)
     else:
