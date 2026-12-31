@@ -1,5 +1,5 @@
 """Milliseconds per check of guessed tokens on our compressed states, for the 24 linear-attention layers of Qwen3.5-4B
-(`GuessingStore`, docs/spec-dec.md), as recorded CUDA graphs. Needs one GPU.
+(`GuessingStore`, MTP in docs/guide.md), as recorded CUDA graphs. Needs one GPU.
 
     LOWRANK_QWEN_CUDA=decode,fold sbatch --time=00:03:00 slurm/python.sbatch scripts/check_speed.py
 

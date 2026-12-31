@@ -10,7 +10,7 @@
 | GLM-5.3-Flash, four H200, 512 chats | **1.2x** | 136 → 19 MiB, **7.2x smaller** |
 
 No measurable loss of right answers on hard math problems (HMMT). With only a few chats the speed is about the same.
-[All tests and limits](docs/details.md#what-was-tested)
+[All results](docs/results.md)
 
 ## Quick start
 
@@ -49,7 +49,7 @@ uv run python -m lowrank_qwen.serve     --model-path my-org/my-qwen3.5 --ranks r
 ```
 
 This takes minutes for Qwen3.5 and hours for Kimi K3, which has only been tested on its first layers. Kimi also needs `--trust-remote-code` in both
-commands. [More](docs/details.md#your-own-model)
+commands. [More](docs/guide.md#measuring-a-model)
 
 All other SGLang options work as usual, except reuse of shared prompt beginnings (prefix caching).
 
@@ -61,9 +61,10 @@ merged in every 8 tokens. [The idea step by step, with figures](docs/writeup.md)
 
 ## More
 
-- [Details](docs/details.md): state formats, other GPUs, options, tests, limits
-- [Every experiment](docs/results.md), and [Kimi and GLM](docs/kimi-linear.md)
+- [Guide](docs/guide.md): options, models, limits
+- [Results](docs/results.md): speed and accuracy
+- [How it works](docs/writeup.md), step by step
 - We started from our own idea of low-rank states per chat, and later also built on [ReBasis](https://arxiv.org/abs/2612.27979) and
-  [LeapQuant](https://arxiv.org/abs/2609.38166): [what is ours and what is theirs](docs/details.md#related-work)
+  [LeapQuant](https://arxiv.org/abs/2609.38166): [what is ours and what is theirs](docs/results.md#related-work)
 
 [MIT license](LICENSE). SGLang is installed separately and keeps its own license, Apache-2.0.

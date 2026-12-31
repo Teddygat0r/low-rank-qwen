@@ -7,7 +7,7 @@ records. `--traces` holds every GPU kernel of 32 decode steps with 256 chats, re
 
     LOWRANK_QWEN_CUDA=decode,fold sbatch --time=00:08:00 slurm/server_profile.sbatch dense --keep-trace
 
-and the same for `adaptive-u16-int8-w8-r16`. The other numbers are copied from docs/results.md.
+and the same for `adaptive-u16-int8-w8-r16`. The other numbers are copied from the lab notes linked in docs/results.md.
 """
 
 import argparse

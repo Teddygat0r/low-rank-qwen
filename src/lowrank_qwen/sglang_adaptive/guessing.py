@@ -17,7 +17,7 @@ SGLang can record it in a CUDA graph. A write-back sends both counts to the CPU,
 are wrong.
 
 The kernel below takes float32 and bfloat16 and any rank. With `LOWRANK_QWEN_CUDA=decode,fold` the kernels in `cuda/`
-take bfloat16 and int8; int8 needs them. See docs/spec-dec.md.
+take bfloat16 and int8; int8 needs them. See docs/guide.md.
 """
 
 from __future__ import annotations

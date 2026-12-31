@@ -102,7 +102,7 @@ def test_merging_leaves_the_shipped_ranks_alone(tmp_path, monkeypatch, capsys):
     ],
 )
 def test_ranks_of_the_served_formats(model, average, sizes):
-    """The benchmarks in docs/results.md were run with these. Other ranks need new benchmarks."""
+    """Our benchmarks were run with these. Other ranks need new benchmarks."""
     columns = uneven.load_columns(uneven.SHIPPED / f"{model}.pt", average, layers=24, heads=32, period=8, rank_16=True)
     assert {size: int((columns == size).sum()) for size in columns.unique().tolist()} == sizes
 

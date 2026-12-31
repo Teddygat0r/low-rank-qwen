@@ -215,4 +215,4 @@ This is what the profiler records on the GPU during one step. The 24 blue blocks
 
 The state of a linear attention layer looks like a full matrix, but it is built from rank-1 updates and stays close to low rank. That lets us read a small state for every token, add to it cheaply, and cut it back every 8 tokens without an SVD. On Qwen3.5-4B, this turns 48 MiB per chat into 5, and state work from half of each step into less than a tenth.
 
-The code is at [Teddygat0r/low-rank-qwen](https://github.com/Teddygat0r/low-rank-qwen). In it, `docs/results.md` has the full set of experiments, and `docs/hmmt-analysis.md` has the longer story of the points we lost and found.
+The code is at [Teddygat0r/low-rank-qwen](https://github.com/Teddygat0r/low-rank-qwen). More numbers are in the [results](results.md), and the longer story of the points we lost and found is in the [lab notes](https://github.com/Teddygat0r/low-rank-qwen/blob/685f7a8b6482b1f597f5b717ecd6345218cafcda/docs/hmmt-analysis.md).
