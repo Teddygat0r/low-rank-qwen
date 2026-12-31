@@ -210,8 +210,8 @@ def gsm8k_prompt(question: str) -> str:
     return f'{question}\n\nSolve the problem step by step. Finish with a line of the form "Final answer: <number>".'
 
 
-def _gsm8k(limit: int, thinking: bool) -> Benchmark:
-    rows = cached_split("openai/gsm8k", "main", "test").select(range(limit))
+def _gsm8k(limit: int, thinking: bool, split: str = "test") -> Benchmark:
+    rows = cached_split("openai/gsm8k", "main", split).select(range(limit))
     problems = [
         Problem(str(i), gsm8k_prompt(row["question"]), row["answer"].split("####")[-1].strip())
         for i, row in enumerate(rows)
@@ -244,28 +244,29 @@ def _aime(limit: int) -> Benchmark:
     return Benchmark(problems, True, 16384, extract_number, same_number)
 
 
-HMMT_FILE = "artifacts/benchmarks/hmmt_feb_{year}.parquet"
-HMMT_SAMPLES = 4
+CONTEST_FILE = "artifacts/benchmarks/{contest}.parquet"
+CONTEST_SAMPLES = 4
 
 
-def _hmmt(limit: int, year: int) -> Benchmark:
-    """HMMT February like in the ReBasis paper (arXiv 2612.27979), which uses 2026: four samples of each problem.
+def _contest(limit: int, contest: str) -> Benchmark:
+    """A math contest of MathArena, like HMMT February 2026 in the ReBasis paper (arXiv 2612.27979): four samples of each problem.
 
-    2026 has 33 problems, 2025 has 30. The id is `<problem>/<sample>`. Fetch each file once with
+    `hmmt_feb_2026` has 33 problems, `hmmt_feb_2025`, `hmmt_nov_2025` and `aime_2026` have 30. The id is
+    `<problem>/<sample>`. Fetch each file once (`scripts/long_answers.sh fetch`), for example with
     curl -L --create-dirs -o artifacts/benchmarks/hmmt_feb_2026.parquet \\
       https://huggingface.co/datasets/MathArena/hmmt_feb_2026/resolve/main/data/train-00000-of-00001.parquet
     """
     import pyarrow.parquet
 
-    rows = pyarrow.parquet.read_table(HMMT_FILE.format(year=year)).to_pylist()[:limit]
+    rows = pyarrow.parquet.read_table(CONTEST_FILE.format(contest=contest)).to_pylist()[:limit]
     problems = [
         Problem(
             f"{row['problem_idx']}/{sample}",
             f"{row['problem']}\n\nPlease reason step by step, and put your final answer within \\boxed{{}}.",
-            row["answer"],
+            str(row["answer"]),
         )
         for row in rows
-        for sample in range(HMMT_SAMPLES)
+        for sample in range(CONTEST_SAMPLES)
     ]
     return Benchmark(problems, True, 81920, extract_boxed, same_formula)
 
@@ -307,13 +308,18 @@ BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
     "gsm8k": lambda limit: _gsm8k(limit, thinking=False),
     # Same problems, with the model's reasoning block switched on (much longer generations).
     "gsm8k-think": lambda limit: _gsm8k(limit, thinking=True),
+    # Training problems, to make calibration texts from the answers (`scripts/reasoning_texts.py`). Not for scores.
+    "gsm8k-train-think": lambda limit: _gsm8k(limit, thinking=True, split="train"),
     # A seeded sample of the 14k-question test set, answered with one letter (prompt reading only).
     "mmlu": _mmlu,
     # AIME 2022-2024, newest first; long reasoning chains.
     "aime": _aime,
     # 33 competition problems, four samples each; very long reasoning chains.
-    "hmmt": lambda limit: _hmmt(limit, 2026),
-    "hmmt25": lambda limit: _hmmt(limit, 2025),
+    "hmmt": lambda limit: _contest(limit, "hmmt_feb_2026"),
+    "hmmt25": lambda limit: _contest(limit, "hmmt_feb_2025"),
+    # More of the same kind, 30 problems each; November and AIME are easier.
+    "hmmt-nov25": lambda limit: _contest(limit, "hmmt_nov_2025"),
+    "aime26": lambda limit: _contest(limit, "aime_2026"),
     # 131 programming contest problems, graded by running the program; very long reasoning chains.
     "livecodebench": _livecodebench,
     # Long texts, up to 500 questions each; the second set of questions is a second run.

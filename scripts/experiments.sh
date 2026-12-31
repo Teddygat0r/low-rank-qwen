@@ -14,7 +14,7 @@
 #   scripts/experiments.sh compare     # published methods on three model sizes; needs `spectra` and
 #                                      # scripts/setup_leapquant.sh
 #   scripts/experiments.sh hmmt        # answers of up to 81,920 tokens, 40 to 60 minutes per job; needs the
-#                                      # file named in `_hmmt` (src/lowrank_qwen/data.py)
+#                                      # file named in `_contest` (src/lowrank_qwen/data.py)
 #   scripts/experiments.sh code        # LiveCodeBench on the 9B; src/lowrank_qwen/livecodebench.py says how to fetch it
 #   scripts/experiments.sh uneven      # calibrate uneven ranks; `uneven run` afterwards for speed and HMMT
 #   scripts/experiments.sh 27b ranks|speed|profile|code|hmmt  # the same on Qwen3.5-27B, with the kernels in CUDA

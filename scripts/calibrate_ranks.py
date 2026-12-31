@@ -17,7 +17,7 @@ from pathlib import Path
 import torch
 
 from lowrank_qwen import uneven
-from lowrank_qwen.calibrate import average, costs_of, default_texts, save_memory
+from lowrank_qwen.calibrate import REASONING, average, costs_of, default_texts, save_memory
 from lowrank_qwen.hf_reference import load_model
 
 
@@ -27,11 +27,17 @@ def main() -> None:
     parser.add_argument("--texts", type=int, default=12, help="of each kind: long chats and worked math problems")
     parser.add_argument("--length", type=int, default=4096)
     parser.add_argument("--every", type=int, default=64)
+    parser.add_argument(
+        "--answers", type=Path, default=REASONING, help="worked math answers (scripts/reasoning_texts.py)"
+    )
+    parser.add_argument(
+        "--out", type=Path, help="default: artifacts/ranks/<model>.pt, which servers then use by themselves"
+    )
     parser.add_argument("--part", default="0/1", help="K/N: only every N-th text, starting with text K")
     parser.add_argument("--merge", action="store_true", help="average the texts that all parts have measured")
     args = parser.parse_args()
 
-    path = uneven.calibrated_file(args.model)
+    path = args.out or uneven.calibrated_file(args.model)
     if args.merge:
         merge(path)
         return
@@ -39,7 +45,7 @@ def main() -> None:
     model, tokenizer = load_model(args.model)
     model.requires_grad_(False)
     save_memory(model)
-    texts = default_texts(tokenizer, 2 * args.texts, args.length)
+    texts = default_texts(tokenizer, 2 * args.texts, args.length, answers=args.answers)
     part, parts = map(int, args.part.split("/"))
     path.with_suffix("").mkdir(parents=True, exist_ok=True)
     for n in range(part, len(texts), parts):
@@ -59,7 +65,7 @@ def merge(path: Path) -> None:
     costs = average(texts)
     torch.save({"costs": costs, "per_text": total}, path)
     print(f"wrote {path}: {len(texts)} texts, {total['count'].sum()} positions")
-    if (uneven.SHIPPED / path.name).is_file():
+    if path == uneven.calibrated_file(path.stem) and (uneven.SHIPPED / path.name).is_file():
         print("In this folder, lowrank_qwen.serve now takes it, not the package's tested ranks. Delete it to go back.")
 
 

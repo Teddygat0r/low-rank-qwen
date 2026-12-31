@@ -235,3 +235,16 @@ def test_ranks_for_the_heads_of_one_gpu(tmp_path):
                 cells = {(row, start + i) for i in range(size)}
                 assert not cells & used and start + size <= 16 * mine and start % size == 0
                 used |= cells
+
+
+def test_ablation_ranks_change_the_choice_but_not_the_memory():
+    from ablation_ranks import variants
+
+    generator = torch.Generator().manual_seed(0)
+    shape = torch.linspace(1, 0, 129)[None]
+    costs = {k: torch.rand(50, 1, generator=generator) ** 8 * shape**4 for k in ("output", "energy")}
+    chosen = {k: uneven.allocate(cost, 16, (4, 8, 16)) for k, cost in variants(costs).items()}
+    assert (chosen["uniform"] == 16).all()
+    assert chosen["energy"].sum() <= 16 * 50
+    assert (chosen["energy"] == uneven.allocate(costs["energy"], 16, (4, 8, 16))).all()
+    assert (chosen["energy"] != uneven.allocate(costs["output"], 16, (4, 8, 16))).any()

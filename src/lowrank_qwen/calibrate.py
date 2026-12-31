@@ -60,10 +60,12 @@ def check_model(config) -> None:
         raise ValueError("uneven ranks need states of 128 x 128 numbers per head")
 
 
-def reasoning_texts(tokenizer, count: int, length: int, qwen: bool = True) -> list[torch.Tensor]:
-    """The answers in `REASONING` with their questions, joined to `count` texts of `length` tokens."""
+def reasoning_texts(
+    tokenizer, count: int, length: int, qwen: bool = True, answers: Path = REASONING
+) -> list[torch.Tensor]:
+    """The answers in the file `answers` with their questions, joined to `count` texts of `length` tokens."""
     texts, ids = [], []
-    for line in REASONING.read_text().splitlines():
+    for line in answers.read_text().splitlines():
         if len(texts) == count:
             break
         answer = json.loads(line)
@@ -80,14 +82,19 @@ def reasoning_texts(tokenizer, count: int, length: int, qwen: bool = True) -> li
             texts.append(torch.tensor(ids[:length]))
             ids = [] if qwen else ids[length:]  # the shipped ranks for Qwen come from the starts of answers only
     if len(texts) < count:
-        raise ValueError(f"the shipped answers only fill {len(texts)} texts of {length} tokens, not {count}")
+        raise ValueError(f"the answers in {answers} only fill {len(texts)} texts of {length} tokens, not {count}")
     return texts
 
 
-def default_texts(tokenizer, count: int, length: int, qwen: bool = True) -> list[torch.Tensor]:
-    """What the shipped ranks were measured on: half long chats (UltraChat, downloaded), half worked math problems."""
+def default_texts(
+    tokenizer, count: int, length: int, qwen: bool = True, answers: Path = REASONING
+) -> list[torch.Tensor]:
+    """What the shipped ranks were measured on: half long chats (UltraChat, downloaded), half worked math problems.
+
+    `answers` replaces the shipped math answers, which are to problems of the GSM8K test set.
+    """
     chats = text_sequences(tokenizer, "longchat", count - count // 2, length, seed=0, split="train")
-    return [*chats, *reasoning_texts(tokenizer, count // 2, length, qwen)]
+    return [*chats, *reasoning_texts(tokenizer, count // 2, length, qwen, answers)]
 
 
 def own_texts(tokenizer, texts: Iterable[str], count: int, length: int) -> list[torch.Tensor]:

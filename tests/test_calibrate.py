@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -75,3 +76,19 @@ def test_one_absurd_text_does_not_choose_the_ranks():
     results[3]["output"][1] *= 1e6
     columns = uneven.allocate(average(results)["output"], 16).view(2, 32)
     assert columns[0].sum() > columns[1].sum()
+
+
+def test_other_answers_replace_the_shipped_ones(tmp_path):
+    class Tokenizer:
+        def apply_chat_template(self, chat, **kwargs):
+            return chat[0]["content"]
+
+        def __call__(self, text, **kwargs):
+            return SimpleNamespace(input_ids=[ord(c) for c in text])
+
+    answers = tmp_path / "answers.jsonl"
+    answers.write_text("\n".join(json.dumps({"prompt": "q", "response": x * 30}) for x in "ab"))
+    texts = calibrate.reasoning_texts(Tokenizer(), 2, 20, answers=answers)
+    assert [bytes(t.tolist()).decode() for t in texts] == ["q" + "a" * 19, "q" + "b" * 19]
+    with pytest.raises(ValueError, match="only fill 2 texts"):
+        calibrate.reasoning_texts(Tokenizer(), 3, 20, answers=answers)
