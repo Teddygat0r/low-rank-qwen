@@ -47,14 +47,29 @@ def _leapquant(pool, config, layer_ids):
     return LeapQuantStore(pool, config.linear_num_key_heads)
 
 
+def _leapquant_kda(pool, config, layer_ids):
+    from sglang.srt.runtime_context import linear_attn_tp_size
+
+    from lowrank_qwen.sglang_baselines.leapquant_store import LeapQuantKdaStore
+
+    settings = config.linear_attn_config
+    return LeapQuantKdaStore(pool, settings["num_heads"] // linear_attn_tp_size(), settings.get("gate_lower_bound"))
+
+
 STORES = {
     "record-spectra": _record_spectra,
     "sinkstate": _sinkstate,
     "fastrebase": _fastrebase,
     "leapquant": _leapquant,
+    "leapquant-kda": _leapquant_kda,  # for GLM-5.3-Flash and other models with Kimi Delta Attention
 }
 
 CONFIG = os.environ.get(CONFIG_ENV, "")
 if CONFIG not in STORES:
     raise RuntimeError(f"{__name__} was loaded but {CONFIG_ENV}={CONFIG!r} is not one of {sorted(STORES)}")
-sglang_states.install(CONFIG, STORES[CONFIG])
+if CONFIG == "leapquant-kda":
+    from lowrank_qwen.sglang_kda.kernel import install
+
+    install(CONFIG, STORES[CONFIG])
+else:
+    sglang_states.install(CONFIG, STORES[CONFIG])
