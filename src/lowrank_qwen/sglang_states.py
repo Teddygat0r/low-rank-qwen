@@ -39,6 +39,7 @@ from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import FlashInfer
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import get_parallel
 from transformers import PretrainedConfig
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,10 @@ class StateStore:
 
     def saw_prompt(self, layer: int, log_decay: torch.Tensor) -> None:
         """Called with the log forget gate `[1, tokens, heads]` of every prompt; for calibration."""
+
+    # The number of the server's current pass, if every GPU has requests of its own (`--attn-dp-size`), else None. All GPUs run
+    # every pass together, also those with nothing to do, so what they time by it happens on all of them at once.
+    common_pass: int | None = None
 
     def before_decode(self) -> None:
         """Called before every decode step of the whole model."""
@@ -336,6 +341,7 @@ def install(
         mode, store = forward_batch.forward_mode, getattr(self, "state_store", None)
         if store is None or mode.is_idle():  # the head that guesses is a model of its own, without recurrent states
             return forward(self, forward_batch, *args, **kwargs)
+        store.common_pass = self.forward_pass_id if get_parallel().attn_dp_size > 1 else None
         if mode.is_decode():
             store.before_decode()
         elif mode.is_target_verify():

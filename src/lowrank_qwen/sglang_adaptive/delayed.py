@@ -641,6 +641,10 @@ class DelayedStore(StateStore):
 
     def after_decode(self, slots):
         self.steps += 1
+        if self.common_pass is not None and self.common_pass % self.period == 0:
+            # All GPUs write back after the same pass, or each would wait for the others' write-backs. After a pass over
+            # prompts that comes before the buffer is full: leave the rest of it empty.
+            self.steps = -(-self.steps // self.period) * self.period
         if self.steps % self.period == 0:
             self.fold(slots)
 

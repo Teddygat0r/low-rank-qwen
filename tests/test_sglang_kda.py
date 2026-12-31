@@ -88,7 +88,8 @@ def size_of(states):
         ("12 heads", 12, "int8", 8),
     ],
 )
-def test_kda_states_against_exact_arithmetic(sizes, heads, dtype, period, gate_bound):
+@pytest.mark.parametrize("passes_before", [None, 3])  # with a number: write back by the server's passes, as with --attn-dp-size
+def test_kda_states_against_exact_arithmetic(sizes, heads, dtype, period, gate_bound, passes_before):
     dtype = FORMATS[dtype]
     if period == 16 and gate_bound is None:
         pytest.skip("the product of 16 gates without a lower bound leaves the range of float32")
@@ -130,10 +131,12 @@ def test_kda_states_against_exact_arithmetic(sizes, heads, dtype, period, gate_b
             worst = max(worst, error.max().item())
             assert error.max() < tolerance, f"output, token {t}, layer {layer}: {error.max()}"
         largest = torch.maximum(largest, size_of(exact))
+        passes = t + 1 + (passes_before or 0)
+        store.common_pass = None if passes_before is None else passes
         store.after_decode(slots)
         new = store.expand(everything, slots)
         lost = size_of(new.double() - exact) / largest
-        if (t + 1) % period:  # tokens in the buffer are exact, up to the precision they are stored in
+        if passes % period:  # tokens in the buffer are exact, up to the precision they are stored in
             assert lost.max() < tolerance, f"state, token {t}: {lost.max()}"
             continue
         assert (store.decays == 1).all() and not store.marks.any()
