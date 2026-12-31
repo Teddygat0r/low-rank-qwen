@@ -76,6 +76,10 @@ start_server() {
     fi
     # Its tokenizer is code in the model's repository. The weights alone take 92 GiB: use MEM_FRACTION=0.85 or so.
     if [[ "$MODEL" == *Kimi-Linear* ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --trust-remote-code"; fi
+    if [[ "$MODEL" == *GLM-5.3-Flash* ]]; then
+        # On several GPUs SGLang 1.0.1 compiles a kernel that uses `assert` without including it; see lowrank_qwen/serve.py.
+        export NVCC_APPEND_FLAGS="${NVCC_APPEND_FLAGS:-} -include cassert"
+    fi
     case "$config" in
     dense) ;;
     dense-bf16) SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16" ;;
@@ -89,7 +93,7 @@ start_server() {
     dense-replay-bf16) SGLANG_ARGS="${SGLANG_ARGS:-} --enable-linear-replayssm --mamba-ssm-dtype bfloat16" ;;
     adaptive-*)
         export SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_adaptive
-        if [[ "$MODEL" == *Kimi-Linear* ]]; then SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_kda; fi
+        if [[ "$MODEL" == *Kimi-Linear* || "$MODEL" == *GLM-5.3-Flash* ]]; then SGLANG_EXTERNAL_MODEL_PACKAGE=lowrank_qwen.sglang_kda; fi
         export LOWRANK_QWEN_ADAPTIVE="$config"
         # Read for uneven ranks (adaptive-u...); written by lowrank_qwen.calibrate.
         export LOWRANK_QWEN_RANKS="$PWD/artifacts/ranks/$(basename "${MODEL:-Qwen3.5-4B}").pt"
@@ -101,7 +105,7 @@ start_server() {
         # SGLang picks its kernels by the number format of the states and checks that it is the one in use.
         if [[ "$config" == *-bf16* || "$config" == *-int8* ]]; then SGLANG_ARGS="${SGLANG_ARGS:-} --mamba-ssm-dtype bfloat16"; fi
         # The faster kernel for prompts on an H100 or H200, where the kernels in plain CUDA run too; see lowrank_qwen/serve.py.
-        if [[ -n "${LOWRANK_QWEN_CUDA:-}" && "$MODEL" != *Kimi-Linear* ]]; then
+        if [[ -n "${LOWRANK_QWEN_CUDA:-}" && "$MODEL" != *Kimi-Linear* && "$MODEL" != *GLM-5.3-Flash* ]]; then
             SGLANG_ARGS="--linear-attn-prefill-backend flashinfer ${SGLANG_ARGS:-}"
         fi
         # The svd rule calls a solver, which cannot be recorded into a CUDA graph.

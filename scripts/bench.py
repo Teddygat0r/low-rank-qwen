@@ -9,6 +9,10 @@ second on and its file is called `<label>.part2of3.json`; `--merge` joins the pa
 
     python scripts/bench.py --merge --label dense livecodebench:131
 
+`--seed 3` gives every answer a random seed of its own, made from 3 and the problem's id, and saves it with the answer.
+The same seed then draws the same random numbers again, whatever else the server is doing. The answers can still come
+out different: the sums of a GPU depend on which requests share a batch, and one other token changes all that follow.
+
 If no answer of a reasoning benchmark shows where the reasoning ends, the tag was lost on the way and all answers count
 as wrong. The results are saved then too, but the script fails.
 """
@@ -16,6 +20,7 @@ as wrong. The results are saved then too, but the script fails.
 import argparse
 import asyncio
 import dataclasses
+import hashlib
 import json
 import sys
 import time
@@ -26,7 +31,14 @@ import aiohttp
 from lowrank_qwen.data import BENCHMARKS, END_OF_REASONING, Benchmark, Problem
 
 
-async def solve(session: aiohttp.ClientSession, url: str, benchmark: Benchmark, problem: Problem) -> dict:
+def answer_seed(seed: int, problem: str) -> int:
+    """The random seed for the answer to `problem` in run `seed`. It does not depend on the format of the states."""
+    return int.from_bytes(hashlib.sha256(f"{seed}/{problem}".encode()).digest()[:4]) >> 1  # fits into 31 bits
+
+
+async def solve(
+    session: aiohttp.ClientSession, url: str, benchmark: Benchmark, problem: Problem, seed: int | None = None
+) -> dict:
     request = {
         "model": "default",
         "messages": [{"role": "user", "content": problem.prompt}],
@@ -34,6 +46,8 @@ async def solve(session: aiohttp.ClientSession, url: str, benchmark: Benchmark, 
         **benchmark.sampling,
         "chat_template_kwargs": {"enable_thinking": benchmark.thinking},
     }
+    if seed is not None:
+        request["seed"] = answer_seed(seed, problem.id)
     if problem.start_of_reply:
         request["messages"].append({"role": "assistant", "content": problem.start_of_reply})
         request["continue_final_message"] = True
@@ -53,6 +67,7 @@ async def solve(session: aiohttp.ClientSession, url: str, benchmark: Benchmark, 
         extracted, correct = benchmark.grade(text, problem.answer)
     return {
         "id": problem.id,
+        "seed": request.get("seed"),
         "answer": problem.answer,
         "extracted": extracted,
         "correct": correct,
@@ -63,12 +78,12 @@ async def solve(session: aiohttp.ClientSession, url: str, benchmark: Benchmark, 
     }
 
 
-async def run(url: str, benchmark: Benchmark, chosen: slice) -> dict:
+async def run(url: str, benchmark: Benchmark, chosen: slice, seed: int | None) -> dict:
     connector = aiohttp.TCPConnector(limit=0)
     timeout = aiohttp.ClientTimeout(total=None)
     started = time.time()
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-        problems = await asyncio.gather(*(solve(session, url, benchmark, p) for p in benchmark.problems[chosen]))
+        problems = await asyncio.gather(*(solve(session, url, benchmark, p, seed) for p in benchmark.problems[chosen]))
     return summary(problems, time.time() - started)
 
 
@@ -109,6 +124,8 @@ def main() -> None:
     parser.add_argument("--out-dir", default="results")
     parser.add_argument("--part", default="1/1", help="I/N: only every Nth problem, from the Ith on")
     parser.add_argument("--max-tokens", type=int, help="cut answers off here instead of at the benchmark's own limit")
+    parser.add_argument("--seed", type=int, help="number of this run; without it the server draws as it likes")
+    parser.add_argument("--skip-existing", action="store_true", help="leave out benchmarks whose result is there")
     parser.add_argument("--merge", action="store_true", help="join the parts that were run before")
     args = parser.parse_args()
     if not args.merge and args.port is None:
@@ -118,17 +135,24 @@ def main() -> None:
     url, lost = f"http://127.0.0.1:{args.port}/v1/chat/completions", []
     for spec in args.benchmarks:
         name, limit = spec.split(":")
-        benchmark, folder = BENCHMARKS[name](int(limit)), Path(args.out_dir) / name
+        folder = Path(args.out_dir) / name
+        path = folder / (args.label + (f".part{part}of{parts}" if parts > 1 and not args.merge else "") + ".json")
+        if args.skip_existing and path.exists():
+            print(f"{path} exists, leaving it out", flush=True)
+            continue
+        benchmark = BENCHMARKS[name](int(limit))
         if args.max_tokens:
             benchmark = dataclasses.replace(benchmark, max_tokens=args.max_tokens)
         if args.merge:
             graded = merge(folder, args.label, [p.id for p in benchmark.problems])
         else:
-            graded = asyncio.run(run(url, benchmark, slice(part - 1, None, parts)))
-        result = {"benchmark": name, "label": args.label, "max_tokens": benchmark.max_tokens, **graded}
-        path = folder / (args.label + (f".part{part}of{parts}" if parts > 1 else "") + ".json")
+            graded = asyncio.run(run(url, benchmark, slice(part - 1, None, parts), args.seed))
+        about = {"benchmark": name, "label": args.label, "max_tokens": benchmark.max_tokens}
+        result = {**about, "seed": args.seed, "sampling": benchmark.sampling, **graded}
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(result, indent=1))
+        unfinished = path.with_suffix(".tmp")  # a job that is stopped here must not leave half a result behind
+        unfinished.write_text(json.dumps(result, indent=1))
+        unfinished.rename(path)
         print(
             f"{name} [{args.label}]: {result['num_correct']:g}/{result['num_problems']} = {result['accuracy']:.1%}, "
             f"{result['num_without_answer']} without answer, {result['num_truncated']} truncated, "

@@ -21,12 +21,13 @@ FINISHED, CUT_OFF = ("maybe 5?\n</think>\n\nFinal answer: 6", "stop"), ("maybe 6
 def ask(monkeypatch, tmp_path):
     """Run the script on a server that gives `answers` without their `special` tokens, unless asked for them."""
 
-    def ask(answers, special, thinking=True):
+    def ask(answers, special=(), thinking=True, extra=()):
         problems = [Problem(str(i), str(i), "6") for i in range(len(answers))]
         benchmark = Benchmark(problems, thinking, max_tokens=8, extract=extract_number, same=same_number)
 
         async def answer(request):
             body = await request.json()
+            ask.requests.append(body)
             text, reason = answers[int(body["messages"][0]["content"])]
             if body.get("skip_special_tokens", True):
                 for token in special:
@@ -49,10 +50,11 @@ def ask(monkeypatch, tmp_path):
         monkeypatch.setattr(bench, "run", run)
         monkeypatch.setitem(bench.BENCHMARKS, "test", lambda limit: benchmark)
         options = ["--port", str(port), "--label", "x", "--out-dir", str(tmp_path)]
-        monkeypatch.setattr(sys, "argv", ["bench.py", *options, f"test:{len(answers)}"])
+        monkeypatch.setattr(sys, "argv", ["bench.py", *options, f"test:{len(answers)}", *extra])
         bench.main()
         return results(tmp_path)
 
+    ask.requests = []
     return ask
 
 
@@ -94,3 +96,23 @@ def test_the_model_goes_on_with_a_reply_that_is_begun(monkeypatch):
     assert (
         begun["messages"][-1] == {"role": "assistant", "content": " The answer is"} and begun["continue_final_message"]
     )
+
+
+def test_every_answer_has_a_seed_that_a_second_run_repeats(ask, tmp_path):
+    first = ask([FINISHED, FINISHED], extra=["--seed", "3"])
+    sent = {body["messages"][0]["content"]: body["seed"] for body in ask.requests}
+    assert {p["id"]: p["seed"] for p in first["problems"]} == sent and len(set(sent.values())) == 2
+    assert first["seed"] == 3 and all(0 <= seed < 2**31 for seed in sent.values())
+    assert [p["seed"] for p in ask([FINISHED, FINISHED], extra=["--seed", "3"])["problems"]] == list(sent.values())
+    assert not set(sent.values()) & {p["seed"] for p in ask([FINISHED, FINISHED], extra=["--seed", "4"])["problems"]}
+
+
+def test_without_a_seed_the_server_chooses(ask):
+    assert ask([FINISHED])["problems"][0]["seed"] is None
+    assert "seed" not in ask.requests[0]
+
+
+def test_a_result_that_exists_is_not_run_again(ask):
+    ask([FINISHED], extra=["--seed", "1"])
+    assert ask([CUT_OFF], extra=["--seed", "2", "--skip-existing"])["seed"] == 1
+    assert len(ask.requests) == 1

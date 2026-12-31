@@ -7,6 +7,7 @@ that are already cached are opened straight from their Arrow files instead.
 
 from __future__ import annotations
 
+import csv
 import functools
 import json
 import os
@@ -271,6 +272,51 @@ def _contest(limit: int, contest: str) -> Benchmark:
     return Benchmark(problems, True, 81920, extract_boxed, same_formula)
 
 
+BEYOND_AIME = "artifacts/benchmarks/beyond_aime.parquet"
+GPQA = "artifacts/benchmarks/gpqa_diamond.csv"
+"""Both are fetched by `scripts/seeded_runs.sh fetch`."""
+
+
+def _beyond_aime(limit: int) -> Benchmark:
+    """BeyondAIME: 100 problems whose answers are whole numbers, one sample each."""
+    import pyarrow.parquet
+
+    rows = pyarrow.parquet.read_table(BEYOND_AIME).to_pylist()[:limit]
+    problems = [
+        Problem(
+            str(i),
+            f"{row['problem']}\n\nPlease reason step by step, and put your final answer within \\boxed{{}}.",
+            str(row["answer"]),
+        )
+        for i, row in enumerate(rows)
+    ]
+    return Benchmark(problems, True, 81920, extract_boxed, same_formula)
+
+
+def _gpqa(limit: int) -> Benchmark:
+    """GPQA Diamond: 198 science questions with four choices, one sample each. The order of the choices is always the same."""
+    with open(GPQA, newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))[:limit]
+    problems = []
+    for i, row in enumerate(rows):
+        right = row["Correct Answer"].strip()
+        choices = [right, *(row[f"Incorrect Answer {n}"].strip() for n in (1, 2, 3))]
+        order = random.Random(i).sample(range(4), 4)
+        options = "\n".join(f"{letter}. {choices[n]}" for letter, n in zip("ABCD", order))
+        prompt = (
+            f"{row['Question'].strip()}\n\n{options}\n\n"
+            "Please reason step by step, and put the letter of your final answer (A, B, C or D) within \\boxed{}."
+        )
+        problems.append(Problem(str(i), prompt, "ABCD"[order.index(0)]))
+    return Benchmark(problems, True, 81920, _extract_boxed_choice, str.__eq__)
+
+
+def _extract_boxed_choice(reply: str) -> str | None:
+    """The letter in the last \\boxed{}, also as \\text{B}, (B) or "B. 5 m"."""
+    found = re.match(r"(?:\\(?:text|textbf|mathrm|mathbf)\{)?\s*\(?([ABCD])(?![A-Za-z0-9])", extract_boxed(reply) or "")
+    return found.group(1) if found else None
+
+
 def _livecodebench(limit: int) -> Benchmark:
     """The 131 problems of the ReBasis paper, one sample each. The reference answer is the problem's id."""
     livecodebench.check_sandbox()
@@ -320,6 +366,8 @@ BENCHMARKS: dict[str, Callable[[int], Benchmark]] = {
     # More of the same kind, 30 problems each; November and AIME are easier.
     "hmmt-nov25": lambda limit: _contest(limit, "hmmt_nov_2025"),
     "aime26": lambda limit: _contest(limit, "aime_2026"),
+    "beyond-aime": _beyond_aime,
+    "gpqa": _gpqa,
     # 131 programming contest problems, graded by running the program; very long reasoning chains.
     "livecodebench": _livecodebench,
     # Long texts, up to 500 questions each; the second set of questions is a second run.

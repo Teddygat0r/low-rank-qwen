@@ -124,3 +124,30 @@ def test_ruler_scores_the_share_of_the_answers(tmp_path, monkeypatch):
     assert benchmark.grade(" 1. apple 2. PEAR", problem.answer)[1] == 1
     assert benchmark.grade(" 1. apple 2. plum", problem.answer)[1] == 0.5
     assert benchmark.grade("", problem.answer)[1] == 0
+
+
+def test_gpqa_keeps_the_right_answer_under_its_letter(tmp_path, monkeypatch):
+    columns = ["Question", "Correct Answer", "Incorrect Answer 1", "Incorrect Answer 2", "Incorrect Answer 3"]
+    rows = [[f"Q{i}?", "right", "x", "y", "z"] for i in range(20)]
+    (tmp_path / "gpqa.csv").write_text("\n".join(",".join(row) for row in [columns, *rows]))
+    monkeypatch.setattr(data, "GPQA", str(tmp_path / "gpqa.csv"))
+    benchmark = data.BENCHMARKS["gpqa"](20)
+    assert all(f"\n{p.answer}. right\n" in p.prompt for p in benchmark.problems)
+    assert {p.answer for p in benchmark.problems} == set("ABCD")
+    assert benchmark == data.BENCHMARKS["gpqa"](20)
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (r"\boxed{B}", "B"),
+        (r"\boxed{\text{C}}", "C"),
+        (r"\boxed{(A)}", "A"),
+        (r"\boxed{D. 5 m}", "D"),
+        (r"\boxed{Carbon}", None),
+        (r"\boxed{\frac{1}{2}}", None),
+        ("The answer is B.", None),
+    ],
+)
+def test_the_letter_of_a_choice_comes_from_the_box(reply, expected):
+    assert data._extract_boxed_choice(reply) == expected
