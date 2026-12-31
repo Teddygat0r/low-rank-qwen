@@ -12,11 +12,16 @@
 # Run n draws every answer with a seed made from n and the problem's id (scripts/bench.py --seed). To repeat a run, move its
 # result away and call `queue` again.
 #
+# One job puts all benchmarks of a run to one server at once: 681 answers, of which up to 132 are being written at a time.
+# More would not fit into the cache when they are long. SGLang then drops some and reads them again, which also makes our
+# states anew. The benchmarks with the longest answers come first, so that the job does not end with a few of them.
+# Every answer is saved when it is there, so a job that is stopped and starts again loses only what was being written.
+#
 # Our states use the ranks that come with the package, because the earlier runs did. `DRY_RUN=1` only prints the jobs.
 # QWEN4 and GLM name folders with the weights; without QWEN4 its jobs are left out. BENCHMARKS chooses some benchmarks.
 set -euo pipefail
 OURS=adaptive-u16-int8-w8-r16
-: "${BENCHMARKS:=hmmt:33 aime26:30 beyond-aime:100 gpqa:198 livecodebench:131}"
+: "${BENCHMARKS:=hmmt:33 beyond-aime:100 livecodebench:131 aime26:30 gpqa:198}"
 ROOT=results/seeds
 export LOWRANK_QWEN_CUDA=decode,fold
 jobs=0
@@ -32,19 +37,18 @@ submit() { # submit TIME GPUS SBATCH-SCRIPT ARGUMENT...
 
 setup() { # setup MODEL: what its server needs. Fails if the model is not here.
     unset SGLANG_ARGS MAX_BATCH
-    GPUS=1 TIME=01:15:00 TOGETHER=
+    GPUS=1 TIME=03:00:00
     case $1 in
     4B | 9B) export MODEL=Qwen/Qwen3.5-$1 MEM_FRACTION=0.88 SGLANG_ARGS="--max-running-requests 132" NAME=Qwen3.5-$1 ;;
     Qwen4)
         if [ -z "${QWEN4:-}" ]; then echo "QWEN4 is not set, leaving out Qwen4" >&2; return 1; fi
         export MODEL=$QWEN4 MEM_FRACTION=0.85 NAME=Qwen4-35B-A3B
         export SGLANG_ARGS="--qsa-indexer-dtype fp8_e4m3 --max-running-requests 132"
-        TIME=01:30:00
         ;;
-    GLM) # takes 10 to 15 minutes to start, so one server answers all benchmarks
+    GLM)
         export MODEL=${GLM:-zai-org/GLM-5.3-Flash} MEM_FRACTION=0.85 NAME=GLM-5.3-Flash MAX_BATCH=132
         export SGLANG_ARGS="--tp-size 4"
-        GPUS=4 TIME=05:00:00 TOGETHER=1
+        GPUS=4 TIME=04:00:00
         ;;
     *) echo "unknown model $1" >&2; exit 1 ;;
     esac
@@ -58,8 +62,8 @@ bench() { # bench FORMAT-NAME RUN BENCHMARK:LIMIT...
         [ -f "$OUT/${benchmark%:*}/$LABEL.json" ] || missing+=("$benchmark")
     done
     [ ${#missing[@]} -gt 0 ] || return 0
-    # A job that Slurm stops and starts again goes on with the benchmark that it was at.
-    submit "$TIME" "$GPUS" slurm/bench.sbatch "$format" "${missing[@]}" --seed "$2" --skip-existing --out-dir "$OUT"
+    submit "$TIME" "$GPUS" slurm/bench.sbatch "$format" "${missing[@]}" --seed "$2" --together --resume --skip-existing \
+        --out-dir "$OUT"
 }
 
 fetch() { # fetch FILE URL [curl arguments]
@@ -103,13 +107,7 @@ queue)
         for model in "${models[@]}"; do
             setup "$model" || continue
             OUT=$ROOT/$NAME
-            for format in dense ours; do
-                if [ -n "$TOGETHER" ]; then
-                    bench $format $run $BENCHMARKS
-                else
-                    for benchmark in $BENCHMARKS; do bench $format $run "$benchmark"; done
-                fi
-            done
+            for format in dense ours; do bench $format $run $BENCHMARKS; done
         done
     done
     ;;

@@ -3,8 +3,10 @@
 import asyncio
 import json
 import sys
+import threading
 from pathlib import Path
 
+import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import unused_port
@@ -116,3 +118,84 @@ def test_a_result_that_exists_is_not_run_again(ask):
     ask([FINISHED], extra=["--seed", "1"])
     assert ask([CUT_OFF], extra=["--seed", "2", "--skip-existing"])["seed"] == 1
     assert len(ask.requests) == 1
+
+
+@pytest.fixture
+def server():
+    """A server that answers right, and the bodies of all requests that it got. It stops answering after `fails_after`."""
+
+    class Server:
+        requests, waiting, most_waiting, fails_after = [], 0, 0, 10**9
+
+        async def answer(self, request):
+            self.requests.append(await request.json())
+            if len(self.requests) > self.fails_after:
+                await asyncio.sleep(0.2)  # after the others have their answers
+                raise web.HTTPInternalServerError
+            self.waiting += 1
+            self.most_waiting = max(self.most_waiting, self.waiting)
+            await asyncio.sleep(0.05)
+            self.waiting -= 1
+            choice = {"message": {"content": FINISHED[0]}, "finish_reason": "stop"}
+            return web.json_response({"choices": [choice], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    server = Server()
+    server.requests = []
+    port, loop = unused_port(), asyncio.new_event_loop()
+
+    async def start():
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", server.answer)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+        return runner
+
+    runner = loop.run_until_complete(start())
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    server.port = port
+    yield server
+    asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result()
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join()
+
+
+def bench_two(server, monkeypatch, folder, *options):
+    problems = [Problem(str(i), str(i), "6") for i in range(3)]
+    benchmark = Benchmark(problems, True, max_tokens=8, extract=extract_number, same=same_number)
+    for name in "one", "two":
+        monkeypatch.setitem(bench.BENCHMARKS, name, lambda limit: benchmark)
+    words = ["--port", str(server.port), "--label", "x", "--out-dir", str(folder), "--seed", "1", *options]
+    monkeypatch.setattr(sys, "argv", ["bench.py", "one:3", "two:3", *words])
+    bench.main()
+
+
+@pytest.mark.parametrize(("options", "at_once"), [([], 3), (["--together"], 6)])
+def test_together_asks_the_questions_of_all_benchmarks_at_once(server, monkeypatch, tmp_path, options, at_once):
+    bench_two(server, monkeypatch, tmp_path, *options)
+    assert server.most_waiting == at_once
+    assert all(json.loads((tmp_path / name / "x.json").read_text())["num_correct"] == 3 for name in ("one", "two"))
+
+
+def test_a_stopped_job_asks_only_for_the_missing_answers(server, monkeypatch, tmp_path):
+    server.fails_after = 2
+    with pytest.raises(aiohttp.ClientResponseError):
+        bench_two(server, monkeypatch, tmp_path, "--resume")
+    journal = tmp_path / "one/x.answers.jsonl"
+    saved = [json.loads(line)["id"] for line in journal.read_text().splitlines()]
+    assert len(saved) == 2
+    with open(journal, "a") as file:  # stopped while it wrote the third
+        file.write('{"id": "2", "se')
+    server.fails_after, server.requests = 10**9, []
+    bench_two(server, monkeypatch, tmp_path, "--resume")
+    assert len(server.requests) == 4 and server.requests[0]["messages"][0]["content"] not in saved
+    result = json.loads((tmp_path / "one/x.json").read_text())
+    assert [p["id"] for p in result["problems"]] == ["0", "1", "2"] and not journal.exists()
+
+
+def test_answers_of_another_seed_are_not_mixed_in(tmp_path):
+    (tmp_path / "x").write_text(json.dumps({"id": "0", "seed": bench.answer_seed(1, "0")}) + "\n")
+    assert bench.saved_answers(tmp_path / "x", 1)
+    with pytest.raises(ValueError, match="another seed"):
+        bench.saved_answers(tmp_path / "x", 2)
