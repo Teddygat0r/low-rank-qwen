@@ -24,15 +24,18 @@ of 128 tokens. ± is a 95% interval for HMMT differences.
 
 **GLM-5.3-Flash**, official 8-bit weights, 136 MiB of states per chat with SGLang and **19 MiB** with ours in 8 bits
 
-| | chats | SGLang | ours | |
-|---|---:|---:|---:|---:|
-| four GPUs | 512 | 11,590 | 14,110 | 1.22x |
-| | 1,024 | 15,172 | 20,101 | 1.32x |
-| | 2,048 | does not fit | 25,534 | |
-| eight GPUs, `--attn-dp-size 8` | 512 | 18,777 | 21,887 | 1.17x |
-| | 1,024 | 26,154 | 32,733 | 1.25x |
-| | 2,048 | 32,112 | 42,953 | 1.34x |
-| | 3,072 | 37,182 | 52,974 | 1.42x |
+| | chats | SGLang | LeapQuant | ours | ours against SGLang |
+|---|---:|---:|---:|---:|---:|
+| four GPUs | 512 | 11,590 | 13,327 | 14,110 | 1.22x |
+| | 1,024 | 15,172 | 18,584 | 20,101 | 1.32x |
+| | 2,048 | does not fit | not run | 25,534 | |
+| eight GPUs, `--attn-dp-size 8` | 512 | 18,777 | 20,483 | 21,887 | 1.17x |
+| | 1,024 | 26,154 | 30,028 | 32,733 | 1.25x |
+| | 2,048 | 32,112 | 39,599 | 42,953 | 1.34x |
+| | 3,072 | 37,182 | not run | 52,974 | 1.42x |
+
+Against LeapQuant (its authors' kernels in our server, `leapquant-kda`) ours is 6 to 9% faster here. On eight GPUs a small part of that probably comes from
+our GPUs writing their states back at the same step, which this LeapQuant setup does not do.
 
 Why GLM gains less than Qwen: most of its time goes to the experts, which we do not touch. With 512 chats on four GPUs the states take 21% of a step in SGLang and 4%
 in ours.
